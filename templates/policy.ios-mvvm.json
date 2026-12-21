@@ -1,0 +1,73 @@
+{
+  "version": "1.0",
+  "preset": "ios-mvvm",
+  "check_syntax": true,
+  "reusable_paths": [
+    "Core",
+    "Shared",
+    "Utilities",
+    "DesignSystem",
+    "Components",
+    "Sources/Core",
+    "Sources/Shared"
+  ],
+  "banned_calls": [
+    {
+      "id": "ios-no-fatal-error",
+      "pattern": "fatalError(",
+      "severity": "error",
+      "file_globs": ["*.swift"],
+      "message": "Avoid fatalError() in production iOS code.",
+      "replacement": "Throw a typed Error or return Result/Optional and handle gracefully in UI."
+    },
+    {
+      "id": "ios-no-raw-print",
+      "pattern": "print(",
+      "severity": "warn",
+      "file_globs": ["**/Views/**/*.swift", "**/Services/**/*.swift"],
+      "message": "Avoid raw print() in production Swift code.",
+      "replacement": "Use os.Logger or the shared AppLogger helper."
+    }
+  ],
+  "banned_imports": [],
+  "architecture_boundaries": [
+    {
+      "id": "ios-views-no-persistence-import",
+      "from_glob": "**/Views/**/*.swift",
+      "forbid_import": "CoreData",
+      "severity": "error",
+      "message": "SwiftUI/UIKit Views must not import CoreData directly.",
+      "replacement": "Inject state and actions through a ViewModel."
+    },
+    {
+      "id": "ios-views-no-network-singleton",
+      "from_glob": "**/Views/**/*.swift",
+      "forbid_pattern": "URLSession\\.shared",
+      "is_regex": true,
+      "severity": "error",
+      "message": "Views must not call URLSession.shared directly.",
+      "replacement": "Route network calls through a ViewModel -> Service/Repository."
+    }
+  ],
+  "scoped_rules": [
+    {
+      "glob": "**/Views/**/*.swift",
+      "rules": [
+        "Keep Views declarative; move business logic and async networking to ViewModels.",
+        "Reuse components from DesignSystem/ or Components/ via find_reusable before creating new UI primitives."
+      ]
+    },
+    {
+      "glob": "**/ViewModels/**/*.swift",
+      "rules": [
+        "Annotate UI-driving ViewModels with @MainActor and depend on protocols for testability."
+      ]
+    }
+  ],
+  "duplicate_check": {
+    "enabled": true,
+    "min_lines": 6,
+    "similarity_threshold": 0.75,
+    "severity": "warn"
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "version": "1.0",
+  "preset": "microservices",
+  "check_syntax": true,
+  "reusable_paths": [
+    "packages/shared",
+    "libs/common",
+    "shared",
+    "common",
+    "pkg/shared",
+    "proto"
+  ],
+  "banned_calls": [
+    {
+      "id": "no-eval",
+      "pattern": "eval",
+      "severity": "error",
+      "file_globs": ["*.py", "*.ts", "*.tsx", "*.js", "*.jsx"],
+      "message": "Avoid eval() across all services.",
+      "replacement": "Use explicit parsers or validated schema decoders."
+    }
+  ],
+  "banned_imports": [],
+  "architecture_boundaries": [
+    {
+      "id": "ms-no-cross-service-internal-import",
+      "from_glob": "services/**",
+      "forbid_import": "/internal/",
+      "severity": "error",
+      "message": "Services must not import another service's internal/ package directly.",
+      "replacement": "Communicate via shared contracts in packages/shared, proto/, or HTTP/gRPC clients."
+    }
+  ],
+  "scoped_rules": [
+    {
+      "glob": "services/**",
+      "rules": [
+        "Respect service isolation: never access another service's database or internal modules directly.",
+        "Add a service-local .mcp-policy.json inside any service folder to layer Go/Java/Python/TS rules automatically."
+      ]
+    }
+  ],
+  "duplicate_check": {
+    "enabled": true,
+    "min_lines": 6,
+    "similarity_threshold": 0.75,
+    "severity": "warn"
+  }
+}

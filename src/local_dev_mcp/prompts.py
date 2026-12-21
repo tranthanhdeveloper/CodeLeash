@@ -1,0 +1,75 @@
+"""Built-in MCP workflow prompts for compliant, token-efficient coding in ChatGPT & Claude Desktop."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .registry import Registry
+
+
+def _prompt_implement_with_compliance(args: dict[str, Any]) -> list[dict[str, Any]]:
+    project_dir = args.get("project_dir", "<project_dir>")
+    task = args.get("task", "Describe the feature or bug fix")
+    text = (
+        f"You are working on `{project_dir}` using Local Dev MCP.\n"
+        f"Task: {task}\n\n"
+        "Follow this token-efficient, compliance-first workflow strictly:\n"
+        "1. Call `list_policies` and `detect_project` once to know active rules and stack.\n"
+        "2. Before writing any helper or utility, call `find_reusable` with relevant keywords to reuse existing code.\n"
+        "3. Use `get_file_outline` before `read_file` so you only read the exact line ranges needed.\n"
+        "4. Before editing shared symbols, call `get_symbol_impact` to check blast radius.\n"
+        "5. Apply changes with `apply_patch` (keep `verify_compliance: true`). If the Atomic Gate rejects a patch, fix every reported violation using the suggested replacement.\n"
+        "6. Run relevant tests/lint (`run_verify`, `node_test`, `node_lint_typecheck`, or `xcode_test`) and finish with `check_compliance`. "
+        "For long-running commands (>30s, such as `docker build` with full test suites or `xcodebuild test`), use `job_start` + `job_status(wait_sec=25)` to avoid ~60s MCP client timeouts."
+    )
+    return [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+def _prompt_review_changes(args: dict[str, Any]) -> list[dict[str, Any]]:
+    project_dir = args.get("project_dir", "<project_dir>")
+    text = (
+        f"Review the current uncommitted changes in `{project_dir}`:\n"
+        "1. Call `git_inspect` to view status and compact diff.\n"
+        "2. Call `check_compliance` to detect banned calls, architecture boundary violations, syntax issues, and duplicated logic.\n"
+        "3. Summarize findings concisely by severity (Blocker / Reuse Opportunity / Nit) with exact file:line references."
+    )
+    return [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+def _prompt_fix_failing_tests(args: dict[str, Any]) -> list[dict[str, Any]]:
+    project_dir = args.get("project_dir", "<project_dir>")
+    text = (
+        f"Diagnose and fix failing tests in `{project_dir}`:\n"
+        "1. Detect stack with `detect_project` and run the appropriate test tool (`run_verify`, `node_test`, `swift_test`, or `xcode_test`).\n"
+        "2. Read only the failing test and implementation line ranges with `read_file`.\n"
+        "3. Patch minimally with `apply_patch` (respecting compliance rules) and re-run tests until green."
+    )
+    return [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+def register_all_prompts(registry: Registry) -> None:
+    registry.register_prompt(
+        name="implement_with_compliance",
+        description="End-to-end coding workflow enforcing code reuse (find_reusable), minimal reads, Atomic Compliance Gate, and tests.",
+        arguments=[
+            {"name": "project_dir", "description": "Absolute path to an approved project folder", "required": True},
+            {"name": "task", "description": "Feature or bug fix description", "required": True},
+        ],
+        handler=_prompt_implement_with_compliance,
+    )
+    registry.register_prompt(
+        name="review_changes",
+        description="Inspect current git diff and run deterministic compliance + reuse checks.",
+        arguments=[
+            {"name": "project_dir", "description": "Absolute path to an approved project folder", "required": True},
+        ],
+        handler=_prompt_review_changes,
+    )
+    registry.register_prompt(
+        name="fix_failing_tests",
+        description="Run tests, inspect failures with minimal context, patch cleanly, and verify green.",
+        arguments=[
+            {"name": "project_dir", "description": "Absolute path to an approved project folder", "required": True},
+        ],
+        handler=_prompt_fix_failing_tests,
+    )

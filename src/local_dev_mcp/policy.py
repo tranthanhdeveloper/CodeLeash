@@ -1,0 +1,816 @@
+"""Deterministic Code Compliance & Policy Engine (.mcp-policy.json) with hierarchical monorepo merging."""
+
+from __future__ import annotations
+
+import ast
+import fnmatch
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .indexer import CodeIndexer, DEFAULT_REUSABLE_PATHS, detect_language, extract_file_intel
+
+POLICY_FILENAME = ".mcp-policy.json"
+AVAILABLE_PRESETS = ("auto", "ios-mvvm", "microservices", "frontend", "python-backend")
+
+
+def default_policy() -> dict[str, Any]:
+    return {
+        "version": "1.0",
+        "preset": "generic",
+        "source": "built-in-default",
+        "check_syntax": True,
+        "reusable_paths": list(DEFAULT_REUSABLE_PATHS),
+        "banned_calls": [
+            {
+                "id": "no-eval",
+                "pattern": "eval",
+                "is_regex": False,
+                "severity": "error",
+                "file_globs": ["*.py", "*.js", "*.ts", "*.tsx", "*.jsx", "*.vue", "*.svelte"],
+                "message": "Avoid eval() for security and maintainability.",
+                "replacement": "Use explicit parsers (json.loads / ast.literal_eval) or a safe dispatch map.",
+            }
+        ],
+        "banned_imports": [],
+        "architecture_boundaries": [],
+        "scoped_rules": [],
+        "duplicate_check": {
+            "enabled": True,
+            "min_lines": 6,
+            "similarity_threshold": 0.75,
+            "severity": "warn",
+        },
+    }
+
+
+def _merge_rules_by_id(parent: list[dict[str, Any]], child: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge rule arrays so child rules extend parent rules and override matching 'id' entries."""
+    by_id: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
+    anonymous: list[dict[str, Any]] = []
+    for item in (*parent, *child):
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("id")
+        if rid:
+            key = str(rid)
+            if key not in by_id:
+                ordered_keys.append(key)
+            by_id[key] = item
+        else:
+            anonymous.append(item)
+    return [by_id[k] for k in ordered_keys] + anonymous
+
+
+def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source: str) -> dict[str, Any]:
+    """Deterministically merge a nested child .mcp-policy.json on top of its parent policy."""
+    merged = dict(parent)
+    sources = list(parent.get("sources") or ([parent["source"]] if parent.get("source") else []))
+    sources.append(child_source)
+    merged["source"] = child_source
+    merged["sources"] = sources
+
+    if "version" in child:
+        merged["version"] = child["version"]
+    if "preset" in child:
+        merged["preset"] = child["preset"]
+    if "check_syntax" in child:
+        merged["check_syntax"] = bool(child["check_syntax"])
+    if "reusable_paths" in child and isinstance(child["reusable_paths"], list):
+        merged["reusable_paths"] = list(dict.fromkeys([*(parent.get("reusable_paths") or []), *child["reusable_paths"]]))
+    if "banned_calls" in child and isinstance(child["banned_calls"], list):
+        merged["banned_calls"] = _merge_rules_by_id(parent.get("banned_calls") or [], child["banned_calls"])
+    if "banned_imports" in child and isinstance(child["banned_imports"], list):
+        merged["banned_imports"] = _merge_rules_by_id(parent.get("banned_imports") or [], child["banned_imports"])
+    if "architecture_boundaries" in child and isinstance(child["architecture_boundaries"], list):
+        merged["architecture_boundaries"] = _merge_rules_by_id(
+            parent.get("architecture_boundaries") or [],
+            child["architecture_boundaries"],
+        )
+    if "scoped_rules" in child and isinstance(child["scoped_rules"], list):
+        merged["scoped_rules"] = [*(parent.get("scoped_rules") or []), *child["scoped_rules"]]
+    if "duplicate_check" in child and isinstance(child["duplicate_check"], dict):
+        merged["duplicate_check"] = {**(parent.get("duplicate_check") or {}), **child["duplicate_check"]}
+    return merged
+
+
+def _read_policy_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw, None
+        return None, f"{path} must contain a JSON object."
+    except Exception as exc:
+        return None, f"Failed to parse {path}: {exc}"
+
+
+def load_policy(project_dir: str, rel_path: str | None = None) -> dict[str, Any]:
+    """Load root .mcp-policy.json and hierarchically merge any nested service/app policies along rel_path."""
+    root = Path(os.path.realpath(project_dir))
+    policy = default_policy()
+    warnings: list[str] = []
+
+    dirs_to_check: list[Path] = [root]
+    if rel_path:
+        norm_rel = rel_path.replace("\\", "/").strip("/")
+        parts = Path(norm_rel).parent.parts
+        cur = root
+        for part in parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            dirs_to_check.append(cur)
+
+    for idx, directory in enumerate(dirs_to_check):
+        pfile = directory / POLICY_FILENAME
+        raw, err = _read_policy_file(pfile)
+        if err:
+            warnings.append(err)
+            continue
+        if raw is None:
+            continue
+
+        # Rewrite relative reusable_paths / globs in nested service policies to repo-root relative paths
+        if idx > 0:
+            prefix = os.path.relpath(directory, root).replace(os.sep, "/")
+            raw = _scope_nested_policy(raw, prefix)
+        policy = _merge_policies(policy, raw, str(pfile))
+
+    if warnings:
+        policy["load_warnings"] = warnings
+    return policy
+
+
+def _prefix_glob(glob_pat: str, prefix: str) -> str:
+    clean = glob_pat.replace("\\", "/").lstrip("/")
+    if clean.startswith(prefix + "/"):
+        return clean
+    if clean.startswith("**/"):
+        return f"{prefix}/{clean}"
+    return f"{prefix}/{clean}"
+
+
+def _scope_nested_policy(raw: dict[str, Any], prefix: str) -> dict[str, Any]:
+    """Automatically scope a nested microservice/sub-app policy so its globs apply only within its directory."""
+    scoped = dict(raw)
+    if isinstance(raw.get("reusable_paths"), list):
+        scoped["reusable_paths"] = [_prefix_glob(str(p), prefix) for p in raw["reusable_paths"]]
+    for key in ("banned_calls", "banned_imports"):
+        if isinstance(raw.get(key), list):
+            new_rules = []
+            for r in raw[key]:
+                if not isinstance(r, dict):
+                    continue
+                nr = dict(r)
+                globs = nr.get("file_globs")
+                if isinstance(globs, list) and globs:
+                    nr["file_globs"] = [_prefix_glob(str(g), prefix) for g in globs]
+                else:
+                    nr["file_globs"] = [f"{prefix}/**"]
+                new_rules.append(nr)
+            scoped[key] = new_rules
+    if isinstance(raw.get("architecture_boundaries"), list):
+        new_bounds = []
+        for r in raw["architecture_boundaries"]:
+            if not isinstance(r, dict):
+                continue
+            nr = dict(r)
+            if nr.get("from_glob"):
+                nr["from_glob"] = _prefix_glob(str(nr["from_glob"]), prefix)
+            else:
+                nr["from_glob"] = f"{prefix}/**"
+            new_bounds.append(nr)
+        scoped["architecture_boundaries"] = new_bounds
+    if isinstance(raw.get("scoped_rules"), list):
+        new_scoped = []
+        for entry in raw["scoped_rules"]:
+            if not isinstance(entry, dict):
+                continue
+            ne = dict(entry)
+            ne["glob"] = _prefix_glob(str(ne.get("glob", "**/*")), prefix)
+            new_scoped.append(ne)
+        scoped["scoped_rules"] = new_scoped
+    return scoped
+
+
+def infer_architecture_preset(project_dir: str, stacks: list[str]) -> str:
+    """Infer the best architecture preset from folder layout and detected stacks."""
+    root = Path(project_dir)
+    if (root / "services").is_dir() or (root / "microservices").is_dir() or (
+        (root / "apps").is_dir() and (root / "packages").is_dir()
+    ):
+        return "microservices"
+    if "xcode/swift" in stacks and "nodejs" not in stacks:
+        return "ios-mvvm"
+    if "nodejs" in stacks:
+        pkg_path = root / "package.json"
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8")) if pkg_path.is_file() else {}
+            deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+            if any(fw in deps for fw in ("react", "next", "vue", "nuxt", "svelte", "vite")):
+                return "frontend"
+        except Exception:
+            pass
+    if "python" in stacks:
+        return "python-backend"
+    if "xcode/swift" in stacks:
+        return "ios-mvvm"
+    return "microservices" if "docker" in stacks else "frontend"
+
+
+def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir: str | None = None) -> dict[str, Any]:
+    """Generate a tailored starter .mcp-policy.json for iOS MVVM, Microservices, Frontend, or Python Backend."""
+    chosen = preset if preset in AVAILABLE_PRESETS and preset != "auto" else (
+        infer_architecture_preset(project_dir, stacks) if project_dir else "frontend"
+    )
+
+    if chosen == "ios-mvvm":
+        return {
+            "version": "1.0",
+            "preset": "ios-mvvm",
+            "check_syntax": True,
+            "reusable_paths": [
+                "Core",
+                "Shared",
+                "Utilities",
+                "DesignSystem",
+                "Components",
+                "Sources/Core",
+                "Sources/Shared",
+            ],
+            "banned_calls": [
+                {
+                    "id": "ios-no-fatal-error",
+                    "pattern": "fatalError(",
+                    "severity": "error",
+                    "file_globs": ["*.swift"],
+                    "message": "Avoid fatalError() in production iOS code.",
+                    "replacement": "Throw a typed Error or return Result/Optional and handle gracefully in UI.",
+                },
+                {
+                    "id": "ios-no-raw-print",
+                    "pattern": "print(",
+                    "severity": "warn",
+                    "file_globs": ["**/Views/**/*.swift", "**/Services/**/*.swift"],
+                    "message": "Avoid raw print() in production Swift code.",
+                    "replacement": "Use os.Logger or the shared AppLogger helper.",
+                },
+            ],
+            "banned_imports": [],
+            "architecture_boundaries": [
+                {
+                    "id": "ios-views-no-persistence-import",
+                    "from_glob": "**/Views/**/*.swift",
+                    "forbid_import": "CoreData",
+                    "severity": "error",
+                    "message": "SwiftUI/UIKit Views must not import CoreData directly.",
+                    "replacement": "Inject state and actions through a ViewModel.",
+                },
+                {
+                    "id": "ios-views-no-network-singleton",
+                    "from_glob": "**/Views/**/*.swift",
+                    "forbid_pattern": "URLSession\\.shared",
+                    "is_regex": True,
+                    "severity": "error",
+                    "message": "Views must not call URLSession.shared directly.",
+                    "replacement": "Route network calls through a ViewModel -> Service/Repository.",
+                },
+            ],
+            "scoped_rules": [
+                {
+                    "glob": "**/Views/**/*.swift",
+                    "rules": [
+                        "Keep Views declarative; move business logic and async networking to ViewModels.",
+                        "Reuse components from DesignSystem/ or Components/ via find_reusable before creating new UI primitives.",
+                    ],
+                },
+                {
+                    "glob": "**/ViewModels/**/*.swift",
+                    "rules": ["Annotate UI-driving ViewModels with @MainActor and depend on protocols for testability."],
+                },
+            ],
+            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+        }
+
+    if chosen == "microservices":
+        return {
+            "version": "1.0",
+            "preset": "microservices",
+            "check_syntax": True,
+            "reusable_paths": [
+                "packages/shared",
+                "libs/common",
+                "shared",
+                "common",
+                "pkg/shared",
+                "proto",
+            ],
+            "banned_calls": [
+                {
+                    "id": "no-eval",
+                    "pattern": "eval",
+                    "severity": "error",
+                    "file_globs": ["*.py", "*.ts", "*.tsx", "*.js", "*.jsx"],
+                    "message": "Avoid eval() across all services.",
+                    "replacement": "Use explicit parsers or validated schema decoders.",
+                }
+            ],
+            "banned_imports": [],
+            "architecture_boundaries": [
+                {
+                    "id": "ms-no-cross-service-internal-import",
+                    "from_glob": "services/**",
+                    "forbid_import": "/internal/",
+                    "severity": "error",
+                    "message": "Services must not import another service's internal/ package directly.",
+                    "replacement": "Communicate via shared contracts in packages/shared, proto/, or HTTP/gRPC clients.",
+                }
+            ],
+            "scoped_rules": [
+                {
+                    "glob": "services/**",
+                    "rules": [
+                        "Respect service isolation: never access another service's database or internal modules directly.",
+                        "Place a service-specific .mcp-policy.json inside any service folder to add stack-specific rules (Go, Java, Python, TS).",
+                    ],
+                }
+            ],
+            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+        }
+
+    if chosen == "frontend":
+        return {
+            "version": "1.0",
+            "preset": "frontend",
+            "check_syntax": True,
+            "reusable_paths": [
+                "src/components/ui",
+                "src/hooks",
+                "src/lib",
+                "src/utils",
+                "src/shared",
+                "components/ui",
+                "lib",
+            ],
+            "banned_calls": [
+                {
+                    "id": "fe-no-eval",
+                    "pattern": "eval",
+                    "severity": "error",
+                    "file_globs": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.vue", "*.svelte"],
+                    "message": "Avoid eval() in frontend code.",
+                    "replacement": "Use JSON.parse() or a typed lookup map.",
+                },
+                {
+                    "id": "fe-no-console-log",
+                    "pattern": "console.log",
+                    "severity": "warn",
+                    "file_globs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"],
+                    "message": "Avoid raw console.log in production frontend source.",
+                    "replacement": "Remove debug logs or use the shared logger utility.",
+                },
+            ],
+            "banned_imports": [],
+            "architecture_boundaries": [
+                {
+                    "id": "fe-ui-components-no-direct-api",
+                    "from_glob": "**/components/ui/**",
+                    "forbid_import": "/api/",
+                    "severity": "error",
+                    "message": "Reusable UI primitives must remain pure and not import API/service modules.",
+                    "replacement": "Pass data and callbacks via props from container/page components.",
+                },
+                {
+                    "id": "fe-components-no-raw-fetch",
+                    "from_glob": "**/components/**",
+                    "forbid_pattern": "\\bfetch\\s*\\(",
+                    "is_regex": True,
+                    "severity": "warn",
+                    "message": "Avoid raw fetch() inside UI components.",
+                    "replacement": "Use the shared API client or custom hook in src/hooks or src/lib.",
+                },
+            ],
+            "scoped_rules": [
+                {
+                    "glob": "**/components/**",
+                    "rules": [
+                        "Check src/components/ui and src/hooks via find_reusable before building new UI primitives or hooks.",
+                        "Keep presentational components stateless/pure where possible.",
+                    ],
+                }
+            ],
+            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+        }
+
+    # python-backend
+    return {
+        "version": "1.0",
+        "preset": "python-backend",
+        "check_syntax": True,
+        "reusable_paths": ["src/core", "src/shared", "src/utils", "app/core", "app/utils", "utils", "core"],
+        "banned_calls": [
+            {
+                "id": "py-no-eval",
+                "pattern": "eval",
+                "severity": "error",
+                "file_globs": ["*.py"],
+                "message": "Avoid eval() in Python backend code.",
+                "replacement": "Use json.loads() or ast.literal_eval().",
+            },
+            {
+                "id": "py-no-exec",
+                "pattern": "exec",
+                "severity": "error",
+                "file_globs": ["*.py"],
+                "message": "Avoid dynamic exec() calls.",
+                "replacement": "Refactor to explicit functions or dispatch tables.",
+            },
+        ],
+        "banned_imports": [],
+        "architecture_boundaries": [
+            {
+                "id": "py-routers-no-direct-db",
+                "from_glob": "**/routers/**/*.py",
+                "forbid_import": ".db",
+                "severity": "error",
+                "message": "API routers should not import DB layer directly.",
+                "replacement": "Delegate to a service or repository layer.",
+            }
+        ],
+        "scoped_rules": [
+            {
+                "glob": "**/*.py",
+                "rules": ["Reuse helpers from core/ or utils/ via find_reusable before creating duplicates."],
+            }
+        ],
+        "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+    }
+
+
+def _glob_to_regex(pat: str) -> re.Pattern[str]:
+    """Convert a POSIX glob (supporting ** for zero-or-more path segments) into a compiled regex."""
+    norm = pat.replace("\\", "/").strip()
+    out: list[str] = ["^"]
+    i = 0
+    n = len(norm)
+    while i < n:
+        if norm[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif norm[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif norm[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(norm[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _matches_any_glob(rel_path: str, globs: list[str] | None) -> bool:
+    if not globs:
+        return True
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    basename = os.path.basename(norm)
+    for g in globs:
+        pat = str(g).replace("\\", "/").lstrip("/")
+        if not pat:
+            continue
+        if "/" not in pat:
+            if fnmatch.fnmatch(basename, pat) or fnmatch.fnmatch(norm, pat):
+                return True
+        else:
+            if _glob_to_regex(pat).match(norm):
+                return True
+    return False
+
+
+def get_scoped_rules_for_file(rel_path: str, policy: dict[str, Any]) -> list[str]:
+    matched: list[str] = []
+    for entry in policy.get("scoped_rules") or []:
+        if not isinstance(entry, dict):
+            continue
+        glob_pat = entry.get("glob")
+        rules = entry.get("rules") or []
+        if glob_pat and _matches_any_glob(rel_path, [str(glob_pat)]):
+            for r in rules:
+                if isinstance(r, str) and r not in matched:
+                    matched.append(r)
+    return matched
+
+
+def _strip_line_comment(line: str, lang: str | None) -> str:
+    if lang == "python":
+        return line.split("#", 1)[0]
+    return line.split("//", 1)[0]
+
+
+def _python_ast_call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        parts: list[str] = [func.attr]
+        cur: Any = func.value
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return ""
+
+
+def _check_banned_calls(
+    rel_path: str,
+    lang: str | None,
+    source: str,
+    rules: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    py_tree: ast.AST | None = None
+    if lang == "python":
+        try:
+            py_tree = ast.parse(source, filename=rel_path)
+        except SyntaxError:
+            py_tree = None
+
+    lines = source.splitlines()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        if not _matches_any_glob(rel_path, rule.get("file_globs")):
+            continue
+        rule_id = str(rule.get("id", "banned-call"))
+        pattern = str(rule.get("pattern", "")).strip()
+        if not pattern:
+            continue
+        is_regex = bool(rule.get("is_regex", False))
+        severity = str(rule.get("severity", "error")).lower()
+        message = str(rule.get("message", f"Banned pattern '{pattern}' detected."))
+        replacement = rule.get("replacement")
+
+        if lang == "python" and py_tree is not None and not is_regex:
+            target = pattern.rstrip("(")
+            for node in ast.walk(py_tree):
+                if isinstance(node, ast.Call):
+                    call_name = _python_ast_call_name(node)
+                    if call_name == target or call_name.endswith(f".{target}"):
+                        violations.append(
+                            {
+                                "rule_id": rule_id,
+                                "severity": severity,
+                                "file": rel_path,
+                                "line": node.lineno,
+                                "message": message,
+                                "replacement": replacement,
+                                "matched": call_name,
+                            }
+                        )
+            continue
+
+        try:
+            if is_regex:
+                regex = re.compile(pattern)
+            else:
+                clean_pat = pattern.rstrip("(")
+                regex = re.compile(rf"\b{re.escape(clean_pat)}\s*\(")
+        except re.error as exc:
+            violations.append(
+                {
+                    "rule_id": rule_id,
+                    "severity": "warn",
+                    "file": rel_path,
+                    "line": 1,
+                    "message": f"Invalid regex in policy rule '{rule_id}': {exc}",
+                    "replacement": "Fix the regex pattern in .mcp-policy.json.",
+                }
+            )
+            continue
+
+        for idx, raw_line in enumerate(lines, start=1):
+            code_part = _strip_line_comment(raw_line, lang)
+            if regex.search(code_part):
+                violations.append(
+                    {
+                        "rule_id": rule_id,
+                        "severity": severity,
+                        "file": rel_path,
+                        "line": idx,
+                        "message": message,
+                        "replacement": replacement,
+                        "matched": code_part.strip()[:120],
+                    }
+                )
+    return violations
+
+
+def _check_imports_and_boundaries(
+    rel_path: str,
+    lang: str | None,
+    source: str,
+    imports: list[str],
+    banned_imports: list[dict[str, Any]],
+    boundaries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    for rule in banned_imports:
+        if not isinstance(rule, dict):
+            continue
+        if not _matches_any_glob(rel_path, rule.get("file_globs")):
+            continue
+        mod = str(rule.get("module", "")).strip()
+        if not mod:
+            continue
+        for imp in imports:
+            if imp == mod or imp.startswith(mod + ".") or imp.startswith(mod + "/"):
+                violations.append(
+                    {
+                        "rule_id": str(rule.get("id", "banned-import")),
+                        "severity": str(rule.get("severity", "error")).lower(),
+                        "file": rel_path,
+                        "line": 1,
+                        "message": str(rule.get("message", f"Import '{mod}' is disallowed.")),
+                        "replacement": rule.get("replacement"),
+                        "matched": imp,
+                    }
+                )
+
+    lines = source.splitlines()
+    for rule in boundaries:
+        if not isinstance(rule, dict):
+            continue
+        from_glob = rule.get("from_glob")
+        if not from_glob or not _matches_any_glob(rel_path, [str(from_glob)]):
+            continue
+
+        rule_id = str(rule.get("id", "arch-boundary"))
+        severity = str(rule.get("severity", "error")).lower()
+        message = str(rule.get("message", f"Architecture boundary violation in '{rel_path}'."))
+        replacement = rule.get("replacement")
+
+        forbid_import = str(rule.get("forbid_import", "")).strip()
+        if forbid_import:
+            for imp in imports:
+                if forbid_import in imp or fnmatch.fnmatch(imp, forbid_import):
+                    violations.append(
+                        {
+                            "rule_id": rule_id,
+                            "severity": severity,
+                            "file": rel_path,
+                            "line": 1,
+                            "message": message,
+                            "replacement": replacement,
+                            "matched": imp,
+                        }
+                    )
+
+        # Supports single-module architectures (e.g. Swift iOS apps) where types are visible without imports
+        forbid_pattern = str(rule.get("forbid_pattern", "")).strip()
+        if forbid_pattern:
+            is_regex = bool(rule.get("is_regex", False))
+            try:
+                regex = re.compile(forbid_pattern) if is_regex else re.compile(re.escape(forbid_pattern))
+            except re.error as exc:
+                violations.append(
+                    {
+                        "rule_id": rule_id,
+                        "severity": "warn",
+                        "file": rel_path,
+                        "line": 1,
+                        "message": f"Invalid forbid_pattern regex in rule '{rule_id}': {exc}",
+                        "replacement": "Fix forbid_pattern in .mcp-policy.json.",
+                    }
+                )
+                continue
+            for idx, raw_line in enumerate(lines, start=1):
+                code_part = _strip_line_comment(raw_line, lang)
+                if regex.search(code_part):
+                    violations.append(
+                        {
+                            "rule_id": rule_id,
+                            "severity": severity,
+                            "file": rel_path,
+                            "line": idx,
+                            "message": message,
+                            "replacement": replacement,
+                            "matched": code_part.strip()[:120],
+                        }
+                    )
+    return violations
+
+
+def evaluate_file_compliance(
+    project_dir: str,
+    rel_path: str,
+    source: str,
+    *,
+    policy: dict[str, Any] | None = None,
+    indexer: CodeIndexer | None = None,
+    run_duplicate_check: bool = True,
+) -> dict[str, Any]:
+    """Run deterministic syntax, banned-call, boundary, and reuse/duplicate checks on one file."""
+    norm_rel = rel_path.replace("\\", "/")
+    pol = policy if policy is not None else load_policy(project_dir, rel_path=norm_rel)
+    lang, _symbols, imports = extract_file_intel(norm_rel, source)
+    if lang is None:
+        lang = detect_language(norm_rel)
+
+    findings: list[dict[str, Any]] = []
+
+    if pol.get("check_syntax", True):
+        if lang == "python":
+            try:
+                ast.parse(source, filename=norm_rel)
+            except SyntaxError as exc:
+                findings.append(
+                    {
+                        "rule_id": "syntax-error",
+                        "severity": "error",
+                        "file": norm_rel,
+                        "line": exc.lineno or 1,
+                        "message": f"Python syntax error: {exc.msg}",
+                        "replacement": "Fix the syntax error before committing this patch.",
+                    }
+                )
+        elif norm_rel.lower().endswith(".json"):
+            try:
+                json.loads(source)
+            except json.JSONDecodeError as exc:
+                findings.append(
+                    {
+                        "rule_id": "json-syntax-error",
+                        "severity": "error",
+                        "file": norm_rel,
+                        "line": exc.lineno,
+                        "message": f"Invalid JSON: {exc.msg}",
+                        "replacement": "Fix JSON formatting.",
+                    }
+                )
+
+    findings.extend(_check_banned_calls(norm_rel, lang, source, pol.get("banned_calls") or []))
+    findings.extend(
+        _check_imports_and_boundaries(
+            norm_rel,
+            lang,
+            source,
+            imports,
+            pol.get("banned_imports") or [],
+            pol.get("architecture_boundaries") or [],
+        )
+    )
+
+    dup_cfg = pol.get("duplicate_check") or {}
+    if run_duplicate_check and dup_cfg.get("enabled", True) and indexer is not None:
+        dups = indexer.find_duplicates(
+            project_dir,
+            norm_rel,
+            source,
+            min_lines=int(dup_cfg.get("min_lines", 6)),
+            similarity_threshold=float(dup_cfg.get("similarity_threshold", 0.75)),
+            reusable_paths=pol.get("reusable_paths") or list(DEFAULT_REUSABLE_PATHS),
+        )
+        dup_sev = str(dup_cfg.get("severity", "warn")).lower()
+        for d in dups:
+            findings.append(
+                {
+                    "rule_id": "code-reuse-duplicate",
+                    "severity": dup_sev,
+                    "file": norm_rel,
+                    "line": d["target_line"],
+                    "message": (
+                        f"Code block overlaps ({int(d['similarity'] * 100)}%) with existing "
+                        f"{d['existing_file']}:{d['existing_line']}."
+                    ),
+                    "replacement": f"Inspect and reuse existing logic in {d['existing_file']} instead of duplicating.",
+                    "existing_file": d["existing_file"],
+                    "existing_line": d["existing_line"],
+                }
+            )
+
+    errors = [f for f in findings if f.get("severity") == "error"]
+    warnings = [f for f in findings if f.get("severity") != "error"]
+    scoped = get_scoped_rules_for_file(norm_rel, pol)
+
+    return {
+        "ok": len(errors) == 0,
+        "file": norm_rel,
+        "policy_sources": pol.get("sources") or [pol.get("source")],
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+        "scoped_rules": scoped,
+    }

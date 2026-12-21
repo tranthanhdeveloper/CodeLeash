@@ -1,0 +1,67 @@
+{
+  "version": "1.0",
+  "preset": "frontend",
+  "check_syntax": true,
+  "reusable_paths": [
+    "src/components/ui",
+    "src/hooks",
+    "src/lib",
+    "src/utils",
+    "src/shared",
+    "components/ui",
+    "lib"
+  ],
+  "banned_calls": [
+    {
+      "id": "fe-no-eval",
+      "pattern": "eval",
+      "severity": "error",
+      "file_globs": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.vue", "*.svelte"],
+      "message": "Avoid eval() in frontend code.",
+      "replacement": "Use JSON.parse() or a typed lookup map."
+    },
+    {
+      "id": "fe-no-console-log",
+      "pattern": "console.log",
+      "severity": "warn",
+      "file_globs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"],
+      "message": "Avoid raw console.log in production frontend source.",
+      "replacement": "Remove debug logs or use the shared logger utility."
+    }
+  ],
+  "banned_imports": [],
+  "architecture_boundaries": [
+    {
+      "id": "fe-ui-components-no-direct-api",
+      "from_glob": "**/components/ui/**",
+      "forbid_import": "/api/",
+      "severity": "error",
+      "message": "Reusable UI primitives must remain pure and not import API/service modules.",
+      "replacement": "Pass data and callbacks via props from container/page components."
+    },
+    {
+      "id": "fe-components-no-raw-fetch",
+      "from_glob": "**/components/**",
+      "forbid_pattern": "\\bfetch\\s*\\(",
+      "is_regex": true,
+      "severity": "warn",
+      "message": "Avoid raw fetch() inside UI components.",
+      "replacement": "Use the shared API client or custom hook in src/hooks or src/lib."
+    }
+  ],
+  "scoped_rules": [
+    {
+      "glob": "**/components/**",
+      "rules": [
+        "Check src/components/ui and src/hooks via find_reusable before building new UI primitives or hooks.",
+        "Keep presentational components stateless/pure where possible."
+      ]
+    }
+  ],
+  "duplicate_check": {
+    "enabled": true,
+    "min_lines": 6,
+    "similarity_threshold": 0.75,
+    "severity": "warn"
+  }
+}

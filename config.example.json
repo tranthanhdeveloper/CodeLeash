@@ -1,0 +1,11 @@
+{
+  "allowed_roots": [
+    "/Users/thanhtran/devs/LumaWake"
+  ],
+  "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+  "allow_dotenv_read": false,
+  "allow_docker_exec": true,
+  "allow_docker_compose_down_volumes": false,
+  "max_timeout_sec": 900,
+  "max_concurrent_services": 5
+}

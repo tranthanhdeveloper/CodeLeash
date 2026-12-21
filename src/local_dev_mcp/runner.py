@@ -1,0 +1,330 @@
+"""Safe subprocess runner with LaunchAgent delegation, cancellation, progress, dir locks, and audit log."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from . import SERVER_NAME
+from .config import DEFAULT_TIMEOUT_SEC, ServerConfig, build_macos_path, truncate_output
+
+ProgressFn = Callable[[float, str, Optional[float]], None]
+
+
+def log_stderr(msg: str) -> None:
+    sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
+    sys.stderr.flush()
+
+
+class CommandRunner:
+    """Executes allowlisted commands via LaunchAgent (when active) or local subprocess."""
+
+    def __init__(self, config: ServerConfig, *, allow_agent_delegate: bool = True) -> None:
+        self.config = config
+        self.allow_agent_delegate = allow_agent_delegate
+        self._active_lock = threading.Lock()
+        self._active_procs: dict[str | int, subprocess.Popen[str]] = {}
+        self._cancelled_ids: set[str | int] = set()
+        self._dir_locks_guard = threading.Lock()
+        self._dir_locks: dict[str, threading.Lock] = {}
+
+    def get_dir_lock(self, cwd: str) -> threading.Lock:
+        with self._dir_locks_guard:
+            if cwd not in self._dir_locks:
+                self._dir_locks[cwd] = threading.Lock()
+            return self._dir_locks[cwd]
+
+    def write_audit(self, entry: dict[str, Any]) -> None:
+        try:
+            self.config.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+            record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}
+            with self.config.audit_log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            log_stderr(f"Audit log write failed: {exc}")
+
+    def read_recent_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        if not self.config.audit_log_path.is_file():
+            return []
+        try:
+            lines = self.config.audit_log_path.read_text(encoding="utf-8").splitlines()
+            return [json.loads(line) for line in lines[-limit:] if line.strip()]
+        except Exception:
+            return []
+
+    def _should_use_agent(self) -> bool:
+        if not self.allow_agent_delegate or self.config.agent_mode == "off":
+            return False
+        if self.config.agent_mode == "always":
+            return True
+        from .agent import check_agent_health
+
+        health = check_agent_health(self.config, timeout_sec=0.5)
+        return bool(health.get("reachable") and health.get("ok"))
+
+    def cancel(self, req_id: str | int) -> bool:
+        with self._active_lock:
+            self._cancelled_ids.add(req_id)
+            proc = self._active_procs.get(req_id)
+        if proc is not None:
+            kill_process_group(proc)
+            return True
+        if self.allow_agent_delegate and self.config.agent_mode != "off":
+            from .agent import call_agent_cancel
+
+            return call_agent_cancel(self.config, req_id)
+        return False
+
+    def cancel_all(self) -> None:
+        """Terminate all in-flight subprocesses cleanly on server shutdown."""
+        with self._active_lock:
+            procs = list(self._active_procs.values())
+            self._active_procs.clear()
+        for proc in procs:
+            if proc.poll() is None:
+                kill_process_group(proc)
+
+    def run(
+        self,
+        cmd: list[str],
+        cwd: str,
+        *,
+        timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+        use_xcode_env: bool = False,
+        extra_env: Optional[dict[str, str]] = None,
+        req_id: Optional[str | int] = None,
+        on_progress: Optional[ProgressFn] = None,
+        progress_label: str = "Running command",
+        serialize_dir: bool = False,
+    ) -> dict[str, Any]:
+        if self._should_use_agent():
+            from .agent import call_agent_run
+
+            stop_hb = threading.Event()
+            started = time.monotonic()
+
+            def heartbeat() -> None:
+                tick = 0
+                while not stop_hb.wait(5.0):
+                    tick += 1
+                    elapsed = int(time.monotonic() - started)
+                    if on_progress:
+                        on_progress(float(tick), f"{progress_label} via LaunchAgent ({elapsed}s elapsed)...", None)
+
+            if on_progress:
+                on_progress(0.0, f"{progress_label} via LaunchAgent...", None)
+                threading.Thread(target=heartbeat, daemon=True).start()
+
+            try:
+                return call_agent_run(
+                    self.config,
+                    {
+                        "cmd": cmd,
+                        "cwd": cwd,
+                        "timeout_sec": timeout_sec,
+                        "use_xcode_env": use_xcode_env,
+                        "extra_env": extra_env,
+                        "req_id": req_id,
+                        "serialize_dir": serialize_dir,
+                    },
+                    timeout_sec=timeout_sec,
+                )
+            except Exception as exc:
+                if self.config.agent_mode == "always":
+                    return {
+                        "ok": False,
+                        "exit_code": -1,
+                        "command": cmd,
+                        "cwd": cwd,
+                        "execution_backend": "launch_agent",
+                        "error": f"LaunchAgent request failed: {exc}",
+                    }
+                log_stderr(f"LaunchAgent unavailable ({exc}); falling back to local subprocess.")
+            finally:
+                stop_hb.set()
+
+        if serialize_dir:
+            with self.get_dir_lock(cwd):
+                return self._run_impl(
+                    cmd,
+                    cwd,
+                    timeout_sec=timeout_sec,
+                    use_xcode_env=use_xcode_env,
+                    extra_env=extra_env,
+                    req_id=req_id,
+                    on_progress=on_progress,
+                    progress_label=progress_label,
+                )
+        return self._run_impl(
+            cmd,
+            cwd,
+            timeout_sec=timeout_sec,
+            use_xcode_env=use_xcode_env,
+            extra_env=extra_env,
+            req_id=req_id,
+            on_progress=on_progress,
+            progress_label=progress_label,
+        )
+
+    def _run_impl(
+        self,
+        cmd: list[str],
+        cwd: str,
+        *,
+        timeout_sec: int,
+        use_xcode_env: bool,
+        extra_env: Optional[dict[str, str]],
+        req_id: Optional[str | int],
+        on_progress: Optional[ProgressFn],
+        progress_label: str,
+    ) -> dict[str, Any]:
+        timeout_sec = max(5, min(int(timeout_sec), self.config.max_timeout_sec))
+        env = os.environ.copy()
+        env["PATH"] = build_macos_path(self.config.extra_paths)
+        if use_xcode_env and self.config.developer_dir:
+            env["DEVELOPER_DIR"] = self.config.developer_dir
+        if extra_env:
+            env.update(extra_env)
+
+        started = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            return {
+                "ok": False,
+                "exit_code": -1,
+                "command": cmd,
+                "cwd": cwd,
+                "execution_backend": "local",
+                "error": f"Executable not found: {cmd[0]} (PATH={env['PATH']})",
+            }
+
+        if req_id is not None:
+            with self._active_lock:
+                if req_id in self._cancelled_ids:
+                    kill_process_group(proc)
+                    return {
+                        "ok": False,
+                        "exit_code": -1,
+                        "cancelled": True,
+                        "command": cmd,
+                        "cwd": cwd,
+                        "execution_backend": "local",
+                    }
+                self._active_procs[req_id] = proc
+
+        stop_hb = threading.Event()
+
+        def heartbeat() -> None:
+            tick = 0
+            while not stop_hb.wait(5.0):
+                tick += 1
+                elapsed = int(time.monotonic() - started)
+                if on_progress:
+                    on_progress(float(tick), f"{progress_label} ({elapsed}s elapsed)...", None)
+
+        if on_progress:
+            on_progress(0.0, f"{progress_label}...", None)
+            threading.Thread(target=heartbeat, daemon=True).start()
+
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_process_group(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+        finally:
+            stop_hb.set()
+            was_cancelled = False
+            if req_id is not None:
+                with self._active_lock:
+                    self._active_procs.pop(req_id, None)
+                    was_cancelled = req_id in self._cancelled_ids
+                    self._cancelled_ids.discard(req_id)
+
+        duration = round(time.monotonic() - started, 2)
+        if timed_out:
+            result: dict[str, Any] = {
+                "ok": False,
+                "exit_code": -1,
+                "timed_out": True,
+                "duration_sec": duration,
+                "command": cmd,
+                "cwd": cwd,
+                "execution_backend": "local",
+                "error": f"Command timed out after {timeout_sec}s",
+                "stdout": truncate_output(stdout or ""),
+                "stderr": truncate_output(stderr or ""),
+            }
+        elif was_cancelled:
+            result = {
+                "ok": False,
+                "exit_code": -1,
+                "cancelled": True,
+                "duration_sec": duration,
+                "command": cmd,
+                "cwd": cwd,
+                "execution_backend": "local",
+                "stdout": truncate_output(stdout or ""),
+                "stderr": truncate_output(stderr or ""),
+            }
+        else:
+            result = {
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "duration_sec": duration,
+                "command": cmd,
+                "cwd": cwd,
+                "execution_backend": "local",
+                "stdout": truncate_output(stdout or ""),
+                "stderr": truncate_output(stderr or ""),
+            }
+
+        self.write_audit({
+            "cmd": cmd,
+            "cwd": cwd,
+            "ok": result["ok"],
+            "exit_code": result["exit_code"],
+            "duration_sec": duration,
+            "timed_out": timed_out,
+            "cancelled": was_cancelled,
+            "backend": "local" if self.allow_agent_delegate else "launch_agent",
+        })
+        return result
+
+
+def kill_process_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass

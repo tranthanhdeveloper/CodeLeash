@@ -1,0 +1,217 @@
+"""Code compliance tools: check_compliance, list_policies, and init_policy."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from ..config import MAX_READ_FILE_BYTES, is_blocked_sensitive_path
+from ..indexer import CodeIndexer, detect_language
+from ..policy import (
+    AVAILABLE_PRESETS,
+    POLICY_FILENAME,
+    evaluate_file_compliance,
+    generate_starter_policy,
+    get_scoped_rules_for_file,
+    load_policy,
+)
+from ..registry import Registry, ToolContext
+from .workspace import detect_project_stacks
+
+
+def _indexer_for(ctx: ToolContext) -> CodeIndexer:
+    return CodeIndexer(state_dir=ctx.config.audit_log_path.parent / "indexes")
+
+
+def _discover_git_changed_files(project_dir: str, ctx: ToolContext) -> list[str]:
+    res = ctx.runner.run(
+        ["git", "status", "--porcelain"],
+        cwd=project_dir,
+        timeout_sec=15,
+        req_id=ctx.req_id,
+    )
+    if not res.get("ok"):
+        return []
+    files: list[str] = []
+    for line in (res.get("stdout") or "").splitlines():
+        if len(line) < 4:
+            continue
+        status = line[:2]
+        if "D" in status:
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel = rel.strip('"')
+        full = os.path.join(project_dir, rel)
+        if os.path.isfile(full) and not is_blocked_sensitive_path(full):
+            files.append(rel.replace(os.sep, "/"))
+    return files
+
+
+def _handle_list_policies(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_file = args.get("file_path")
+    rel: str | None = None
+    if raw_file:
+        full = ctx.guard.resolve_file(str(raw_file), base_dir=project_dir)
+        rel = os.path.relpath(full, project_dir).replace(os.sep, "/")
+
+    pol = load_policy(project_dir, rel_path=rel)
+    result: dict[str, Any] = {
+        "ok": True,
+        "project_dir": project_dir,
+        "policy": pol,
+    }
+    if rel:
+        result["file_path"] = rel
+        result["matching_scoped_rules"] = get_scoped_rules_for_file(rel, pol)
+    return result
+
+
+def _handle_init_policy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    overwrite = bool(args.get("overwrite", False))
+    preset = str(args.get("preset", "auto")).strip().lower()
+    if preset not in AVAILABLE_PRESETS:
+        raise ValueError(f"Unsupported preset '{preset}'. Choose one of {AVAILABLE_PRESETS}.")
+
+    target = Path(ctx.guard.resolve_new_file(POLICY_FILENAME, base_dir=project_dir))
+    if target.exists() and not overwrite:
+        return {
+            "ok": False,
+            "error": f"{POLICY_FILENAME} already exists at {target}. Pass overwrite=true to replace it.",
+            "policy_path": str(target),
+        }
+    detected = detect_project_stacks(project_dir)
+    starter = generate_starter_policy(
+        detected.get("stacks") or [],
+        preset=preset,
+        project_dir=project_dir,
+    )
+    target.write_text(json.dumps(starter, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {
+        "ok": True,
+        "policy_path": str(target),
+        "preset": starter.get("preset"),
+        "detected_stacks": detected.get("stacks") or [],
+        "policy": starter,
+    }
+
+
+def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_files = args.get("files")
+    run_dup = bool(args.get("check_duplicates", True))
+
+    target_rels: list[str] = []
+    if isinstance(raw_files, list) and raw_files:
+        for item in raw_files:
+            full = ctx.guard.resolve_file(str(item), base_dir=project_dir)
+            target_rels.append(os.path.relpath(full, project_dir).replace(os.sep, "/"))
+    else:
+        target_rels = _discover_git_changed_files(project_dir, ctx)
+
+    if not target_rels:
+        return {
+            "ok": True,
+            "project_dir": project_dir,
+            "checked_files": 0,
+            "error_count": 0,
+            "warning_count": 0,
+            "errors": [],
+            "warnings": [],
+            "note": "No changed files found in git status. Pass 'files' explicitly to audit specific files.",
+        }
+
+    indexer = _indexer_for(ctx)
+    all_errors: list[dict[str, Any]] = []
+    all_warnings: list[dict[str, Any]] = []
+    checked: list[str] = []
+
+    for rel in target_rels[:50]:
+        full = os.path.join(project_dir, rel)
+        if not os.path.isfile(full) or os.path.getsize(full) > MAX_READ_FILE_BYTES:
+            continue
+        if detect_language(rel) is None and not rel.lower().endswith(".json"):
+            continue
+        source = Path(full).read_text(encoding="utf-8", errors="replace")
+        pol = load_policy(project_dir, rel_path=rel)
+        res = evaluate_file_compliance(
+            project_dir,
+            rel,
+            source,
+            policy=pol,
+            indexer=indexer,
+            run_duplicate_check=run_dup,
+        )
+        checked.append(rel)
+        all_errors.extend(res["errors"])
+        all_warnings.extend(res["warnings"])
+
+    return {
+        "ok": len(all_errors) == 0,
+        "project_dir": project_dir,
+        "checked_files": len(checked),
+        "files": checked,
+        "error_count": len(all_errors),
+        "warning_count": len(all_warnings),
+        "errors": all_errors,
+        "warnings": all_warnings,
+    }
+
+
+def register(registry: Registry) -> None:
+    registry.register_tool(
+        name="check_compliance",
+        description=(
+            "Run deterministic compliance checks (syntax, banned calls/APIs, banned imports, "
+            "architecture boundaries, and duplicate code detection) with hierarchical monorepo policy merging."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of file paths. Defaults to modified/untracked files from git status.",
+                },
+                "check_duplicates": {"type": "boolean", "default": True},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_check_compliance,
+    )
+    registry.register_tool(
+        name="list_policies",
+        description="Inspect active .mcp-policy.json rules (including hierarchically merged service policies when file_path is passed).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "file_path": {"type": "string", "description": "Optional file path to resolve nested policies and show matching scoped_rules."},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_list_policies,
+    )
+    registry.register_tool(
+        name="init_policy",
+        description="Create a starter .mcp-policy.json tailored to the project's architecture preset (auto, ios-mvvm, microservices, frontend, python-backend).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "preset": {"type": "string", "enum": list(AVAILABLE_PRESETS), "default": "auto"},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_init_policy,
+    )

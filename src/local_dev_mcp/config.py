@@ -1,0 +1,387 @@
+"""Configuration, macOS PATH enrichment, LaunchAgent token, fail-closed RootGuard, and secret redaction."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "local-dev-mcp" / "config.json"
+LEGACY_CONFIG_PATH = Path.home() / ".config" / "local-verify-mcp" / "allowed_roots.json"
+DEFAULT_AUDIT_PATH = Path.home() / ".local" / "state" / "local-dev-mcp" / "audit.jsonl"
+DEFAULT_AGENT_TOKEN_PATH = Path.home() / ".config" / "local-dev-mcp" / "agent.token"
+DEFAULT_AGENT_HOST = "127.0.0.1"
+DEFAULT_AGENT_PORT = 47821
+
+DEFAULT_TIMEOUT_SEC = 180
+MAX_TIMEOUT_SEC = 900
+MAX_OUTPUT_CHARS = 28_000
+MAX_READ_FILE_LINES = 400
+MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5 MB guard against reading huge logs/dumps
+MAX_CONCURRENT_SERVICES = 5
+
+IGNORED_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    ".build",
+    "DerivedData",
+    "Pods",
+    ".swiftpm",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+    "coverage",
+    ".turbo",
+    ".cache",
+})
+
+BLOCKED_FILE_PATTERNS = (
+    re.compile(r"(^|/)\.env(\..+)?$", re.IGNORECASE),
+    re.compile(r"\.(pem|key|p12|pfx|mobileprovision|jks|keystore)$", re.IGNORECASE),
+    re.compile(r"(^|/)(id_rsa|id_ed25519|secrets?\.(json|ya?ml))$", re.IGNORECASE),
+)
+
+SECRET_PATTERNS = (
+    re.compile(r"(gh[pousr]_[A-Za-z0-9_]{20,})"),
+    re.compile(r"(sk-[A-Za-z0-9_-]{20,})"),
+    re.compile(r"(AIza[0-9A-Za-z_-]{30,})"),
+    re.compile(r"(xox[baprs]-[A-Za-z0-9-]{10,})"),
+    re.compile(r"(AKIA[0-9A-Z]{16})"),
+    re.compile(r"(Bearer\s+[A-Za-z0-9._-]{20,})", re.IGNORECASE),
+    re.compile(
+        r"((?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|DATABASE_URL)\s*[:=]\s*['\"]?[^\s'\",;]{8,})",
+        re.IGNORECASE,
+    ),
+)
+
+
+@dataclass
+class ServerConfig:
+    allowed_roots: list[str] = field(default_factory=list)
+    developer_dir: Optional[str] = None
+    extra_paths: list[str] = field(default_factory=list)
+    audit_log_path: Path = DEFAULT_AUDIT_PATH
+    allow_dotenv_read: bool = False
+    allow_docker_exec: bool = True
+    allow_docker_compose_down_volumes: bool = False
+    max_timeout_sec: int = MAX_TIMEOUT_SEC
+    max_concurrent_services: int = MAX_CONCURRENT_SERVICES
+    config_path: Path = DEFAULT_CONFIG_PATH
+    agent_host: str = DEFAULT_AGENT_HOST
+    agent_port: int = DEFAULT_AGENT_PORT
+    agent_token_path: Path = DEFAULT_AGENT_TOKEN_PATH
+    agent_mode: str = "auto"  # "auto" | "always" | "off"
+
+    @property
+    def agent_url(self) -> str:
+        return f"http://{self.agent_host}:{self.agent_port}"
+
+
+def redact_secrets(text: str) -> str:
+    """Mask common tokens, API keys, and credential assignments."""
+    for pat in SECRET_PATTERNS:
+        text = pat.sub("[REDACTED]", text)
+    return text
+
+
+def truncate_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    """Redact secrets and truncate long output while keeping head + tail."""
+    text = redact_secrets(text)
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    tail = limit - head - 80
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n\n... [{omitted} chars omitted] ...\n\n{text[-tail:]}"
+
+
+def is_blocked_sensitive_path(path: str) -> bool:
+    """Return True if path matches .env, private keys, or secret config patterns."""
+    norm = path.replace("\\", "/")
+    return any(pat.search(norm) for pat in BLOCKED_FILE_PATTERNS)
+
+
+def assert_safe_value(value: str, label: str, *, allow_leading_dash: bool = False) -> str:
+    """Reject empty values, null bytes, newlines, or option-injection leading dashes."""
+    if not value or not isinstance(value, str):
+        raise ValueError(f"Missing or invalid {label}.")
+    if any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Control characters are not allowed in {label}.")
+    if not allow_leading_dash and value.startswith("-"):
+        raise ValueError(f"Invalid {label}: cannot start with '-'.")
+    return value
+
+
+def read_agent_token(token_path: Path) -> Optional[str]:
+    """Read local LaunchAgent bearer token if present."""
+    try:
+        if token_path.is_file():
+            val = token_path.read_text(encoding="utf-8").strip()
+            return val or None
+    except Exception:
+        pass
+    return None
+
+
+def get_or_create_agent_token(token_path: Path) -> str:
+    """Read or create a 256-bit random token stored with 0600 permissions."""
+    existing = read_agent_token(token_path)
+    if existing:
+        return existing
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(32)
+    token_path.write_text(token + "\n", encoding="utf-8")
+    try:
+        os.chmod(token_path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+def build_macos_path(extra_paths: Optional[list[str]] = None) -> str:
+    """Augment PATH so GUI MCP clients (Cursor/Claude Desktop/Gemini) find Homebrew, Docker, Node, nvm, bun."""
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    home = Path.home()
+
+    candidates: list[str] = list(extra_paths or [])
+    candidates.extend([
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+        str(home / ".volta" / "bin"),
+        str(home / ".bun" / "bin"),
+        str(home / ".local" / "bin"),
+        str(home / ".cargo" / "bin"),
+        str(home / ".asdf" / "shims"),
+        str(home / ".mise" / "shims"),
+    ])
+
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        versions = sorted(
+            (p / "bin" for p in nvm_dir.iterdir() if (p / "bin").is_dir()),
+            reverse=True,
+        )
+        if versions:
+            candidates.append(str(versions[0]))
+
+    seen = set(parts)
+    for cand in candidates:
+        expanded = os.path.expanduser(cand)
+        if expanded not in seen and os.path.isdir(expanded):
+            parts.append(expanded)
+            seen.add(expanded)
+
+    return os.pathsep.join(parts)
+
+
+def detect_developer_dir(explicit: Optional[str] = None) -> Optional[str]:
+    """Resolve full Xcode Developer directory on macOS."""
+    for candidate in (
+        explicit,
+        os.environ.get("MCP_DEV_DEVELOPER_DIR"),
+        os.environ.get("MCP_VERIFY_DEVELOPER_DIR"),
+        "/Applications/Xcode.app/Contents/Developer",
+    ):
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def load_config(
+    config_path_override: Optional[str] = None,
+    cli_roots: Optional[list[str]] = None,
+) -> ServerConfig:
+    """Load config from env vars, config file, and optional CLI overrides."""
+    cfg_path = Path(
+        config_path_override
+        or os.environ.get("MCP_DEV_CONFIG")
+        or os.environ.get("MCP_VERIFY_CONFIG")
+        or str(DEFAULT_CONFIG_PATH)
+    ).expanduser()
+
+    file_data: dict[str, Any] = {}
+    chosen_path = cfg_path
+    if cfg_path.is_file():
+        file_data = _read_json_file(cfg_path)
+    elif not config_path_override and LEGACY_CONFIG_PATH.is_file():
+        chosen_path = LEGACY_CONFIG_PATH
+        file_data = _read_json_file(LEGACY_CONFIG_PATH)
+
+    raw_roots: list[str] = []
+    if cli_roots:
+        raw_roots.extend(cli_roots)
+
+    for env_key in ("MCP_DEV_ALLOWED_ROOTS", "MCP_VERIFY_ALLOWED_ROOTS"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            raw_roots.extend(p.strip() for p in env_val.split(os.pathsep) if p.strip())
+
+    file_roots = file_data.get("allowed_roots", [])
+    if isinstance(file_roots, list):
+        raw_roots.extend(str(p).strip() for p in file_roots if isinstance(p, str) and p.strip())
+
+    seen: set[str] = set()
+    unique_roots: list[str] = []
+    for raw in raw_roots:
+        resolved = os.path.realpath(os.path.expanduser(raw))
+        if resolved not in seen and os.path.isdir(resolved):
+            seen.add(resolved)
+            unique_roots.append(resolved)
+
+    extra_paths = file_data.get("extra_paths", [])
+    if not isinstance(extra_paths, list):
+        extra_paths = []
+
+    audit_path = Path(
+        os.environ.get("MCP_DEV_AUDIT_LOG")
+        or os.environ.get("MCP_VERIFY_AUDIT_LOG")
+        or str(file_data.get("audit_log_path", DEFAULT_AUDIT_PATH))
+    ).expanduser()
+
+    agent_port = int(os.environ.get("MCP_DEV_AGENT_PORT") or file_data.get("agent_port", DEFAULT_AGENT_PORT))
+    agent_token_path = Path(
+        os.environ.get("MCP_DEV_AGENT_TOKEN_PATH")
+        or str(file_data.get("agent_token_path", DEFAULT_AGENT_TOKEN_PATH))
+    ).expanduser()
+    agent_mode = str(os.environ.get("MCP_DEV_AGENT_MODE") or file_data.get("agent_mode", "auto")).lower()
+    if agent_mode not in {"auto", "always", "off"}:
+        agent_mode = "auto"
+
+    return ServerConfig(
+        allowed_roots=unique_roots,
+        developer_dir=detect_developer_dir(file_data.get("developer_dir")),
+        extra_paths=[str(p) for p in extra_paths if isinstance(p, str) and p.strip()],
+        audit_log_path=audit_path,
+        allow_dotenv_read=bool(file_data.get("allow_dotenv_read", False)),
+        allow_docker_exec=bool(file_data.get("allow_docker_exec", True)),
+        allow_docker_compose_down_volumes=bool(file_data.get("allow_docker_compose_down_volumes", False)),
+        max_timeout_sec=int(file_data.get("max_timeout_sec", MAX_TIMEOUT_SEC)),
+        max_concurrent_services=int(file_data.get("max_concurrent_services", MAX_CONCURRENT_SERVICES)),
+        config_path=chosen_path,
+        agent_host=DEFAULT_AGENT_HOST,
+        agent_port=agent_port,
+        agent_token_path=agent_token_path,
+        agent_mode=agent_mode,
+    )
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {"allowed_roots": data}
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+class RootGuard:
+    """Fail-closed filesystem boundary enforcement for approved folders."""
+
+    def __init__(self, config: ServerConfig) -> None:
+        self.config = config
+
+    def roots(self) -> list[str]:
+        return list(self.config.allowed_roots)
+
+    def ensure_within_roots(self, candidate: str) -> str:
+        roots = self.config.allowed_roots
+        if not roots:
+            raise PermissionError(
+                "No approved folders configured. Set MCP_DEV_ALLOWED_ROOTS "
+                f"or create {self.config.config_path}."
+            )
+        for root in roots:
+            try:
+                if os.path.commonpath([candidate, root]) == root:
+                    return candidate
+            except ValueError:
+                continue
+        raise PermissionError(f"Path '{candidate}' is outside approved folders: {roots}")
+
+    def resolve_dir(self, raw_path: str) -> str:
+        if not raw_path or not isinstance(raw_path, str):
+            raise ValueError("Missing required parameter: project_dir.")
+        candidate = os.path.realpath(os.path.expanduser(raw_path))
+        if not os.path.isdir(candidate):
+            raise ValueError(f"Directory does not exist: {raw_path}")
+        return self.ensure_within_roots(candidate)
+
+    def resolve_path_entry(self, raw_path: str, *, base_dir: Optional[str] = None) -> str:
+        """Resolve an existing file or directory bundle (e.g. .xcodeproj / .xcworkspace) inside roots."""
+        if not raw_path or not isinstance(raw_path, str):
+            raise ValueError("Missing required path.")
+        expanded = os.path.expanduser(raw_path)
+        if base_dir and not os.path.isabs(expanded):
+            expanded = os.path.join(base_dir, expanded)
+        candidate = os.path.realpath(expanded)
+        self.ensure_within_roots(candidate)
+        if not os.path.exists(candidate):
+            raise ValueError(f"Path does not exist: {raw_path}")
+        return candidate
+
+    def resolve_file(self, raw_path: str, *, base_dir: Optional[str] = None, check_blocked: bool = True) -> str:
+        if not raw_path or not isinstance(raw_path, str):
+            raise ValueError("Missing required file path.")
+        expanded = os.path.expanduser(raw_path)
+        if base_dir and not os.path.isabs(expanded):
+            expanded = os.path.join(base_dir, expanded)
+        candidate = os.path.realpath(expanded)
+        self.ensure_within_roots(candidate)
+        if not os.path.isfile(candidate):
+            raise ValueError(f"File does not exist: {raw_path}")
+        if check_blocked and not self.config.allow_dotenv_read and is_blocked_sensitive_path(candidate):
+            raise PermissionError(
+                f"Reading sensitive file '{os.path.basename(candidate)}' is blocked by default."
+            )
+        return candidate
+
+    def resolve_new_file(self, raw_path: str, *, base_dir: str) -> str:
+        """Resolve a target output file path (which may not exist yet) inside approved roots."""
+        if not raw_path or not isinstance(raw_path, str):
+            raise ValueError("Missing required output file path.")
+        expanded = os.path.expanduser(raw_path)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(base_dir, expanded)
+        candidate = os.path.realpath(expanded)
+        return self.ensure_within_roots(candidate)
+
+    def validate_args(self, args: list[str], cwd: str) -> list[str]:
+        """Ensure command arguments don't contain path escapes outside approved roots."""
+        clean: list[str] = []
+        for raw in args:
+            if not isinstance(raw, str):
+                raise ValueError("All command arguments must be strings.")
+            if "\x00" in raw:
+                raise ValueError("Null byte not allowed in arguments.")
+            candidate_token = raw.split("=", 1)[1] if raw.startswith("-") and "=" in raw else raw
+            if (
+                candidate_token.startswith("~")
+                or candidate_token.startswith("/")
+                or ".." in Path(candidate_token).parts
+            ):
+                if not candidate_token.startswith(("http://", "https://", "/dev/null")):
+                    resolved = os.path.realpath(
+                        os.path.expanduser(
+                            candidate_token
+                            if os.path.isabs(os.path.expanduser(candidate_token))
+                            else os.path.join(cwd, candidate_token)
+                        )
+                    )
+                    self.ensure_within_roots(resolved)
+            clean.append(raw)
+        return clean
