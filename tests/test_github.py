@@ -1,0 +1,317 @@
+"""Hermetic unit tests for CodeLeash v4.1.0 GitHub toolset (tools/github.py & github://prs/open)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from local_dev_mcp.cli import build_registry
+from local_dev_mcp.config import RootGuard, ServerConfig
+from local_dev_mcp.lessons import LessonStore
+from local_dev_mcp.quality_gate import QualityGateStore, compute_workspace_fingerprint
+from local_dev_mcp.registry import ToolContext
+from local_dev_mcp.services import ServiceManager
+
+
+class _FakeRunner:
+    """Deterministic fake CommandRunner for offline GitHub CLI unit tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.branch: str = "feat/github-tools"
+        self.gh_installed: bool = True
+        self.gh_authenticated: bool = True
+        self.pr_diff_text: str = ""
+        self.ci_failed_log: str = ""
+
+    def run(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str,
+        timeout_sec: int = 30,
+        req_id: Any = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        self.calls.append(list(cmd))
+        exe = os.path.basename(cmd[0])
+
+        # Git commands used by github_pr_create & compute_workspace_fingerprint
+        if exe == "git":
+            if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+                return {"ok": True, "exit_code": 0, "stdout": f"{self.branch}\n", "stderr": ""}
+            if cmd[1:3] == ["rev-parse", "HEAD"]:
+                return {"ok": True, "exit_code": 0, "stdout": "abc1234567890\n", "stderr": ""}
+            if cmd[1:3] == ["status", "--porcelain"]:
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            if cmd[1] == "diff":
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+
+        if exe == "gh":
+            if not self.gh_installed:
+                return {"ok": False, "exit_code": 127, "stdout": "", "stderr": "gh: No such file or directory"}
+            if cmd[1] == "--version":
+                return {"ok": True, "exit_code": 0, "stdout": "gh version 2.65.0 (2026-01-01)\n", "stderr": ""}
+            if cmd[1:3] == ["auth", "status"]:
+                if not self.gh_authenticated:
+                    return {
+                        "ok": False,
+                        "exit_code": 1,
+                        "stdout": "",
+                        "stderr": "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+                    }
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": "",
+                    "stderr": "github.com\n  ✓ Logged in to github.com account thanhtran (keyring)\n  - Token: ghp_supersecret12345678901234567890",
+                }
+            if cmd[1:3] == ["repo", "view"]:
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": json.dumps(
+                        {
+                            "name": "CodeLeash",
+                            "nameWithOwner": "owner/CodeLeash",
+                            "defaultBranchRef": {"name": "main"},
+                            "isPrivate": False,
+                        }
+                    ),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["pr", "list"]:
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": json.dumps(
+                        [{"number": 42, "title": "Add GitHub toolset", "state": "OPEN", "isDraft": True}]
+                    ),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["pr", "view"]:
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": json.dumps(
+                        {
+                            "number": 42,
+                            "title": "Add GitHub toolset",
+                            "body": "Summary with token ghp_secret000000000000000000000000",
+                            "state": "OPEN",
+                            "comments": [{"author": {"login": "reviewer"}, "body": "LGTM"}],
+                        }
+                    ),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["pr", "diff"]:
+                return {"ok": True, "exit_code": 0, "stdout": self.pr_diff_text, "stderr": ""}
+            if cmd[1:3] == ["pr", "create"]:
+                return {"ok": True, "exit_code": 0, "stdout": "owner/CodeLeash/pull/43\n", "stderr": ""}
+            if cmd[1:3] == ["pr", "comment"]:
+                return {"ok": True, "exit_code": 0, "stdout": "owner/CodeLeash/pull/42#issuecomment-99\n", "stderr": ""}
+            if cmd[1:3] == ["pr", "checks"]:
+                return {
+                    "ok": False,
+                    "exit_code": 8,
+                    "stdout": json.dumps(
+                        [
+                            {
+                                "name": "pytest",
+                                "state": "FAILURE",
+                                "bucket": "fail",
+                                "link": "/owner/CodeLeash/actions/runs/987654321/job/111",
+                            }
+                        ]
+                    ),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["run", "view"] and "--log-failed" in cmd:
+                return {"ok": True, "exit_code": 0, "stdout": self.ci_failed_log, "stderr": ""}
+            if cmd[1:3] == ["issue", "list"]:
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": json.dumps([{"number": 7, "title": "Support gh CLI", "state": "OPEN"}]),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["issue", "view"]:
+                return {
+                    "ok": True,
+                    "exit_code": 0,
+                    "stdout": json.dumps({"number": 7, "title": "Support gh CLI", "body": "Details", "comments": []}),
+                    "stderr": "",
+                }
+            if cmd[1:3] == ["issue", "create"]:
+                return {"ok": True, "exit_code": 0, "stdout": "owner/CodeLeash/issues/8\n", "stderr": ""}
+
+        return {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Unhandled fake cmd: {cmd}"}
+
+
+class TestGitHubToolset(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.repo = self.root / "repo"
+        (self.repo / ".git").mkdir(parents=True)
+        self.state_dir = self.root / "_state"
+        self.state_dir.mkdir(parents=True)
+        self.cfg = ServerConfig(
+            allowed_roots=[str(self.repo)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="off",
+        )
+        self.runner = _FakeRunner()
+        self.registry = build_registry()
+        self.ctx = ToolContext(
+            config=self.cfg,
+            guard=RootGuard(self.cfg),
+            runner=self.runner,  # type: ignore[arg-type]
+            services=ServiceManager(self.cfg),
+        )
+
+    def tearDown(self) -> None:
+        self.ctx.services.stop_all()
+        self.tmp.cleanup()
+
+    def _invoke(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        spec = self.registry.get_tool(name)
+        self.assertIsNotNone(spec, f"Tool '{name}' not registered")
+        assert spec is not None
+        return spec.handler(args, self.ctx)
+
+    def test_all_11_github_tools_and_resource_registered(self) -> None:
+        tool_names = {t["name"] for t in self.registry.list_tools()}
+        expected = {
+            "github_auth_status",
+            "github_repo_info",
+            "github_pr_list",
+            "github_pr_view",
+            "github_pr_diff",
+            "github_pr_create",
+            "github_pr_comment",
+            "github_ci_status",
+            "github_issue_list",
+            "github_issue_view",
+            "github_issue_create",
+        }
+        self.assertTrue(expected.issubset(tool_names))
+        self.assertIsNotNone(self.registry.get_resource("github://prs/open"))
+
+    def test_auth_status_redacts_secrets_and_handles_missing_gh(self) -> None:
+        res = self._invoke("github_auth_status", {})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["authenticated"])
+        self.assertNotIn("ghp_supersecret", res["details"])
+
+        self.runner.gh_installed = False
+        missing = self._invoke("github_auth_status", {})
+        self.assertFalse(missing["ok"])
+        self.assertFalse(missing["gh_installed"])
+        self.assertIn("brew install gh", missing["hint"])
+
+    def test_pr_diff_filters_noisy_lockfiles(self) -> None:
+        self.runner.pr_diff_text = (
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n+++ b/package-lock.json\n@@ -1 +1 @@\n-old\n+new\n"
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        )
+        res = self._invoke("github_pr_diff", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["filtered_files"], ["package-lock.json"])
+        self.assertIn("src/app.py", res["diff"])
+        self.assertNotIn("package-lock.json", res["diff"])
+
+    def test_pr_create_blocks_protected_branch_and_enforces_quality_gate(self) -> None:
+        # 1. Protected branch blocked
+        self.runner.branch = "main"
+        with self.assertRaises(PermissionError):
+            self._invoke("github_pr_create", {"project_dir": str(self.repo), "title": "Direct main PR"})
+
+        # 2. Feature branch blocked until Quality Gate stamped
+        self.runner.branch = "feat/new-ui"
+        blocked = self._invoke("github_pr_create", {"project_dir": str(self.repo), "title": "Feature PR"})
+        self.assertFalse(blocked["ok"])
+        self.assertTrue(blocked["quality_gate_blocked"])
+        self.assertIn("next_action", blocked)
+
+        # 3. Stamp compliance + tests -> allowed for both draft=True and draft=False
+        fp = compute_workspace_fingerprint(str(self.repo), self.runner)["fingerprint"]  # type: ignore[arg-type]
+        gate = QualityGateStore(state_dir=self.state_dir)
+        gate.record(project_dir=str(self.repo), kind="compliance", fingerprint=fp, passed=True)
+        gate.record(project_dir=str(self.repo), kind="verify", fingerprint=fp, passed=True)
+
+        draft_pr = self._invoke(
+            "github_pr_create",
+            {"project_dir": str(self.repo), "title": "WIP Feature", "draft": True, "labels": ["enhancement"]},
+        )
+        self.assertTrue(draft_pr["ok"])
+        self.assertTrue(draft_pr["draft"])
+        self.assertIn("--draft", self.runner.calls[-1])
+
+        ready_pr = self._invoke(
+            "github_pr_create",
+            {"project_dir": str(self.repo), "title": "Ready Feature", "draft": False},
+        )
+        self.assertTrue(ready_pr["ok"])
+        self.assertFalse(ready_pr["draft"])
+        self.assertNotIn("--draft", self.runner.calls[-1])
+
+    def test_ci_status_parses_failed_logs_and_matches_bug_lessons(self) -> None:
+        LessonStore(state_dir=self.state_dir).record(
+            project_dir=str(self.repo),
+            title="Avoid bare KeyError in config loader",
+            symptom="CI test_alpha fails with AssertionError",
+            root_cause="Missing default value when reading optional key",
+            instead_do="Use dict.get with explicit default",
+            error_signature="AssertionError: expected 1 got 2",
+        )
+        self.runner.ci_failed_log = (
+            "FAILED tests/test_core.py::test_alpha - AssertionError: expected 1 got 2\n"
+            "src/service.py:42:5: F401 `os` imported but unused\n"
+        )
+        res = self._invoke("github_ci_status", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["failed_run_id"], 987654321)
+        self.assertGreaterEqual(res["parsed_failures"]["total_failures"], 2)
+        self.assertTrue(res.get("known_bug_matches"))
+
+    def test_pr_comment_issue_create_and_flag_injection_block(self) -> None:
+        c = self._invoke(
+            "github_pr_comment",
+            {"project_dir": str(self.repo), "pr_number": 42, "body": "Fixed lint error."},
+        )
+        self.assertTrue(c["ok"])
+        self.assertIn("issuecomment-99", c["url"])
+
+        iss = self._invoke(
+            "github_issue_create",
+            {
+                "project_dir": str(self.repo),
+                "title": "Add release notes",
+                "body": "Document v4.1.0",
+                "labels": ["docs"],
+            },
+        )
+        self.assertTrue(iss["ok"])
+        self.assertIn("/issues/8", iss["url"])
+
+        with self.assertRaises(PermissionError):
+            self._invoke("github_pr_list", {"project_dir": str(self.repo), "author": "--web"})
+
+        # Resource github://prs/open
+        res_spec = self.registry.get_resource("github://prs/open")
+        assert res_spec is not None
+        snap = res_spec.handler(self.ctx)
+        self.assertEqual(len(snap["repos"]), 1)
+        self.assertEqual(snap["repos"][0]["count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

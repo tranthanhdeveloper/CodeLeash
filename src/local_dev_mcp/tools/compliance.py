@@ -17,7 +17,9 @@ from ..policy import (
     get_scoped_rules_for_file,
     load_policy,
 )
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..workflow import build_next_action
 from .workspace import detect_project_stacks
 
 
@@ -127,6 +129,9 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         }
 
     indexer = _indexer_for(ctx)
+    if run_dup:
+        indexer.sync_project(project_dir)
+
     all_errors: list[dict[str, Any]] = []
     all_warnings: list[dict[str, Any]] = []
     checked: list[str] = []
@@ -146,13 +151,42 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
             policy=pol,
             indexer=indexer,
             run_duplicate_check=run_dup,
+            skip_sync=True,
         )
         checked.append(rel)
         all_errors.extend(res["errors"])
         all_warnings.extend(res["warnings"])
 
+    passed = len(all_errors) == 0
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+        project_dir=project_dir,
+        kind="compliance",
+        fingerprint=fp["fingerprint"],
+        passed=passed,
+        detail=f"checked={len(checked)} errors={len(all_errors)} warnings={len(all_warnings)}",
+    )
+
+    if all_errors:
+        first_file = all_errors[0].get("file") or (checked[0] if checked else None)
+        next_action = build_next_action(
+            action="fix_and_retry",
+            tool="apply_patch",
+            args={"project_dir": project_dir, "file_path": first_file} if first_file else {"project_dir": project_dir},
+            ask_user=False,
+            reason="Fix the reported compliance error(s) with apply_patch and re-run check_compliance until error_count is 0.",
+        )
+    else:
+        next_action = build_next_action(
+            action="call_tool",
+            tool="git_inspect",
+            args={"project_dir": project_dir, "stat_only": True},
+            ask_user=False,
+            reason="Compliance passed with 0 errors. Inspect git diff or advance the active workflow without asking the user.",
+        )
+
     return {
-        "ok": len(all_errors) == 0,
+        "ok": passed,
         "project_dir": project_dir,
         "checked_files": len(checked),
         "files": checked,
@@ -160,6 +194,8 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         "warning_count": len(all_warnings),
         "errors": all_errors,
         "warnings": all_warnings,
+        "quality_gate_fingerprint": fp["fingerprint"],
+        "next_action": next_action,
     }
 
 

@@ -1,4 +1,4 @@
-"""Zero-dependency SQLite incremental symbol, import, and duplicate code indexer."""
+"""Zero-dependency SQLite incremental symbol, import, FTS5 search, and inverted shingle duplicate indexer."""
 
 from __future__ import annotations
 
@@ -9,13 +9,16 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import IGNORED_DIRS, is_blocked_sensitive_path
+from .lexer import split_identifier_tokens, strip_comments_and_strings
 
 DEFAULT_INDEX_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "indexes"
 
 MAX_INDEX_FILE_BYTES = 512 * 1024  # 512 KB per source file
+SCHEMA_VERSION = 2
+SHINGLE_WINDOW = 3
 
 LANGUAGE_BY_EXT: dict[str, str] = {
     ".py": "python",
@@ -54,6 +57,27 @@ DEFAULT_REUSABLE_PATHS = (
     "helpers",
 )
 
+# Pre-compiled normalization regexes (eliminates per-line regex compilation)
+_NORM_STR_RE = re.compile(r"(['\"])(?:\\.|(?!\1).)*\1")
+_NORM_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_NORM_WS_RE = re.compile(r"\s+")
+
+_FTS5_AVAILABLE: bool | None = None
+_SCHEMA_READY: set[str] = set()
+
+
+def _has_fts5() -> bool:
+    global _FTS5_AVAILABLE
+    if _FTS5_AVAILABLE is None:
+        try:
+            c = sqlite3.connect(":memory:")
+            c.execute("CREATE VIRTUAL TABLE _t USING fts5(x)")
+            c.close()
+            _FTS5_AVAILABLE = True
+        except sqlite3.Error:
+            _FTS5_AVAILABLE = False
+    return _FTS5_AVAILABLE
+
 
 @dataclass
 class SymbolRecord:
@@ -81,6 +105,13 @@ class SymbolRecord:
         }
 
 
+@dataclass(frozen=True)
+class ImportRecord:
+    target: str
+    line: int
+    names: tuple[str, ...] = ()
+
+
 def detect_language(rel_path: str) -> str | None:
     ext = Path(rel_path).suffix.lower()
     return LANGUAGE_BY_EXT.get(ext)
@@ -96,16 +127,24 @@ def _clean_doc(raw: str | None) -> str:
     return ""
 
 
-def _parse_python(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_python(
+    rel_path: str,
+    source: str,
+    *,
+    py_tree: ast.AST | None = None,
+) -> tuple[list[SymbolRecord], list[ImportRecord]]:
     symbols: list[SymbolRecord] = []
-    imports: list[str] = []
-    try:
-        tree = ast.parse(source, filename=rel_path)
-    except SyntaxError:
-        return symbols, imports
+    imports: list[ImportRecord] = []
+    tree = py_tree
+    if tree is None:
+        try:
+            tree = ast.parse(source, filename=rel_path)
+        except SyntaxError:
+            return symbols, imports
 
     explicit_all: set[str] | None = None
-    for node in tree.body:
+    body = getattr(tree, "body", [])
+    for node in body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "__all__":
@@ -117,11 +156,13 @@ def _parse_python(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[
                         }
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                imports.append(alias.name)
+                leaf = alias.name.rsplit(".", 1)[-1]
+                imports.append(ImportRecord(target=alias.name, line=node.lineno, names=(leaf,)))
         elif isinstance(node, ast.ImportFrom):
             prefix = "." * node.level
             mod = node.module or ""
-            imports.append(f"{prefix}{mod}")
+            names = tuple(a.name for a in node.names if a.name and a.name != "*")
+            imports.append(ImportRecord(target=f"{prefix}{mod}", line=node.lineno, names=names))
 
     def _is_exported(name: str) -> bool:
         if explicit_all is not None:
@@ -144,7 +185,7 @@ def _parse_python(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[
                 ret = ""
         return f"{prefix}{fn.name}({', '.join(args)}){ret}"[:200]
 
-    for node in tree.body:
+    for node in body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             symbols.append(
                 SymbolRecord(
@@ -199,21 +240,32 @@ def _parse_python(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[
     return symbols, imports
 
 
-_JS_IMPORT_RE = re.compile(
-    r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]""",
+_JS_IMPORT_FULL_RE = re.compile(
+    r"""(?:import\s+([\s\S]*?)\s+from\s+|import\s+|require\s*\(\s*)['"]([^'"]+)['"]""",
 )
+_JS_NAMED_IMPORT_RE = re.compile(r"\{([^}]+)\}")
 _JS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("function", re.compile(r"^\s*(export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(\([^)]*\))")),
+    ("function", re.compile(r"^\s*(export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(")),
     ("class", re.compile(r"^\s*(export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
     ("interface", re.compile(r"^\s*(export\s+)?interface\s+([A-Za-z_$][\w$]*)")),
-    ("type", re.compile(r"^\s*(export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=")),
+    ("type", re.compile(r"^\s*(export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")),
     (
         "function",
         re.compile(
-            r"^\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>"
+            r"^\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>"
+        ),
+    ),
+    (
+        "function",
+        re.compile(
+            r"^\s*(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:React\.)?(?:memo|forwardRef)\s*\("
         ),
     ),
 )
+_JS_CLASS_METHOD_RE = re.compile(
+    r"^\s{2,}(?:(public|protected|private)\s+)?(?:static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{"
+)
+_JS_RESERVED_WORDS = frozenset({"if", "for", "while", "switch", "catch", "constructor", "return", "else", "try", "finally"})
 
 
 def _find_preceding_doc(lines: list[str], idx: int) -> str:
@@ -235,12 +287,12 @@ def _find_preceding_doc(lines: list[str], idx: int) -> str:
     return _clean_doc("\n".join(collected))
 
 
-def _estimate_block_end(lines: list[str], start_idx: int) -> int:
+def _estimate_block_end(sanitized_lines: list[str], start_idx: int) -> int:
     depth = 0
     seen_brace = False
-    max_scan = min(len(lines), start_idx + 250)
+    max_scan = min(len(sanitized_lines), start_idx + 250)
     for i in range(start_idx, max_scan):
-        line = lines[i]
+        line = sanitized_lines[i]
         opens = line.count("{")
         closes = line.count("}")
         if opens:
@@ -255,25 +307,92 @@ _SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE
 
 
 def _extract_sfc_script(rel_path: str, source: str) -> str:
-    """Extract <script> block content for .vue / .svelte single-file components."""
+    """Extract <script> blocks for .vue/.svelte while preserving exact original line numbers."""
     if not rel_path.lower().endswith((".vue", ".svelte")):
         return source
-    blocks = _SCRIPT_TAG_RE.findall(source)
-    return "\n".join(blocks) if blocks else source
+    matches = list(_SCRIPT_TAG_RE.finditer(source))
+    if not matches:
+        return source
+    out: list[str] = []
+    cursor = 0
+    for m in matches:
+        start, end = m.span(1)
+        # Preserve exact newline count before this <script> body
+        out.append("\n" * source[cursor:start].count("\n"))
+        out.append(source[start:end])
+        cursor = end
+    out.append("\n" * source[cursor:].count("\n"))
+    return "".join(out)
 
 
-def _parse_js_ts(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_js_import_names(clause: str | None) -> tuple[str, ...]:
+    if not clause:
+        return ()
+    names: list[str] = []
+    m_named = _JS_NAMED_IMPORT_RE.search(clause)
+    if m_named:
+        for part in m_named.group(1).split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if tok.startswith("type "):
+                tok = tok[5:].strip()
+            orig = tok.split(" as ", 1)[0].strip()
+            if orig and orig.isidentifier():
+                names.append(orig)
+        rest = _JS_NAMED_IMPORT_RE.sub("", clause)
+    else:
+        rest = clause
+    for part in rest.split(","):
+        tok = part.strip()
+        if tok.startswith("type "):
+            tok = tok[5:].strip()
+        if tok and not tok.startswith("*") and tok.isidentifier():
+            names.append(tok)
+    return tuple(dict.fromkeys(names))
+
+
+def _parse_js_ts(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
     effective = _extract_sfc_script(rel_path, source)
+    sanitized = strip_comments_and_strings(effective, language)
     symbols: list[SymbolRecord] = []
-    imports = sorted(set(_JS_IMPORT_RE.findall(effective)))
+    imports: list[ImportRecord] = []
+
+    for m in _JS_IMPORT_FULL_RE.finditer(effective):
+        clause = m.group(1)
+        target = m.group(2)
+        line_no = effective.count("\n", 0, m.start()) + 1
+        # Skip imports inside comments by checking sanitized text at the same offset
+        if sanitized[m.start() : m.start() + 6].strip() == "":
+            continue
+        names = _parse_js_import_names(clause)
+        imports.append(ImportRecord(target=target, line=line_no, names=names))
+
     lines = effective.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
+    current_class: str | None = None
+    current_class_end = -1
+
     for idx, line in enumerate(lines):
+        san_line = san_lines[idx]
+        if current_class is not None and (idx + 1) > current_class_end:
+            current_class = None
+            current_class_end = -1
+
+        matched_top = False
         for kind, pat in _JS_PATTERNS:
-            m = pat.match(line)
+            m = pat.match(san_line)
             if m:
                 exported = bool(m.group(1))
                 name = m.group(2)
-                end_line = _estimate_block_end(lines, idx) if "{" in line or kind in {"function", "class", "interface"} else idx + 1
+                end_line = (
+                    _estimate_block_end(san_lines, idx)
+                    if "{" in san_line or kind in {"function", "class", "interface"}
+                    else idx + 1
+                )
                 symbols.append(
                     SymbolRecord(
                         rel_path=rel_path,
@@ -287,27 +406,65 @@ def _parse_js_ts(rel_path: str, language: str, source: str) -> tuple[list[Symbol
                         doc=_find_preceding_doc(lines, idx),
                     )
                 )
+                if kind == "class":
+                    current_class = name
+                    current_class_end = end_line
+                matched_top = True
                 break
+
+        if not matched_top and current_class is not None:
+            mm = _JS_CLASS_METHOD_RE.match(san_line)
+            if mm and mm.group(2) not in _JS_RESERVED_WORDS:
+                access = mm.group(1) or "public"
+                mname = mm.group(2)
+                symbols.append(
+                    SymbolRecord(
+                        rel_path=rel_path,
+                        language=language,
+                        kind="method",
+                        name=f"{current_class}.{mname}",
+                        signature=line.strip().rstrip("{").strip()[:200],
+                        start_line=idx + 1,
+                        end_line=_estimate_block_end(san_lines, idx),
+                        exported=access != "private",
+                        doc=_find_preceding_doc(lines, idx),
+                    )
+                )
+
     return symbols, imports
 
 
-_SWIFT_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*)", re.MULTILINE)
+_SWIFT_IMPORT_RE = re.compile(r"^\s*(?:@\w+\s+)*import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z_][\w.]*)")
 _SWIFT_DECL_RE = re.compile(
-    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(public|open|internal|fileprivate|private)\s+)?(?:final\s+|static\s+|class\s+|override\s+|mutating\s+)*(func|class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)"
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(public|open|internal|fileprivate|private)\s+)?(?:final\s+|static\s+|class\s+|override\s+|mutating\s+|nonisolated\s+|indirect\s+|convenience\s+|required\s+)*(func|class|struct|enum|protocol|actor|extension|typealias|init)\b(?:\s+([A-Za-z_]\w*))?"
 )
 
 
-def _parse_swift(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_swift(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
+    sanitized = strip_comments_and_strings(source, "swift")
     symbols: list[SymbolRecord] = []
-    imports = sorted(set(_SWIFT_IMPORT_RE.findall(source)))
+    imports: list[ImportRecord] = []
     lines = source.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
     for idx, line in enumerate(lines):
-        m = _SWIFT_DECL_RE.match(line)
+        san_line = san_lines[idx]
+        mi = _SWIFT_IMPORT_RE.match(san_line)
+        if mi:
+            imports.append(ImportRecord(target=mi.group(1), line=idx + 1))
+            continue
+        m = _SWIFT_DECL_RE.match(san_line)
         if m:
             access = m.group(1) or "internal"
-            kind = "function" if m.group(2) == "func" else m.group(2)
-            name = m.group(3)
+            raw_kind = m.group(2)
+            name = m.group(3) or ("init" if raw_kind == "init" else "")
+            if not name:
+                continue
+            kind = "function" if raw_kind in {"func", "init"} else raw_kind
             exported = access not in {"private", "fileprivate"}
+            end_line = idx + 1 if raw_kind == "typealias" else _estimate_block_end(san_lines, idx)
             symbols.append(
                 SymbolRecord(
                     rel_path=rel_path,
@@ -316,7 +473,7 @@ def _parse_swift(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[s
                     name=name,
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=end_line,
                     exported=exported,
                     doc=_find_preceding_doc(lines, idx),
                 )
@@ -327,7 +484,7 @@ def _parse_swift(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[s
 _GO_RUST_RE = re.compile(
     r"^\s*(?:(pub(?:\([^)]*\))?)\s+)?(?:async\s+)?(func|fn|struct|trait|type|interface)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"
 )
-_JVM_CS_IMPORT_RE = re.compile(r"^\s*(?:import|using)\s+(?:static\s+)?([A-Za-z_][\w.*]*)", re.MULTILINE)
+_JVM_CS_IMPORT_RE = re.compile(r"^\s*(?:import|using)\s+(?:static\s+)?([A-Za-z_][\w.*]*)")
 _JVM_CS_TYPE_RE = re.compile(
     r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(public|protected|private|internal)\s+)?(?:data\s+|sealed\s+|abstract\s+|final\s+|static\s+|open\s+|partial\s+)*(class|interface|enum|record|object)\s+([A-Za-z_]\w*)"
 )
@@ -337,30 +494,56 @@ _KOTLIN_FUN_RE = re.compile(
 _JAVA_CS_METHOD_RE = re.compile(
     r"^\s*(public|protected|private|internal)\s+(?:static\s+|final\s+|async\s+|override\s+|virtual\s+|synchronized\s+)*[\w<>?\[\],.\s]+\s+([A-Za-z_]\w*)\s*\("
 )
-_DART_IMPORT_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""", re.MULTILINE)
+_DART_IMPORT_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""")
 _DART_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+|sealed\s+|base\s+|final\s+)?(class|mixin|enum|extension|typedef)\s+([A-Za-z_]\w*)"
 )
-_DART_FN_RE = re.compile(r"^\s*(?:Future<[^>]+>|Stream<[^>]+>|void|int|double|num|bool|String|dynamic|[A-Z]\w*(?:<[^>]+>)?\??)\s+([A-Za-z_]\w*)\s*\(")
-_PHP_IMPORT_RE = re.compile(r"^\s*use\s+([A-Za-z_][\w\\]*)", re.MULTILINE)
-_PHP_DECL_RE = re.compile(r"^\s*(?:(public|protected|private)\s+)?(?:static\s+|final\s+|abstract\s+)*(class|interface|trait|function)\s+([A-Za-z_]\w*)")
+_DART_FN_RE = re.compile(
+    r"^\s*(?:Future<[^>]+>|Stream<[^>]+>|void|int|double|num|bool|String|dynamic|[A-Z]\w*(?:<[^>]+>)?\??)\s+([A-Za-z_]\w*)\s*\("
+)
+_PHP_IMPORT_RE = re.compile(r"^\s*use\s+([A-Za-z_][\w\\]*)")
+_PHP_DECL_RE = re.compile(
+    r"^\s*(?:(public|protected|private)\s+)?(?:static\s+|final\s+|abstract\s+)*(class|interface|trait|function)\s+([A-Za-z_]\w*)"
+)
 
 
-def _parse_go_rust(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_go_rust(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
+    sanitized = strip_comments_and_strings(source, language)
     symbols: list[SymbolRecord] = []
-    imports: list[str] = []
+    imports: list[ImportRecord] = []
     lines = source.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
+    in_go_import_block = False
     for idx, line in enumerate(lines):
         stripped = line.strip()
+        san_line = san_lines[idx]
         if language == "go":
-            m_imp = re.match(r'^import\s+(?:[A-Za-z_]\w*\s+)?"([^"]+)"', stripped)
+            if stripped.startswith("import ("):
+                in_go_import_block = True
+                continue
+            if in_go_import_block:
+                if stripped.startswith(")"):
+                    in_go_import_block = False
+                    continue
+                m_blk = re.match(r'^(?:[A-Za-z_.]\w*\s+)?"([^"]+)"', stripped)
+                if m_blk:
+                    imports.append(ImportRecord(target=m_blk.group(1), line=idx + 1))
+                continue
+            m_imp = re.match(r'^import\s+(?:[A-Za-z_.]\w*\s+)?"([^"]+)"', stripped)
             if m_imp:
-                imports.append(m_imp.group(1))
-            elif stripped.startswith('"') and stripped.endswith('"'):
-                imports.append(stripped.strip('"'))
-        elif language == "rust" and stripped.startswith("use "):
-            imports.append(stripped[4:].rstrip(";").strip())
-        m = _GO_RUST_RE.match(line)
+                imports.append(ImportRecord(target=m_imp.group(1), line=idx + 1))
+                continue
+        elif language == "rust" and san_line.strip().startswith("use "):
+            target = stripped[4:].rstrip(";").strip()
+            leaf = target.rsplit("::", 1)[-1].strip("{}").strip()
+            names = tuple(p.strip() for p in leaf.split(",") if p.strip().isidentifier())
+            imports.append(ImportRecord(target=target, line=idx + 1, names=names))
+            continue
+
+        m = _GO_RUST_RE.match(san_line)
         if m:
             pub_kw, raw_kind, name = m.group(1), m.group(2), m.group(3)
             exported = bool(pub_kw) if language == "rust" else name[0].isupper()
@@ -373,20 +556,33 @@ def _parse_go_rust(rel_path: str, language: str, source: str) -> tuple[list[Symb
                     name=name,
                     signature=stripped.rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=_estimate_block_end(san_lines, idx),
                     exported=exported,
                     doc=_find_preceding_doc(lines, idx),
                 )
             )
-    return symbols, sorted(set(imports))
+    return symbols, imports
 
 
-def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
+    sanitized = strip_comments_and_strings(source, language)
     symbols: list[SymbolRecord] = []
-    imports = sorted(set(_JVM_CS_IMPORT_RE.findall(source)))
+    imports: list[ImportRecord] = []
     lines = source.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
     for idx, line in enumerate(lines):
-        m = _JVM_CS_TYPE_RE.match(line)
+        san_line = san_lines[idx]
+        mi = _JVM_CS_IMPORT_RE.match(san_line)
+        if mi:
+            target = mi.group(1)
+            leaf = target.rsplit(".", 1)[-1]
+            names = (leaf,) if leaf.isidentifier() else ()
+            imports.append(ImportRecord(target=target, line=idx + 1, names=names))
+            continue
+        m = _JVM_CS_TYPE_RE.match(san_line)
         if m:
             access = m.group(1) or ("public" if language == "kotlin" else "internal")
             symbols.append(
@@ -397,14 +593,14 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
                     name=m.group(3),
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=_estimate_block_end(san_lines, idx),
                     exported=access not in {"private", "protected"},
                     doc=_find_preceding_doc(lines, idx),
                 )
             )
             continue
         if language == "kotlin":
-            mk = _KOTLIN_FUN_RE.match(line)
+            mk = _KOTLIN_FUN_RE.match(san_line)
             if mk:
                 access = mk.group(1) or "public"
                 symbols.append(
@@ -415,13 +611,13 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
                         name=mk.group(2),
                         signature=line.strip().rstrip("{").strip()[:200],
                         start_line=idx + 1,
-                        end_line=_estimate_block_end(lines, idx),
+                        end_line=_estimate_block_end(san_lines, idx),
                         exported=access not in {"private", "protected"},
                         doc=_find_preceding_doc(lines, idx),
                     )
                 )
         else:
-            mm = _JAVA_CS_METHOD_RE.match(line)
+            mm = _JAVA_CS_METHOD_RE.match(san_line)
             if mm and mm.group(2) not in {"if", "for", "while", "switch", "catch"}:
                 access = mm.group(1)
                 symbols.append(
@@ -432,7 +628,7 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
                         name=mm.group(2),
                         signature=line.strip().rstrip("{").strip()[:200],
                         start_line=idx + 1,
-                        end_line=_estimate_block_end(lines, idx),
+                        end_line=_estimate_block_end(san_lines, idx),
                         exported=access in {"public", "internal"},
                         doc=_find_preceding_doc(lines, idx),
                     )
@@ -440,12 +636,23 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
     return symbols, imports
 
 
-def _parse_dart(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_dart(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
+    sanitized = strip_comments_and_strings(source, "dart")
     symbols: list[SymbolRecord] = []
-    imports = sorted(set(_DART_IMPORT_RE.findall(source)))
+    imports: list[ImportRecord] = []
     lines = source.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
     for idx, line in enumerate(lines):
-        m = _DART_DECL_RE.match(line)
+        san_line = san_lines[idx]
+        if san_line.lstrip().startswith("import "):
+            mi = _DART_IMPORT_RE.match(line)
+            if mi:
+                imports.append(ImportRecord(target=mi.group(1), line=idx + 1))
+                continue
+        m = _DART_DECL_RE.match(san_line)
         if m:
             name = m.group(2)
             symbols.append(
@@ -456,13 +663,13 @@ def _parse_dart(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[st
                     name=name,
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=_estimate_block_end(san_lines, idx),
                     exported=not name.startswith("_"),
                     doc=_find_preceding_doc(lines, idx),
                 )
             )
             continue
-        mf = _DART_FN_RE.match(line)
+        mf = _DART_FN_RE.match(san_line)
         if mf and mf.group(1) not in {"if", "for", "while", "switch"}:
             name = mf.group(1)
             symbols.append(
@@ -473,7 +680,7 @@ def _parse_dart(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[st
                     name=name,
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=_estimate_block_end(san_lines, idx),
                     exported=not name.startswith("_"),
                     doc=_find_preceding_doc(lines, idx),
                 )
@@ -481,12 +688,25 @@ def _parse_dart(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[st
     return symbols, imports
 
 
-def _parse_php(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str]]:
+def _parse_php(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[ImportRecord]]:
+    sanitized = strip_comments_and_strings(source, "php")
     symbols: list[SymbolRecord] = []
-    imports = sorted(set(_PHP_IMPORT_RE.findall(source)))
+    imports: list[ImportRecord] = []
     lines = source.splitlines()
+    san_lines = sanitized.splitlines()
+    if len(san_lines) < len(lines):
+        san_lines.extend([""] * (len(lines) - len(san_lines)))
+
     for idx, line in enumerate(lines):
-        m = _PHP_DECL_RE.match(line)
+        san_line = san_lines[idx]
+        mi = _PHP_IMPORT_RE.match(san_line)
+        if mi:
+            target = mi.group(1)
+            leaf = target.rsplit("\\", 1)[-1]
+            names = (leaf,) if leaf.isidentifier() else ()
+            imports.append(ImportRecord(target=target, line=idx + 1, names=names))
+            continue
+        m = _PHP_DECL_RE.match(san_line)
         if m:
             access = m.group(1) or "public"
             symbols.append(
@@ -497,7 +717,7 @@ def _parse_php(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str
                     name=m.group(3),
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
-                    end_line=_estimate_block_end(lines, idx),
+                    end_line=_estimate_block_end(san_lines, idx),
                     exported=access == "public",
                     doc=_find_preceding_doc(lines, idx),
                 )
@@ -505,12 +725,17 @@ def _parse_php(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[str
     return symbols, imports
 
 
-def extract_file_intel(rel_path: str, source: str) -> tuple[str | None, list[SymbolRecord], list[str]]:
+def extract_file_intel_detailed(
+    rel_path: str,
+    source: str,
+    *,
+    py_tree: ast.AST | None = None,
+) -> tuple[str | None, list[SymbolRecord], list[ImportRecord]]:
     lang = detect_language(rel_path)
     if lang is None:
         return None, [], []
     if lang == "python":
-        syms, imps = _parse_python(rel_path, source)
+        syms, imps = _parse_python(rel_path, source, py_tree=py_tree)
     elif lang in {"typescript", "javascript"}:
         syms, imps = _parse_js_ts(rel_path, lang, source)
     elif lang == "swift":
@@ -526,17 +751,28 @@ def extract_file_intel(rel_path: str, source: str) -> tuple[str | None, list[Sym
     return lang, syms, imps
 
 
+def extract_file_intel(
+    rel_path: str,
+    source: str,
+    *,
+    py_tree: ast.AST | None = None,
+) -> tuple[str | None, list[SymbolRecord], list[str]]:
+    lang, syms, imp_records = extract_file_intel_detailed(rel_path, source, py_tree=py_tree)
+    imp_targets = sorted({rec.target for rec in imp_records})
+    return lang, syms, imp_targets
+
+
 def _normalize_code_line(line: str) -> str:
     s = line.strip()
     if not s or s.startswith(("#", "//", "/*", "*", "*/", "import ", "from ", "export {", "return")):
         return ""
-    s = re.sub(r"(['\"])(?:\\.|(?!\1).)*\1", "STR", s)
-    s = re.sub(r"\b\d+(?:\.\d+)?\b", "NUM", s)
-    s = re.sub(r"\s+", " ", s)
+    s = _NORM_STR_RE.sub("STR", s)
+    s = _NORM_NUM_RE.sub("NUM", s)
+    s = _NORM_WS_RE.sub(" ", s)
     return s if len(s) >= 8 else ""
 
 
-def _line_shingles(source: str, window: int = 4) -> list[tuple[int, str]]:
+def _line_shingles(source: str, window: int = SHINGLE_WINDOW) -> list[tuple[int, str]]:
     """Build normalized sliding-window hashes for deterministic duplicate detection."""
     norm_lines: list[tuple[int, str]] = []
     for idx, line in enumerate(source.splitlines(), start=1):
@@ -553,8 +789,52 @@ def _line_shingles(source: str, window: int = 4) -> list[tuple[int, str]]:
     return shingles
 
 
+def _iter_source_files(root: str) -> Iterator[tuple[str, str, int, int]]:
+    """Fast os.scandir recursive walker avoiding extra os.stat() syscalls."""
+    stack: list[tuple[str, str]] = [(root, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        subdirs: list[tuple[str, str]] = []
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name not in IGNORED_DIRS:
+                        subdirs.append((entry.path, rel))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if detect_language(rel) is None or is_blocked_sensitive_path(entry.path):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_size > MAX_INDEX_FILE_BYTES:
+                continue
+            yield rel, entry.path, st.st_mtime_ns, st.st_size
+        for sub in reversed(subdirs):
+            stack.append(sub)
+
+
+def _build_fts_query(tokens: list[str]) -> str:
+    safe = [re.sub(r"[^a-z0-9_]", "", t) for t in tokens]
+    safe = [t for t in safe if len(t) >= 2]
+    if not safe:
+        return ""
+    return " OR ".join(f'"{t}"*' for t in safe[:12])
+
+
 class CodeIndexer:
-    """SQLite-backed incremental workspace symbol and import indexer."""
+    """SQLite-backed incremental workspace symbol, import, FTS5, and shingle indexer."""
 
     def __init__(self, state_dir: Path | None = None) -> None:
         self.state_dir = state_dir or DEFAULT_INDEX_DIR
@@ -564,19 +844,30 @@ class CodeIndexer:
         key = hashlib.sha256(os.path.realpath(project_dir).encode("utf-8")).hexdigest()[:16]
         return self.state_dir / f"{key}.sqlite"
 
-    def _connect(self, project_dir: str) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path(project_dir)), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+    def _init_schema(self, conn: sqlite3.Connection) -> None:
+        ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        if ver != SCHEMA_VERSION:
+            conn.executescript(
+                """
+                DROP TABLE IF EXISTS files;
+                DROP TABLE IF EXISTS symbols;
+                DROP TABLE IF EXISTS symbols_fts;
+                DROP TABLE IF EXISTS imports;
+                DROP TABLE IF EXISTS import_symbols;
+                DROP TABLE IF EXISTS shingles;
+                """
+            )
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS files (
                 rel_path TEXT PRIMARY KEY,
                 language TEXT NOT NULL,
                 mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL
+                size INTEGER NOT NULL,
+                shingle_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS symbols (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 rel_path TEXT NOT NULL,
                 language TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -585,19 +876,77 @@ class CodeIndexer:
                 start_line INTEGER NOT NULL,
                 end_line INTEGER NOT NULL,
                 exported INTEGER NOT NULL,
-                doc TEXT NOT NULL
+                doc TEXT NOT NULL,
+                search_tokens TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(rel_path);
             CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+            CREATE INDEX IF NOT EXISTS idx_symbols_exported ON symbols(exported);
             CREATE TABLE IF NOT EXISTS imports (
                 rel_path TEXT NOT NULL,
-                target TEXT NOT NULL
+                target TEXT NOT NULL,
+                line INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_imports_path ON imports(rel_path);
             CREATE INDEX IF NOT EXISTS idx_imports_target ON imports(target);
+            CREATE TABLE IF NOT EXISTS import_symbols (
+                rel_path TEXT NOT NULL,
+                symbol_name TEXT NOT NULL,
+                target TEXT NOT NULL,
+                line INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_impsym_path ON import_symbols(rel_path);
+            CREATE INDEX IF NOT EXISTS idx_impsym_name ON import_symbols(symbol_name);
+            CREATE TABLE IF NOT EXISTS shingles (
+                hash TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                language TEXT NOT NULL,
+                line INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_shingles_lang_hash ON shingles(language, hash);
+            CREATE INDEX IF NOT EXISTS idx_shingles_path ON shingles(rel_path);
             """
         )
+        if _has_fts5():
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+                    name, signature, doc, rel_path, search_tokens,
+                    content='symbols', content_rowid='id'
+                )
+                """
+            )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _connect(self, project_dir: str) -> sqlite3.Connection:
+        db_file = self._db_path(project_dir)
+        db_key = str(db_file)
+        conn = sqlite3.connect(db_key, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        if db_key not in _SCHEMA_READY or not db_file.exists():
+            conn.execute("PRAGMA journal_mode=WAL")
+            self._init_schema(conn)
+            _SCHEMA_READY.add(db_key)
         return conn
+
+    def _delete_file_rows(self, conn: sqlite3.Connection, rel_path: str) -> None:
+        if _has_fts5():
+            old_rows = conn.execute(
+                "SELECT id, name, signature, doc, rel_path, search_tokens FROM symbols WHERE rel_path = ?",
+                (rel_path,),
+            ).fetchall()
+            if old_rows:
+                conn.executemany(
+                    "INSERT INTO symbols_fts(symbols_fts, rowid, name, signature, doc, rel_path, search_tokens) VALUES('delete', ?, ?, ?, ?, ?, ?)",
+                    [(r["id"], r["name"], r["signature"], r["doc"], r["rel_path"], r["search_tokens"]) for r in old_rows],
+                )
+        conn.execute("DELETE FROM symbols WHERE rel_path = ?", (rel_path,))
+        conn.execute("DELETE FROM imports WHERE rel_path = ?", (rel_path,))
+        conn.execute("DELETE FROM import_symbols WHERE rel_path = ?", (rel_path,))
+        conn.execute("DELETE FROM shingles WHERE rel_path = ?", (rel_path,))
 
     def _index_single_file(
         self,
@@ -611,23 +960,29 @@ class CodeIndexer:
             source = Path(full_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return False
-        lang, symbols, imports = extract_file_intel(rel_path, source)
+        lang, symbols, imports = extract_file_intel_detailed(rel_path, source)
         if lang is None:
             return False
 
-        conn.execute("DELETE FROM symbols WHERE rel_path = ?", (rel_path,))
-        conn.execute("DELETE FROM imports WHERE rel_path = ?", (rel_path,))
+        shingles = _line_shingles(source, window=SHINGLE_WINDOW)
+        unique_shingles: dict[str, int] = {}
+        for ln, dg in shingles:
+            unique_shingles.setdefault(dg, ln)
+
+        self._delete_file_rows(conn, rel_path)
         conn.execute(
-            "INSERT OR REPLACE INTO files (rel_path, language, mtime_ns, size) VALUES (?, ?, ?, ?)",
-            (rel_path, lang, mtime_ns, size),
+            "INSERT OR REPLACE INTO files (rel_path, language, mtime_ns, size, shingle_count) VALUES (?, ?, ?, ?, ?)",
+            (rel_path, lang, mtime_ns, size, len(unique_shingles)),
         )
         if symbols:
-            conn.executemany(
-                """
-                INSERT INTO symbols (rel_path, language, kind, name, signature, start_line, end_line, exported, doc)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
+            fts_enabled = _has_fts5()
+            for s in symbols:
+                toks = " ".join(split_identifier_tokens(f"{s.name} {s.signature} {s.doc} {s.rel_path}"))
+                cur = conn.execute(
+                    """
+                    INSERT INTO symbols (rel_path, language, kind, name, signature, start_line, end_line, exported, doc, search_tokens)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
                         s.rel_path,
                         s.language,
@@ -638,61 +993,71 @@ class CodeIndexer:
                         s.end_line,
                         1 if s.exported else 0,
                         s.doc,
+                        toks,
+                    ),
+                )
+                if fts_enabled:
+                    conn.execute(
+                        "INSERT INTO symbols_fts(rowid, name, signature, doc, rel_path, search_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+                        (cur.lastrowid, s.name, s.signature, s.doc, s.rel_path, toks),
                     )
-                    for s in symbols
-                ],
-            )
         if imports:
             conn.executemany(
-                "INSERT INTO imports (rel_path, target) VALUES (?, ?)",
-                [(rel_path, imp) for imp in imports],
+                "INSERT INTO imports (rel_path, target, line) VALUES (?, ?, ?)",
+                [(rel_path, imp.target, imp.line) for imp in imports],
+            )
+            sym_rows = [
+                (rel_path, sym_name, imp.target, imp.line)
+                for imp in imports
+                for sym_name in imp.names
+            ]
+            if sym_rows:
+                conn.executemany(
+                    "INSERT INTO import_symbols (rel_path, symbol_name, target, line) VALUES (?, ?, ?, ?)",
+                    sym_rows,
+                )
+        if unique_shingles:
+            conn.executemany(
+                "INSERT INTO shingles (hash, rel_path, language, line) VALUES (?, ?, ?, ?)",
+                [(dg, rel_path, lang, ln) for dg, ln in unique_shingles.items()],
             )
         return True
+
+    def _sync_with_conn(self, conn: sqlite3.Connection, root: str) -> dict[str, Any]:
+        existing = {
+            row["rel_path"]: (row["mtime_ns"], row["size"])
+            for row in conn.execute("SELECT rel_path, mtime_ns, size FROM files")
+        }
+        seen: set[str] = set()
+        updated = 0
+        for rel, full, mtime_ns, size in _iter_source_files(root):
+            seen.add(rel)
+            prev = existing.get(rel)
+            if prev != (mtime_ns, size):
+                if self._index_single_file(conn, rel, full, mtime_ns, size):
+                    updated += 1
+
+        removed_paths = [p for p in existing if p not in seen]
+        for rel in removed_paths:
+            self._delete_file_rows(conn, rel)
+            conn.execute("DELETE FROM files WHERE rel_path = ?", (rel,))
+
+        if updated or removed_paths:
+            conn.commit()
+        file_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        symbol_count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+        return {
+            "indexed_files": file_count,
+            "indexed_symbols": symbol_count,
+            "updated_files": updated,
+            "removed_files": len(removed_paths),
+        }
 
     def sync_project(self, project_dir: str) -> dict[str, Any]:
         root = os.path.realpath(project_dir)
         conn = self._connect(root)
         try:
-            existing = {
-                row["rel_path"]: (row["mtime_ns"], row["size"])
-                for row in conn.execute("SELECT rel_path, mtime_ns, size FROM files")
-            }
-            seen: set[str] = set()
-            updated = 0
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
-                for fn in sorted(filenames):
-                    full = os.path.join(dirpath, fn)
-                    rel = os.path.relpath(full, root).replace(os.sep, "/")
-                    if detect_language(rel) is None or is_blocked_sensitive_path(full):
-                        continue
-                    try:
-                        st = os.stat(full)
-                    except OSError:
-                        continue
-                    if st.st_size > MAX_INDEX_FILE_BYTES:
-                        continue
-                    seen.add(rel)
-                    prev = existing.get(rel)
-                    if prev != (st.st_mtime_ns, st.st_size):
-                        if self._index_single_file(conn, rel, full, st.st_mtime_ns, st.st_size):
-                            updated += 1
-
-            removed_paths = [p for p in existing if p not in seen]
-            for rel in removed_paths:
-                conn.execute("DELETE FROM files WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM symbols WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM imports WHERE rel_path = ?", (rel,))
-
-            conn.commit()
-            file_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-            symbol_count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
-            return {
-                "indexed_files": file_count,
-                "indexed_symbols": symbol_count,
-                "updated_files": updated,
-                "removed_files": len(removed_paths),
-            }
+            return self._sync_with_conn(conn, root)
         finally:
             conn.close()
 
@@ -703,9 +1068,8 @@ class CodeIndexer:
         conn = self._connect(root)
         try:
             if not os.path.isfile(full) or detect_language(rel) is None:
+                self._delete_file_rows(conn, rel)
                 conn.execute("DELETE FROM files WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM symbols WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM imports WHERE rel_path = ?", (rel,))
             else:
                 st = os.stat(full)
                 if st.st_size <= MAX_INDEX_FILE_BYTES:
@@ -719,13 +1083,13 @@ class CodeIndexer:
         rel = rel_path.replace(os.sep, "/")
         full = os.path.join(root, rel)
         source = Path(full).read_text(encoding="utf-8", errors="replace")
-        lang, symbols, imports = extract_file_intel(rel, source)
+        lang, symbols, imp_records = extract_file_intel_detailed(rel, source)
         self.update_file(root, rel)
         return {
             "file": rel,
             "language": lang or "unknown",
             "line_count": len(source.splitlines()),
-            "imports": imports,
+            "imports": sorted({rec.target for rec in imp_records}),
             "symbol_count": len(symbols),
             "symbols": [s.to_dict() for s in symbols],
         }
@@ -739,41 +1103,69 @@ class CodeIndexer:
         exported_only: bool = True,
         limit: int = 25,
     ) -> dict[str, Any]:
-        stats = self.sync_project(project_dir)
         root = os.path.realpath(project_dir)
-        tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", query) if len(t) >= 2]
+        tokens = split_identifier_tokens(query)
         norm_reusable = tuple(p.strip("/").replace("\\", "/") for p in reusable_paths if p.strip("/"))
 
         conn = self._connect(root)
         try:
-            sql = "SELECT rel_path, language, kind, name, signature, start_line, end_line, exported, doc FROM symbols"
-            if exported_only:
-                sql += " WHERE exported = 1"
-            rows = conn.execute(sql).fetchall()
+            stats = self._sync_with_conn(conn, root)
+            rows: list[sqlite3.Row] = []
+            fts_query = _build_fts_query(tokens) if tokens else ""
+            if fts_query and _has_fts5():
+                try:
+                    sql = (
+                        "SELECT s.rel_path, s.language, s.kind, s.name, s.signature, "
+                        "s.start_line, s.end_line, s.exported, s.doc, s.search_tokens, "
+                        "bm25(symbols_fts) AS rank "
+                        "FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.rowid "
+                        "WHERE symbols_fts MATCH ?"
+                    )
+                    if exported_only:
+                        sql += " AND s.exported = 1"
+                    sql += " ORDER BY rank LIMIT ?"
+                    rows = conn.execute(sql, (fts_query, max(limit * 6, 120))).fetchall()
+                except sqlite3.Error:
+                    rows = []
+
+            if not rows:
+                sql = (
+                    "SELECT rel_path, language, kind, name, signature, start_line, end_line, "
+                    "exported, doc, search_tokens FROM symbols"
+                )
+                if exported_only:
+                    sql += " WHERE exported = 1"
+                rows = conn.execute(sql).fetchall()
         finally:
             conn.close()
 
-        scored: list[tuple[int, dict[str, Any]]] = []
+        scored: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
             rel = row["rel_path"]
             in_reusable = any(rel == rp or rel.startswith(rp + "/") for rp in norm_reusable)
-            haystack = f"{row['name']} {row['signature']} {row['doc']} {rel}".lower()
+            name_low = row["name"].lower()
+            haystack = f"{name_low} {row['signature'].lower()} {row['doc'].lower()} {rel.lower()} {row['search_tokens']}"
 
-            score = 20 if in_reusable else 0
+            score = 20.0 if in_reusable else 0.0
             if tokens:
                 matched = 0
                 for tok in tokens:
-                    if tok == row["name"].lower():
-                        score += 50
+                    if tok == name_low:
+                        score += 55.0
                         matched += 1
-                    elif tok in row["name"].lower():
-                        score += 25
+                    elif tok in name_low:
+                        score += 28.0
+                        matched += 1
+                    elif tok in row["search_tokens"]:
+                        score += 18.0
                         matched += 1
                     elif tok in haystack:
-                        score += 10
+                        score += 10.0
                         matched += 1
                 if matched == 0:
                     continue
+                if matched == len(tokens):
+                    score += 15.0
             else:
                 if not in_reusable:
                     continue
@@ -806,28 +1198,64 @@ class CodeIndexer:
         }
 
     def get_symbol_impact(self, project_dir: str, target: str, limit: int = 40) -> dict[str, Any]:
-        stats = self.sync_project(project_dir)
         root = os.path.realpath(project_dir)
         clean_target = target.strip().replace("\\", "/")
         stem = Path(clean_target).stem
+        symbol_leaf = clean_target.rsplit(".", 1)[-1]
 
         conn = self._connect(root)
         try:
+            stats = self._sync_with_conn(conn, root)
             defs = [
                 dict(row)
                 for row in conn.execute(
-                    "SELECT rel_path, kind, name, signature, start_line, end_line FROM symbols WHERE name = ? OR rel_path = ? LIMIT ?",
-                    (clean_target, clean_target, limit),
+                    "SELECT rel_path, kind, name, signature, start_line, end_line FROM symbols "
+                    "WHERE name = ? OR name LIKE ? OR rel_path = ? LIMIT ?",
+                    (clean_target, f"%.{symbol_leaf}", clean_target, limit),
                 ).fetchall()
             ]
-            importers = [
-                {"file": row["rel_path"], "import_target": row["target"]}
+            seen_edges: set[tuple[str, str, int]] = set()
+            importers: list[dict[str, Any]] = []
+
+            # 1. Exact named symbol imports (e.g. `from .policy import load_policy` or `import { foo } from ...`)
+            for row in conn.execute(
+                "SELECT rel_path, target, line, symbol_name FROM import_symbols WHERE symbol_name = ? LIMIT ?",
+                (symbol_leaf, limit),
+            ).fetchall():
+                if row["rel_path"] == clean_target:
+                    continue
+                edge = (row["rel_path"], row["target"], row["line"])
+                if edge not in seen_edges:
+                    seen_edges.add(edge)
+                    importers.append(
+                        {
+                            "file": row["rel_path"],
+                            "line": row["line"],
+                            "import_target": row["target"],
+                            "imported_symbol": row["symbol_name"],
+                        }
+                    )
+
+            # 2. Module/path-level imports
+            if len(importers) < limit:
                 for row in conn.execute(
-                    "SELECT rel_path, target FROM imports WHERE target LIKE ? OR target LIKE ? LIMIT ?",
+                    "SELECT rel_path, target, line FROM imports WHERE target LIKE ? OR target LIKE ? LIMIT ?",
                     (f"%{clean_target}%", f"%{stem}%", limit),
-                ).fetchall()
-                if row["rel_path"] != clean_target
-            ]
+                ).fetchall():
+                    if row["rel_path"] == clean_target:
+                        continue
+                    edge = (row["rel_path"], row["target"], row["line"])
+                    if edge not in seen_edges:
+                        seen_edges.add(edge)
+                        importers.append(
+                            {
+                                "file": row["rel_path"],
+                                "line": row["line"],
+                                "import_target": row["target"],
+                            }
+                        )
+                        if len(importers) >= limit:
+                            break
         finally:
             conn.close()
 
@@ -848,69 +1276,80 @@ class CodeIndexer:
         min_lines: int = 6,
         similarity_threshold: float = 0.75,
         reusable_paths: list[str] | tuple[str, ...] = DEFAULT_REUSABLE_PATHS,
+        skip_sync: bool = False,
     ) -> list[dict[str, Any]]:
-        """Detect structural/token overlap between target source and existing repo files."""
+        """Detect structural/token overlap via SQLite inverted shingle index (zero candidate disk reads)."""
         root = os.path.realpath(project_dir)
         rel = rel_path.replace(os.sep, "/")
         lang = detect_language(rel)
         if lang is None:
             return []
 
-        window = max(3, min(min_lines - 1, 4))
-        target_shingles = _line_shingles(source, window=window)
+        target_shingles = _line_shingles(source, window=SHINGLE_WINDOW)
         if not target_shingles:
             return []
-        target_set = {digest for _, digest in target_shingles}
+        target_map: dict[str, int] = {}
+        for ln, dg in target_shingles:
+            target_map.setdefault(dg, ln)
+        hashes = list(target_map.keys())
         norm_reusable = tuple(p.strip("/").replace("\\", "/") for p in reusable_paths if p.strip("/"))
 
-        self.sync_project(root)
         conn = self._connect(root)
         try:
-            candidates = [
-                row["rel_path"]
-                for row in conn.execute(
-                    "SELECT rel_path FROM files WHERE language = ? AND rel_path != ?",
-                    (lang, rel),
+            if not skip_sync:
+                self._sync_with_conn(conn, root)
+
+            # Query inverted shingle index in chunks to stay well below SQLite's parameter limit
+            hits_by_file: dict[str, list[tuple[str, int]]] = {}
+            chunk_size = 450
+            for start in range(0, len(hashes), chunk_size):
+                chunk = hashes[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT rel_path, hash, line FROM shingles "
+                    f"WHERE language = ? AND rel_path != ? AND hash IN ({placeholders})",
+                    (lang, rel, *chunk),
                 ).fetchall()
-            ]
+                for row in rows:
+                    hits_by_file.setdefault(row["rel_path"], []).append((row["hash"], row["line"]))
+
+            if not hits_by_file:
+                return []
+
+            cand_files = list(hits_by_file.keys())
+            shingle_counts: dict[str, int] = {}
+            for start in range(0, len(cand_files), chunk_size):
+                chunk = cand_files[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT rel_path, shingle_count FROM files WHERE rel_path IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    shingle_counts[row["rel_path"]] = max(int(row["shingle_count"]), 1)
         finally:
             conn.close()
 
-        # Prioritize reusable paths first
-        candidates.sort(key=lambda p: (0 if any(p == rp or p.startswith(rp + "/") for rp in norm_reusable) else 1, p))
-
         findings: list[dict[str, Any]] = []
-        for cand_rel in candidates[:200]:
-            cand_full = os.path.join(root, cand_rel)
-            try:
-                cand_src = Path(cand_full).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            cand_shingles = _line_shingles(cand_src, window=window)
-            if not cand_shingles:
-                continue
-            cand_map: dict[str, int] = {}
-            for ln, dg in cand_shingles:
-                cand_map.setdefault(dg, ln)
-            overlap = target_set.intersection(cand_map.keys())
-            if not overlap:
-                continue
+        min_blocks = max(3, min_lines - 1)
+        for cand_rel, matched_pairs in hits_by_file.items():
             in_reusable = any(cand_rel == rp or cand_rel.startswith(rp + "/") for rp in norm_reusable)
-            denom = min(len(target_set), len(cand_map))
-            ratio = len(overlap) / max(denom, 1)
-            if ratio >= similarity_threshold or len(overlap) >= max(3, min_lines) or (in_reusable and len(overlap) >= 1):
-                sample_line = next(ln for ln, dg in target_shingles if dg in overlap)
-                cand_line = cand_map[next(iter(overlap))]
+            overlap_count = len(matched_pairs)
+            cand_total = shingle_counts.get(cand_rel, overlap_count)
+            denom = min(len(target_map), cand_total)
+            ratio = overlap_count / max(denom, 1)
+            if ratio >= similarity_threshold or overlap_count >= min_blocks or (in_reusable and overlap_count >= 1):
+                matched_pairs.sort(key=lambda item: target_map.get(item[0], 0))
+                first_hash, cand_line = matched_pairs[0]
                 findings.append(
                     {
                         "existing_file": cand_rel,
                         "existing_line": cand_line,
-                        "target_line": sample_line,
-                        "similarity": round(ratio, 2),
-                        "matching_blocks": len(overlap),
+                        "target_line": target_map[first_hash],
+                        "similarity": round(min(ratio, 1.0), 2),
+                        "matching_blocks": overlap_count,
                         "in_reusable_path": in_reusable,
                     }
                 )
-                if len(findings) >= 5:
-                    break
-        return findings
+
+        findings.sort(key=lambda item: (0 if item["in_reusable_path"] else 1, -item["similarity"], -item["matching_blocks"]))
+        return findings[:5]

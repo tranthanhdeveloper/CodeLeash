@@ -21,7 +21,7 @@ else
   PYTHON_BIN="/usr/bin/python3"
 fi
 
-echo "==> Installing local-dev-mcp v3.4.0 + LaunchAgent (zero-dependency, offline-safe)"
+echo "==> Installing CodeLeash (local-dev-mcp) v4.1.1 + LaunchAgent (zero-dependency, offline-safe)"
 echo "    Python: ${PYTHON_BIN} ($(${PYTHON_BIN} --version))"
 
 mkdir -p "${BIN_DIR}" "${CONFIG_DIR}" "${STATE_DIR}" "${LAUNCH_AGENTS_DIR}"

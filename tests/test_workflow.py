@@ -1,0 +1,236 @@
+"""Unit tests for v3.8.0 Agentic Workflow Engine, Circuit Breaker, and next_action directives."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_dev_mcp.cli import build_registry
+from local_dev_mcp.config import ServerConfig
+from local_dev_mcp.protocol import MCPServer
+
+
+class TestWorkflowAndNextAction(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(os.path.realpath(self.tmp.name))
+        self.root = self.base / "proj"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.state = self.base / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+
+        self.cfg = ServerConfig(
+            allowed_roots=[str(self.root)],
+            audit_log_path=self.state / "audit.jsonl",
+            agent_mode="off",
+        )
+        self.registry = build_registry()
+        self.out = io.StringIO()
+        self.server = MCPServer(self.cfg, self.registry, stdout=self.out)
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.tmp.cleanup()
+
+    def _call(self, name: str, arguments: dict) -> dict:
+        self.out.seek(0)
+        self.out.truncate(0)
+        self.server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+            threaded=False,
+        )
+        return json.loads(self.out.getvalue().strip())["result"]["structuredContent"]
+
+    def _read_resource(self, uri: str) -> dict:
+        self.out.seek(0)
+        self.out.truncate(0)
+        self.server.handle_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": uri}},
+            threaded=False,
+        )
+        text = json.loads(self.out.getvalue().strip())["result"]["contents"][0]["text"]
+        return json.loads(text)
+
+    def test_implement_workflow_full_lifecycle(self) -> None:
+        started = self._call(
+            "workflow_start",
+            {"project_dir": str(self.root), "goal": "Add pagination", "template": "implement"},
+        )
+        self.assertTrue(started["ok"])
+        wf = started["workflow"]
+        wf_id = wf["workflow_id"]
+        self.assertEqual(wf["status"], "active")
+        self.assertEqual(wf["progress"], "0/6")
+        self.assertFalse(wf["requires_user_decision"])
+        self.assertEqual(wf["next_action"]["action"], "execute_step")
+        self.assertFalse(wf["next_action"]["ask_user"])
+        self.assertEqual(wf["next_action"]["step_id"], "discover")
+
+        # Live resource dev://workflows/active lists the active workflow
+        res_data = self._read_resource("dev://workflows/active")
+        self.assertEqual(res_data["count"], 1)
+        self.assertEqual(res_data["workflows"][0]["workflow_id"], wf_id)
+
+        # Advance through all 6 steps
+        for expected_step in ("discover", "reuse_check", "implement_patch", "verify", "compliance_audit", "final_review"):
+            adv = self._call(
+                "workflow_advance",
+                {"workflow_id": wf_id, "step_id": expected_step, "outcome": "done", "note": f"Finished {expected_step}"},
+            )
+            self.assertTrue(adv["ok"])
+            wf = adv["workflow"]
+
+        self.assertEqual(wf["status"], "completed")
+        self.assertEqual(wf["progress"], "6/6")
+        self.assertEqual(wf["next_action"]["action"], "report_to_user")
+
+        # Completed workflow no longer appears in active resource
+        after_res = self._read_resource("dev://workflows/active")
+        self.assertEqual(after_res["count"], 0)
+
+    def test_circuit_breaker_trips_at_max_retries(self) -> None:
+        started = self._call(
+            "workflow_start",
+            {"project_dir": str(self.root), "goal": "Fix flaky test", "template": "bugfix", "max_retries": 2},
+        )
+        wf_id = started["workflow"]["workflow_id"]
+
+        # 1st failure -> retry_step, ask_user=False
+        fail1 = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "outcome": "failed", "error": "AssertionError"},
+        )
+        self.assertTrue(fail1["ok"])
+        wf1 = fail1["workflow"]
+        self.assertEqual(wf1["status"], "active")
+        self.assertFalse(wf1["requires_user_decision"])
+        self.assertEqual(wf1["next_action"]["action"], "retry_step")
+        self.assertEqual(wf1["next_action"]["attempts_remaining"], 1)
+        self.assertFalse(wf1["next_action"]["ask_user"])
+
+        # 2nd failure -> circuit breaker trips, ask_user=True
+        fail2 = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "outcome": "failed", "error": "Still failing"},
+        )
+        self.assertTrue(fail2["ok"])
+        wf2 = fail2["workflow"]
+        self.assertEqual(wf2["status"], "blocked")
+        self.assertTrue(wf2["requires_user_decision"])
+        self.assertEqual(wf2["next_action"]["action"], "ask_user")
+        self.assertTrue(wf2["next_action"]["ask_user"])
+
+    def test_custom_workflow_approval_gate(self) -> None:
+        started = self._call(
+            "workflow_start",
+            {
+                "project_dir": str(self.root),
+                "goal": "Release branch",
+                "steps": [
+                    {"id": "check", "title": "Run checks", "ask_user": False},
+                    {"id": "push", "title": "Push branch", "ask_user": True, "recommended_tools": ["git_push"]},
+                ],
+            },
+        )
+        wf_id = started["workflow"]["workflow_id"]
+        adv = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "done"})
+        wf = adv["workflow"]
+        self.assertTrue(wf["requires_user_decision"])
+        self.assertEqual(wf["next_action"]["action"], "request_approval")
+        self.assertTrue(wf["next_action"]["ask_user"])
+
+    def test_apply_patch_and_compliance_emit_next_action(self) -> None:
+        (self.root / ".mcp-policy.json").write_text(
+            json.dumps({"banned_calls": [{"pattern": r"\beval\(", "message": "No eval", "severity": "error"}]}),
+            encoding="utf-8",
+        )
+        target = self.root / "app.py"
+        target.write_text("x = 1\ny = 1\n", encoding="utf-8")
+
+        # 1. Ambiguous edit -> next_action directs read_file around candidate_lines
+        amb = self._call(
+            "apply_patch",
+            {
+                "project_dir": str(self.root),
+                "file_path": "app.py",
+                "edits": [{"old_text": "= 1", "new_text": "= 2"}],
+            },
+        )
+        self.assertFalse(amb["ok"])
+        self.assertEqual(amb["candidate_lines"], [1, 2])
+        self.assertEqual(amb["next_action"]["tool"], "read_file")
+        self.assertFalse(amb["next_action"]["ask_user"])
+
+        # 2. Atomic Compliance Gate rollback -> next_action directs fix_and_retry
+        bad = self._call(
+            "apply_patch",
+            {
+                "project_dir": str(self.root),
+                "file_path": "app.py",
+                "edits": [{"old_text": "x = 1", "new_text": "x = eval('1')"}],
+            },
+        )
+        self.assertFalse(bad["ok"])
+        self.assertTrue(bad["rolled_back"])
+        self.assertEqual(bad["next_action"]["action"], "fix_and_retry")
+        self.assertFalse(bad["next_action"]["ask_user"])
+
+        # 3. Clean edit -> next_action directs verify_changes
+        good = self._call(
+            "apply_patch",
+            {
+                "project_dir": str(self.root),
+                "file_path": "app.py",
+                "edits": [{"old_text": "x = 1", "new_text": "x = 42"}],
+            },
+        )
+        self.assertTrue(good["ok"])
+        self.assertEqual(good["next_action"]["action"], "verify_changes")
+        self.assertFalse(good["next_action"]["ask_user"])
+
+        # 4. check_compliance on clean file -> next_action directs git_inspect
+        comp_ok = self._call(
+            "check_compliance",
+            {"project_dir": str(self.root), "files": ["app.py"]},
+        )
+        self.assertTrue(comp_ok["ok"])
+        self.assertEqual(comp_ok["next_action"]["tool"], "git_inspect")
+
+        # 5. check_compliance on violating file -> next_action directs apply_patch
+        target.write_text("x = eval('1')\n", encoding="utf-8")
+        comp_bad = self._call(
+            "check_compliance",
+            {"project_dir": str(self.root), "files": ["app.py"]},
+        )
+        self.assertFalse(comp_bad["ok"])
+        self.assertEqual(comp_bad["next_action"]["action"], "fix_and_retry")
+        self.assertEqual(comp_bad["next_action"]["tool"], "apply_patch")
+
+    def test_job_start_emits_next_action_while_running(self) -> None:
+        script = self.root / "slow_task.py"
+        script.write_text("import time\ntime.sleep(0.5)\nprint('done')\n", encoding="utf-8")
+        res = self._call(
+            "job_start",
+            {
+                "project_dir": str(self.root),
+                "binary": "python3",
+                "args": ["slow_task.py"],
+                "initial_wait_sec": 0,
+            },
+        )
+        self.assertTrue(res["ok"])
+        job_id = res["job_id"]
+        if res["status"] == "running":
+            self.assertEqual(res["next_action"]["tool"], "job_status")
+            self.assertFalse(res["next_action"]["ask_user"])
+        done = self._call("job_status", {"job_id": job_id, "wait_sec": 5})
+        self.assertEqual(done["status"], "done")
+        self.assertNotIn("next_action", done)
+
+
+if __name__ == "__main__":
+    unittest.main()

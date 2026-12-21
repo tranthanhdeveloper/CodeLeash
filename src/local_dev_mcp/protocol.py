@@ -1,19 +1,27 @@
-"""MCP JSON-RPC 2.0 stdio transport with threaded dispatch, progress, and cancellation."""
+"""MCP JSON-RPC 2.0 stdio transport with threaded dispatch, progress, cancellation, and hot reload."""
 
 from __future__ import annotations
 
+import importlib
 import json
 import signal
 import sys
 import threading
+import time
 from typing import Any, TextIO
 
-from . import SERVER_NAME, SUPPORTED_PROTOCOLS, __version__
-from .config import RootGuard, ServerConfig
+from . import SERVER_NAME, SUPPORTED_PROTOCOLS
+from .config import RootGuard, ServerConfig, load_config
 from .jobs import JobManager
 from .registry import Registry, ToolContext
+from .reloader import HotReloadWatcher, package_root_dir, reload_code_modules
 from .runner import CommandRunner, log_stderr
 from .services import ServiceManager
+
+
+def _current_version() -> str:
+    pkg = sys.modules.get("local_dev_mcp")
+    return str(getattr(pkg, "__version__", "0.0.0")) if pkg is not None else "0.0.0"
 
 
 class MCPServer:
@@ -34,6 +42,8 @@ class MCPServer:
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self._stdout_lock = threading.Lock()
+        self._reload_lock = threading.RLock()
+        self._watcher: HotReloadWatcher | None = None
 
     def send_json(self, msg: dict[str, Any]) -> None:
         line = json.dumps(msg, ensure_ascii=False) + "\n"
@@ -46,6 +56,12 @@ class MCPServer:
 
     def send_error(self, req_id: Any, code: int, message: str) -> None:
         self.send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send_json(msg)
 
     def send_progress(
         self,
@@ -63,7 +79,126 @@ class MCPServer:
         }
         if total is not None:
             params["total"] = total
-        self.send_json({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+        self.send_notification("notifications/progress", params)
+
+    def hot_reload(
+        self,
+        *,
+        reload_code: bool = True,
+        reload_config: bool = True,
+        notify_client: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically hot-reload modules, registry, and/or config.json without dropping stdio or running jobs."""
+        t0 = time.perf_counter()
+        with self._reload_lock:
+            old_version = _current_version()
+            old_tools = {t["name"] for t in self.registry.list_tools()}
+            old_resources = {r["uri"] for r in self.registry.list_resources()}
+            old_prompts = {p["name"] for p in self.registry.list_prompts()}
+
+            reloaded_modules: list[str] = []
+            new_registry = self.registry
+            new_config = self.config
+
+            try:
+                if reload_code:
+                    reloaded_modules, new_registry = reload_code_modules()
+
+                if reload_config:
+                    cfg_mod = importlib.import_module("local_dev_mcp.config")
+                    loader = getattr(cfg_mod, "load_config", load_config)
+                    cfg_path_arg = str(self.config.config_path) if self.config.config_path.is_file() else None
+                    new_config = loader(
+                        config_path_override=cfg_path_arg,
+                        cli_roots=list(self.config.cli_roots) or None,
+                    )
+                    # Preserve runtime watch setting if enabled via --watch
+                    if self.config.hot_reload and not new_config.hot_reload:
+                        new_config.hot_reload = True
+                    # If config file didn't exist (e.g. in-memory test config), preserve allowed_roots & audit_log_path
+                    if cfg_path_arg is None:
+                        new_config.allowed_roots = list(self.config.allowed_roots)
+                        new_config.audit_log_path = self.config.audit_log_path
+            except Exception as exc:
+                log_stderr(f"Hot reload failed (kept previous state): {exc}")
+                return {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "rolled_back": True,
+                    "version": old_version,
+                    "tools_count": len(old_tools),
+                }
+
+            # Atomic state swap — running services and async jobs remain untouched
+            self.registry = new_registry
+            if reload_config:
+                cfg_mod = importlib.import_module("local_dev_mcp.config")
+                guard_cls = getattr(cfg_mod, "RootGuard", RootGuard)
+                self.config = new_config
+                self.guard = guard_cls(new_config)
+                self.runner.config = new_config
+                self.services.config = new_config
+                self.jobs.config = new_config
+
+            new_version = _current_version()
+            new_tools = {t["name"] for t in self.registry.list_tools()}
+            new_resources = {r["uri"] for r in self.registry.list_resources()}
+            new_prompts = {p["name"] for p in self.registry.list_prompts()}
+
+            notified: list[str] = []
+            if notify_client:
+                for method in (
+                    "notifications/tools/list_changed",
+                    "notifications/resources/list_changed",
+                    "notifications/prompts/list_changed",
+                ):
+                    self.send_notification(method)
+                    notified.append(method)
+
+            duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+            log_stderr(
+                f"Hot reload OK ({duration_ms}ms) | v{old_version} -> v{new_version} | "
+                f"modules={len(reloaded_modules)} tools={len(new_tools)}"
+            )
+            return {
+                "ok": True,
+                "version_before": old_version,
+                "version": new_version,
+                "reloaded_code": reload_code,
+                "reloaded_config": reload_config,
+                "reloaded_modules_count": len(reloaded_modules),
+                "tools_count": len(new_tools),
+                "tools_added": sorted(new_tools - old_tools),
+                "tools_removed": sorted(old_tools - new_tools),
+                "resources_count": len(new_resources),
+                "resources_added": sorted(new_resources - old_resources),
+                "prompts_count": len(new_prompts),
+                "prompts_added": sorted(new_prompts - old_prompts),
+                "allowed_roots": list(self.config.allowed_roots),
+                "notified": notified,
+                "duration_ms": duration_ms,
+            }
+
+    def start_watcher(self, poll_interval: float = 1.5) -> None:
+        if self._watcher is not None:
+            return
+        self._watcher = HotReloadWatcher(
+            package_dir=package_root_dir(),
+            config_path=self.config.config_path,
+            on_change=lambda code_changed, cfg_changed: self.hot_reload(
+                reload_code=code_changed,
+                reload_config=cfg_changed,
+                notify_client=True,
+            ),
+            poll_interval=poll_interval,
+        )
+        self._watcher.start()
+        log_stderr(f"Auto hot-reload watcher enabled (poll={poll_interval}s)")
+
+    def stop_watcher(self) -> None:
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher = None
 
     def handle_message(self, msg: dict[str, Any], *, threaded: bool = True) -> None:
         method = msg.get("method")
@@ -80,11 +215,11 @@ class MCPServer:
                 {
                     "protocolVersion": negotiated,
                     "capabilities": {
-                        "tools": {"listChanged": False},
-                        "resources": {"subscribe": False, "listChanged": False},
-                        "prompts": {"listChanged": False},
+                        "tools": {"listChanged": True},
+                        "resources": {"subscribe": False, "listChanged": True},
+                        "prompts": {"listChanged": True},
                     },
-                    "serverInfo": {"name": SERVER_NAME, "version": __version__},
+                    "serverInfo": {"name": SERVER_NAME, "version": _current_version()},
                 },
             )
             return
@@ -144,6 +279,7 @@ class MCPServer:
                     services=self.services,
                     jobs=self.jobs,
                     req_id=req_id,
+                    on_reload=self.hot_reload,
                 )
                 payload = spec.handler(ctx)
                 self.send_result(
@@ -195,6 +331,7 @@ class MCPServer:
             jobs=self.jobs,
             req_id=req_id,
             on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
+            on_reload=self.hot_reload,
         )
         try:
             payload = spec.handler(arguments, ctx)
@@ -223,6 +360,7 @@ class MCPServer:
             )
 
     def shutdown(self) -> None:
+        self.stop_watcher()
         self.runner.cancel_all()
         self.services.stop_all()
         self.jobs.cancel_all()
@@ -233,15 +371,27 @@ class MCPServer:
             self.shutdown()
             raise SystemExit(0)
 
+        def _on_sighup(_signum: int, _frame: Any) -> None:
+            log_stderr("Received SIGHUP, triggering hot reload...")
+            threading.Thread(target=self.hot_reload, daemon=True).start()
+
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 signal.signal(sig, _on_signal)
             except Exception:
                 pass
+        if hasattr(signal, "SIGHUP"):
+            try:
+                signal.signal(signal.SIGHUP, _on_sighup)
+            except Exception:
+                pass
+
+        if self.config.hot_reload:
+            self.start_watcher()
 
         log_stderr(
-            f"v{__version__} started | roots={self.config.allowed_roots} | "
-            f"developer_dir={self.config.developer_dir}"
+            f"v{_current_version()} started | roots={self.config.allowed_roots} | "
+            f"developer_dir={self.config.developer_dir} | hot_reload={self.config.hot_reload}"
         )
         try:
             for raw_line in self.stdin:

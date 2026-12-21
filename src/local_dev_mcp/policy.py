@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+from functools import lru_cache
 import json
 import os
 import re
 from pathlib import Path
 from typing import Any
 
-from .indexer import CodeIndexer, DEFAULT_REUSABLE_PATHS, detect_language, extract_file_intel
+from .indexer import (
+    CodeIndexer,
+    DEFAULT_REUSABLE_PATHS,
+    ImportRecord,
+    detect_language,
+    extract_file_intel_detailed,
+)
+from .lexer import strip_comments_and_strings
 
 POLICY_FILENAME = ".mcp-policy.json"
 AVAILABLE_PRESETS = ("auto", "ios-mvvm", "microservices", "frontend", "python-backend")
@@ -452,6 +460,7 @@ def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir
     }
 
 
+@lru_cache(maxsize=512)
 def _glob_to_regex(pat: str) -> re.Pattern[str]:
     """Convert a POSIX glob (supporting ** for zero-or-more path segments) into a compiled regex."""
     norm = pat.replace("\\", "/").strip()
@@ -510,12 +519,6 @@ def get_scoped_rules_for_file(rel_path: str, policy: dict[str, Any]) -> list[str
     return matched
 
 
-def _strip_line_comment(line: str, lang: str | None) -> str:
-    if lang == "python":
-        return line.split("#", 1)[0]
-    return line.split("//", 1)[0]
-
-
 def _python_ast_call_name(node: ast.Call) -> str:
     func = node.func
     if isinstance(func, ast.Name):
@@ -536,18 +539,13 @@ def _python_ast_call_name(node: ast.Call) -> str:
 def _check_banned_calls(
     rel_path: str,
     lang: str | None,
-    source: str,
+    raw_lines: list[str],
+    sanitized_lines: list[str],
     rules: list[dict[str, Any]],
+    *,
+    py_tree: ast.AST | None = None,
 ) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
-    py_tree: ast.AST | None = None
-    if lang == "python":
-        try:
-            py_tree = ast.parse(source, filename=rel_path)
-        except SyntaxError:
-            py_tree = None
-
-    lines = source.splitlines()
     for rule in rules:
         if not isinstance(rule, dict):
             continue
@@ -600,9 +598,9 @@ def _check_banned_calls(
             )
             continue
 
-        for idx, raw_line in enumerate(lines, start=1):
-            code_part = _strip_line_comment(raw_line, lang)
+        for idx, code_part in enumerate(sanitized_lines, start=1):
             if regex.search(code_part):
+                raw_snippet = raw_lines[idx - 1].strip()[:120] if idx - 1 < len(raw_lines) else code_part.strip()[:120]
                 violations.append(
                     {
                         "rule_id": rule_id,
@@ -611,7 +609,7 @@ def _check_banned_calls(
                         "line": idx,
                         "message": message,
                         "replacement": replacement,
-                        "matched": code_part.strip()[:120],
+                        "matched": raw_snippet,
                     }
                 )
     return violations
@@ -619,9 +617,9 @@ def _check_banned_calls(
 
 def _check_imports_and_boundaries(
     rel_path: str,
-    lang: str | None,
-    source: str,
-    imports: list[str],
+    raw_lines: list[str],
+    sanitized_lines: list[str],
+    imports: list[ImportRecord],
     banned_imports: list[dict[str, Any]],
     boundaries: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -634,21 +632,21 @@ def _check_imports_and_boundaries(
         mod = str(rule.get("module", "")).strip()
         if not mod:
             continue
-        for imp in imports:
+        for rec in imports:
+            imp = rec.target
             if imp == mod or imp.startswith(mod + ".") or imp.startswith(mod + "/"):
                 violations.append(
                     {
                         "rule_id": str(rule.get("id", "banned-import")),
                         "severity": str(rule.get("severity", "error")).lower(),
                         "file": rel_path,
-                        "line": 1,
+                        "line": rec.line,
                         "message": str(rule.get("message", f"Import '{mod}' is disallowed.")),
                         "replacement": rule.get("replacement"),
                         "matched": imp,
                     }
                 )
 
-    lines = source.splitlines()
     for rule in boundaries:
         if not isinstance(rule, dict):
             continue
@@ -663,14 +661,15 @@ def _check_imports_and_boundaries(
 
         forbid_import = str(rule.get("forbid_import", "")).strip()
         if forbid_import:
-            for imp in imports:
+            for rec in imports:
+                imp = rec.target
                 if forbid_import in imp or fnmatch.fnmatch(imp, forbid_import):
                     violations.append(
                         {
                             "rule_id": rule_id,
                             "severity": severity,
                             "file": rel_path,
-                            "line": 1,
+                            "line": rec.line,
                             "message": message,
                             "replacement": replacement,
                             "matched": imp,
@@ -695,9 +694,9 @@ def _check_imports_and_boundaries(
                     }
                 )
                 continue
-            for idx, raw_line in enumerate(lines, start=1):
-                code_part = _strip_line_comment(raw_line, lang)
+            for idx, code_part in enumerate(sanitized_lines, start=1):
                 if regex.search(code_part):
+                    raw_snippet = raw_lines[idx - 1].strip()[:120] if idx - 1 < len(raw_lines) else code_part.strip()[:120]
                     violations.append(
                         {
                             "rule_id": rule_id,
@@ -706,7 +705,7 @@ def _check_imports_and_boundaries(
                             "line": idx,
                             "message": message,
                             "replacement": replacement,
-                            "matched": code_part.strip()[:120],
+                            "matched": raw_snippet,
                         }
                     )
     return violations
@@ -720,21 +719,21 @@ def evaluate_file_compliance(
     policy: dict[str, Any] | None = None,
     indexer: CodeIndexer | None = None,
     run_duplicate_check: bool = True,
+    skip_sync: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic syntax, banned-call, boundary, and reuse/duplicate checks on one file."""
     norm_rel = rel_path.replace("\\", "/")
     pol = policy if policy is not None else load_policy(project_dir, rel_path=norm_rel)
-    lang, _symbols, imports = extract_file_intel(norm_rel, source)
-    if lang is None:
-        lang = detect_language(norm_rel)
-
+    lang = detect_language(norm_rel)
     findings: list[dict[str, Any]] = []
 
-    if pol.get("check_syntax", True):
-        if lang == "python":
-            try:
-                ast.parse(source, filename=norm_rel)
-            except SyntaxError as exc:
+    # Single-pass Python AST parse shared by syntax check, import extraction, and banned-call AST check
+    py_tree: ast.AST | None = None
+    if lang == "python":
+        try:
+            py_tree = ast.parse(source, filename=norm_rel)
+        except SyntaxError as exc:
+            if pol.get("check_syntax", True):
                 findings.append(
                     {
                         "rule_id": "syntax-error",
@@ -745,28 +744,41 @@ def evaluate_file_compliance(
                         "replacement": "Fix the syntax error before committing this patch.",
                     }
                 )
-        elif norm_rel.lower().endswith(".json"):
-            try:
-                json.loads(source)
-            except json.JSONDecodeError as exc:
-                findings.append(
-                    {
-                        "rule_id": "json-syntax-error",
-                        "severity": "error",
-                        "file": norm_rel,
-                        "line": exc.lineno,
-                        "message": f"Invalid JSON: {exc.msg}",
-                        "replacement": "Fix JSON formatting.",
-                    }
-                )
+    elif pol.get("check_syntax", True) and norm_rel.lower().endswith(".json"):
+        try:
+            json.loads(source)
+        except json.JSONDecodeError as exc:
+            findings.append(
+                {
+                    "rule_id": "json-syntax-error",
+                    "severity": "error",
+                    "file": norm_rel,
+                    "line": exc.lineno,
+                    "message": f"Invalid JSON: {exc.msg}",
+                    "replacement": "Fix JSON formatting.",
+                }
+            )
 
-    findings.extend(_check_banned_calls(norm_rel, lang, source, pol.get("banned_calls") or []))
+    _lang, _symbols, import_records = extract_file_intel_detailed(norm_rel, source, py_tree=py_tree)
+    raw_lines = source.splitlines()
+    sanitized_lines = strip_comments_and_strings(source, lang).splitlines()
+
+    findings.extend(
+        _check_banned_calls(
+            norm_rel,
+            lang,
+            raw_lines,
+            sanitized_lines,
+            pol.get("banned_calls") or [],
+            py_tree=py_tree,
+        )
+    )
     findings.extend(
         _check_imports_and_boundaries(
             norm_rel,
-            lang,
-            source,
-            imports,
+            raw_lines,
+            sanitized_lines,
+            import_records,
             pol.get("banned_imports") or [],
             pol.get("architecture_boundaries") or [],
         )
@@ -781,6 +793,7 @@ def evaluate_file_compliance(
             min_lines=int(dup_cfg.get("min_lines", 6)),
             similarity_threshold=float(dup_cfg.get("similarity_threshold", 0.75)),
             reusable_paths=pol.get("reusable_paths") or list(DEFAULT_REUSABLE_PATHS),
+            skip_sync=skip_sync,
         )
         dup_sev = str(dup_cfg.get("severity", "warn")).lower()
         for d in dups:

@@ -27,6 +27,8 @@ from .config import (
 from .runner import CommandRunner, log_stderr
 
 AGENT_ALLOWED_BINARIES = frozenset({
+    "git",
+    "gh",
     "xcodebuild",
     "xcrun",
     "swift",
@@ -39,6 +41,8 @@ AGENT_ALLOWED_BINARIES = frozenset({
     "bun",
     "npx",
     "pytest",
+    "mypy",
+    "make",
     "python3",
     "go",
     "cargo",
@@ -47,7 +51,7 @@ AGENT_ALLOWED_BINARIES = frozenset({
 })
 
 # Binaries permitted to run with cwd == $HOME (for system probes like simctl list / docker ps)
-SYSTEM_CWD_BINARIES = frozenset({"xcrun", "docker"})
+SYSTEM_CWD_BINARIES = frozenset({"xcrun", "docker", "gh"})
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MB
 
 

@@ -1,9 +1,9 @@
-"""Tool module registration for Local Dev MCP."""
+"""Tool module registration for CodeLeash."""
 
 from __future__ import annotations
 
 from ..registry import Registry
-from . import code_intel, compliance, docker, editor, jobs, node, processes, workspace, xcode
+from . import code_intel, compliance, docker, editor, feedback, github, jobs, lessons, node, processes, reload, workflow, workspace, xcode
 
 
 def register_all_tools(registry: Registry) -> None:
@@ -11,7 +11,12 @@ def register_all_tools(registry: Registry) -> None:
     code_intel.register(registry)
     compliance.register(registry)
     editor.register(registry)
+    github.register(registry)
     jobs.register(registry)
+    feedback.register(registry)
+    lessons.register(registry)
+    workflow.register(registry)
+    reload.register(registry)
     xcode.register(registry)
     docker.register(registry)
     node.register(registry)

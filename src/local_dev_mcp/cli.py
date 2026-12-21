@@ -1,4 +1,4 @@
-"""CLI entrypoint for Local Dev MCP server, LaunchAgent daemon, and diagnostics."""
+"""CLI entrypoint for CodeLeash MCP server, LaunchAgent daemon, and diagnostics."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _cmd_check(config_path: Optional[str], roots: Optional[list[str]]) -> int:
     enriched_path = build_macos_path(cfg.extra_paths)
     bins = {
         name: shutil.which(name, path=enriched_path)
-        for name in ("xcodebuild", "xcrun", "swift", "docker", "node", "npm", "pnpm", "yarn", "bun", "rg")
+        for name in ("git", "gh", "xcodebuild", "xcrun", "swift", "docker", "node", "npm", "pnpm", "yarn", "bun", "rg")
     }
     agent_info = check_agent_health(cfg, timeout_sec=1.0)
     report = {
@@ -87,7 +87,7 @@ def _cmd_init_config(config_path: Optional[str], roots: Optional[list[str]]) -> 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="local-dev-mcp",
-        description="Local Dev MCP Server & LaunchAgent for Xcode, Docker, and Node.js on macOS.",
+        description="CodeLeash MCP Server & LaunchAgent for code compliance, Xcode, Docker, and Node.js on macOS.",
     )
     parser.add_argument("--config", help="Path to config.json")
     parser.add_argument("--root", action="append", dest="roots", help="Approved root folder (repeatable)")
@@ -97,6 +97,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--check", action="store_true", help="Print environment/config/agent diagnostics and exit")
     parser.add_argument("--init-config", action="store_true", help="Generate default config.json and exit")
     parser.add_argument("--list-tools", action="store_true", help="List all registered MCP tools and exit")
+    parser.add_argument("--feedback-report", action="store_true", help="Print prioritized open AI tool feedback report and exit")
+    parser.add_argument("--watch", action="store_true", help="Auto hot-reload when local_dev_mcp .py files or config.json change")
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args = parser.parse_args(argv)
 
@@ -107,6 +109,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_init_config(args.config, args.roots)
 
     cfg = load_config(config_path_override=args.config, cli_roots=args.roots)
+    if args.feedback_report:
+        from .feedback import FeedbackStore
+
+        report = FeedbackStore(state_dir=cfg.audit_log_path.parent).review(status="open", limit=50)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
     if args.init_token:
         get_or_create_agent_token(cfg.agent_token_path)
         print(f"Token ready at: {cfg.agent_token_path}")
@@ -126,6 +134,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"{tool['name']}: {tool['description']}")
         return 0
 
+    if args.watch:
+        cfg.hot_reload = True
     server = MCPServer(cfg, registry)
     server.serve_forever()
     return 0

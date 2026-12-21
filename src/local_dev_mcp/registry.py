@@ -1,4 +1,4 @@
-"""Declarative Tool and Resource registry for Local Dev MCP."""
+"""Declarative Tool, Resource, and Prompt registry for CodeLeash."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ class ToolContext:
     jobs: JobManager | None = None
     req_id: str | int | None = None
     on_progress: ProgressFn | None = None
+    on_reload: Callable[..., dict[str, Any]] | None = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], dict[str, Any]]

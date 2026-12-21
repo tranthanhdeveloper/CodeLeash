@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import os
+
 from .registry import Registry, ToolContext
 from .tools.docker import _handle_docker_ps
+from .tools.github import _handle_github_pr_list
 from .tools.workspace import detect_project_stacks
 from .tools.xcode import _list_simulators
 
@@ -39,6 +42,49 @@ def _res_xcode_simulators(ctx: ToolContext) -> dict[str, Any]:
     return _list_simulators(ctx, runtime_filter="iOS")
 
 
+def _res_feedback_open(ctx: ToolContext) -> dict[str, Any]:
+    from .feedback import FeedbackStore
+
+    return FeedbackStore(state_dir=ctx.config.audit_log_path.parent).review(status="open", limit=30)
+
+
+def _res_workflows_active(ctx: ToolContext) -> dict[str, Any]:
+    from .workflow import WorkflowStore
+
+    return WorkflowStore(state_dir=ctx.config.audit_log_path.parent).status(include_completed=False, limit=20)
+
+
+def _res_quality_status(ctx: ToolContext) -> dict[str, Any]:
+    from .quality_gate import QualityGateStore
+
+    stamps = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).list_all(limit=30)
+    return {"count": len(stamps), "stamps": stamps}
+
+
+def _res_lessons_active(ctx: ToolContext) -> dict[str, Any]:
+    from .lessons import LessonStore
+
+    return LessonStore(state_dir=ctx.config.audit_log_path.parent).search(include_stale=False, limit=30)
+
+
+def _res_github_prs_open(ctx: ToolContext) -> dict[str, Any]:
+    repos: list[dict[str, Any]] = []
+    for root in ctx.guard.roots()[:5]:
+        if not os.path.isdir(os.path.join(root, ".git")):
+            continue
+        res = _handle_github_pr_list({"project_dir": root, "state": "open", "limit": 10}, ctx)
+        repos.append(
+            {
+                "project_dir": root,
+                "ok": bool(res.get("ok")),
+                "count": res.get("count", 0),
+                "pull_requests": res.get("pull_requests", []),
+                "error": res.get("error"),
+            }
+        )
+    return {"repos": repos}
+
+
 def register_all_resources(registry: Registry) -> None:
     registry.register_resource(
         uri="dev://roots",
@@ -55,8 +101,32 @@ def register_all_resources(registry: Registry) -> None:
     registry.register_resource(
         uri="dev://audit/recent",
         name="Recent Audit Log",
-        description="Last 30 commands executed through Local Dev MCP.",
+        description="Last 30 commands executed through CodeLeash.",
         handler=_res_audit_recent,
+    )
+    registry.register_resource(
+        uri="dev://feedback/open",
+        name="Open AI Tool Feedback",
+        description="Prioritized open AI feedback hotspots and improvement items for CodeLeash.",
+        handler=_res_feedback_open,
+    )
+    registry.register_resource(
+        uri="dev://workflows/active",
+        name="Active Agentic Workflows",
+        description="Currently active or paused multi-step coding workflows with next_action state.",
+        handler=_res_workflows_active,
+    )
+    registry.register_resource(
+        uri="dev://quality/status",
+        name="Stateful Quality Gate Status",
+        description="Recent compliance and test verification stamps tied to workspace fingerprints.",
+        handler=_res_quality_status,
+    )
+    registry.register_resource(
+        uri="dev://lessons/active",
+        name="Active Bug Lessons",
+        description="Verified, anchored, non-stale bug lessons ranked by recurrence count.",
+        handler=_res_lessons_active,
     )
     registry.register_resource(
         uri="docker://containers",
@@ -69,4 +139,10 @@ def register_all_resources(registry: Registry) -> None:
         name="Xcode iOS Simulators",
         description="Available iOS Simulators and their current Booted/Shutdown state.",
         handler=_res_xcode_simulators,
+    )
+    registry.register_resource(
+        uri="github://prs/open",
+        name="Open GitHub Pull Requests",
+        description="Snapshot of open GitHub Pull Requests across approved git repositories.",
+        handler=_res_github_prs_open,
     )

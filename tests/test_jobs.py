@@ -115,6 +115,43 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("blocked", res["error"])
 
+    def test_docker_job_delegates_to_launch_agent_when_available(self) -> None:
+        from unittest import mock
+        from local_dev_mcp.jobs import JobManager
+
+        cfg = ServerConfig(
+            allowed_roots=[str(self.project)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="always",
+        )
+        jm = JobManager(cfg)
+        captured: list[dict] = []
+
+        def _fake_agent_run(_cfg, payload, timeout_sec):
+            captured.append(payload)
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "stdout": "Step 1/2 : FROM python:3.12\nSuccessfully built abc123\n",
+                "stderr": "",
+            }
+
+        with mock.patch("local_dev_mcp.agent.call_agent_run", side_effect=_fake_agent_run):
+            res = jm.start(
+                name="docker build",
+                cmd=["docker", "build", "-t", "demo:latest", "."],
+                cwd=str(self.project),
+                initial_wait_sec=5,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["execution_backend"], "launch_agent")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["exit_code"], 0)
+        self.assertTrue(any("Successfully built" in ln for ln in res["tail_logs"]))
+        self.assertTrue(Path(res["log_path"]).is_file())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["cmd"][0], "docker")
+
 
 if __name__ == "__main__":
     unittest.main()

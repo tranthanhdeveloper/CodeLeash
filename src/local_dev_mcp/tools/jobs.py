@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+from ..failure_parser import parse_test_failures
 from ..jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
+from ..lessons import LessonStore
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..workflow import build_next_action
 
 
 def _jobs_for(ctx: ToolContext) -> JobManager:
@@ -101,6 +106,71 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "timeout_sec": min(timeout_sec, MAX_JOB_TIMEOUT_SEC),
         }
     )
+    return _attach_job_postprocessing(res, ctx)
+
+
+def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    status = res.get("status")
+    if status == "running":
+        res["next_action"] = build_next_action(
+            action="poll",
+            ask_user=False,
+            tool="job_status",
+            args={"job_id": res["job_id"], "wait_sec": 25},
+            reason="Job is still running; continue polling job_status automatically until completion.",
+        )
+        return res
+
+    cwd = res.get("cwd")
+    if status == "done" and res.get("exit_code") == 0 and cwd:
+        fp = compute_workspace_fingerprint(cwd, ctx.runner)
+        QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+            project_dir=cwd,
+            kind="verify",
+            fingerprint=fp["fingerprint"],
+            passed=True,
+            detail=str(res.get("name") or "job"),
+        )
+        return res
+
+    if status in ("done", "timed_out") and res.get("exit_code") not in (0, None):
+        raw_log = ""
+        log_path = res.get("log_path")
+        if log_path and Path(log_path).is_file():
+            try:
+                raw_log = Path(log_path).read_text(encoding="utf-8", errors="replace")[:2_000_000]
+            except OSError:
+                raw_log = "\n".join(res.get("tail_logs") or [])
+        else:
+            raw_log = "\n".join(res.get("tail_logs") or [])
+        parsed = parse_test_failures(raw_log)
+        res["parsed_failures"] = parsed
+        if cwd:
+            known = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_failures(cwd, parsed, limit=2)
+            if known:
+                res["known_bug_matches"] = known
+        first = parsed["failures"][0] if parsed["failures"] else None
+        if first and first.get("file") and cwd:
+            ln = int(first.get("line") or 1)
+            res["next_action"] = build_next_action(
+                action="call_tool",
+                tool="read_file",
+                args={
+                    "project_dir": cwd,
+                    "file_path": first["file"],
+                    "start_line": max(1, ln - 15),
+                    "end_line": ln + 25,
+                },
+                ask_user=False,
+                reason="Job failed. Read the first failing location from parsed_failures and fix it without asking the user.",
+            )
+        else:
+            res["next_action"] = build_next_action(
+                action="fix_and_retry",
+                recommended_tools=["read_file", "apply_patch", "job_start"],
+                ask_user=False,
+                reason="Job failed. Inspect parsed_failures/error_highlights, fix the root cause, and re-run.",
+            )
     return res
 
 
@@ -110,7 +180,8 @@ def _handle_job_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         raise ValueError("Missing required parameter: job_id.")
     wait_sec = int(args.get("wait_sec", 25))
     tail_lines = int(args.get("tail_lines", 80))
-    return _jobs_for(ctx).status(job_id, wait_sec=wait_sec, tail_lines=tail_lines)
+    res = _jobs_for(ctx).status(job_id, wait_sec=wait_sec, tail_lines=tail_lines)
+    return _attach_job_postprocessing(res, ctx)
 
 
 def _handle_job_cancel(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

@@ -3,16 +3,17 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "local-dev-mcp"
-version = "3.4.0"
-description = "Zero-dependency local MCP server + macOS LaunchAgent to edit, enforce code compliance, reuse symbols, build, test, and control Xcode, Docker, and Node.js projects inside approved folders."
+name = "codeleash-mcp"
+version = "4.1.1"
+description = "CodeLeash — Zero-dependency local MCP server & macOS LaunchAgent to enforce code compliance, atomic multi-file patching, stateful quality gates, anti-rot bug memory, and native Xcode/Docker/Node control."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
-authors = [{ name = "Local Dev MCP" }]
-keywords = ["mcp", "xcode", "docker", "nodejs", "macos", "developer-tools", "launchagent"]
+authors = [{ name = "CodeLeash" }]
+keywords = ["mcp", "codeleash", "compliance", "xcode", "docker", "nodejs", "macos", "developer-tools", "launchagent"]
 
 [project.scripts]
+codeleash-mcp = "local_dev_mcp.cli:main"
 local-dev-mcp = "local_dev_mcp.cli:main"
 
 [tool.setuptools.packages.find]

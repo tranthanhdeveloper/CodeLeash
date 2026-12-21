@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -12,8 +13,11 @@ from typing import Any
 
 from ..config import is_blocked_sensitive_path, redact_secrets, truncate_output
 from ..indexer import CodeIndexer
+from ..lessons import check_test_regression_integrity
 from ..policy import evaluate_file_compliance, load_policy
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..workflow import build_next_action
 
 NOISY_DIFF_EXCLUDES = (
     ":!package-lock.json",
@@ -25,6 +29,61 @@ NOISY_DIFF_EXCLUDES = (
     ":!*.xcworkspacedata",
     ":!*.pbxproj",
 )
+
+
+PROTECTED_PUSH_BRANCHES = frozenset({"main", "master"})
+_SAFE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$")
+_FORBIDDEN_PUSH_KEYS = (
+    "force",
+    "force_with_lease",
+    "force_if_includes",
+    "no_verify",
+    "delete",
+    "mirror",
+    "prune",
+    "all",
+    "args",
+    "extra_args",
+)
+
+
+def _validate_push_remote(raw_remote: str) -> str:
+    remote = raw_remote.strip() or "origin"
+    if remote.startswith("-"):
+        raise PermissionError(f"Invalid remote '{remote}': flag injection is blocked.")
+    if not _SAFE_REMOTE_RE.match(remote):
+        raise PermissionError(
+            f"Invalid remote '{remote}': must be a configured remote name (not a raw URL or option)."
+        )
+    return remote
+
+
+def _validate_push_branch(raw_branch: str) -> str:
+    branch = raw_branch.strip()
+    if not branch:
+        raise ValueError("Branch name cannot be empty.")
+    if branch.startswith("-"):
+        raise PermissionError(f"Invalid branch '{branch}': flags (--force, --no-verify, etc.) are blocked.")
+    if branch.startswith("+") or ":" in branch:
+        raise PermissionError(
+            f"Invalid branch '{branch}': force-push '+' prefixes and ':' refspecs are blocked."
+        )
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/"):]
+    if (
+        not _SAFE_BRANCH_RE.match(branch)
+        or ".." in branch
+        or "@{" in branch
+        or "//" in branch
+        or branch.endswith(("/", ".", ".lock"))
+    ):
+        raise ValueError(f"Invalid git branch name: '{raw_branch}'.")
+    if branch.lower() in PROTECTED_PUSH_BRANCHES:
+        raise PermissionError(
+            f"Pushing to protected branch '{branch}' is blocked. Push a feature branch and open a PR instead."
+        )
+    return branch
 
 
 def _checkpoints_dir(ctx: ToolContext) -> Path:
@@ -151,15 +210,44 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                     "ok": False,
                     "error": f"Edit #{idx} failed: 'old_text' not found in {rel_path}. Re-read the file with read_file first.",
                     "file": rel_path,
+                    "next_action": build_next_action(
+                        action="call_tool",
+                        tool="read_file",
+                        args={"project_dir": project_dir, "file_path": rel_path, "start_line": 1, "end_line": 120},
+                        ask_user=False,
+                        reason="Re-read the exact current lines of the file and retry apply_patch without asking the user.",
+                    ),
                 }
             if occurrences > 1 and not replace_all:
+                candidate_lines: list[int] = []
+                search_from = 0
+                while len(candidate_lines) < 10:
+                    pos = after_text.find(old_text, search_from)
+                    if pos == -1:
+                        break
+                    candidate_lines.append(after_text.count("\n", 0, pos) + 1)
+                    search_from = pos + len(old_text)
+                first_line = candidate_lines[0] if candidate_lines else 1
                 return {
                     "ok": False,
                     "error": (
-                        f"Edit #{idx} ambiguous: 'old_text' matched {occurrences} times in {rel_path}. "
-                        "Provide more surrounding context or set replace_all=true."
+                        f"Edit #{idx} ambiguous: 'old_text' matched {occurrences} times in {rel_path} "
+                        f"(at lines {candidate_lines}). Provide more surrounding context or set replace_all=true."
                     ),
                     "file": rel_path,
+                    "candidate_lines": candidate_lines,
+                    "next_action": build_next_action(
+                        action="call_tool",
+                        tool="read_file",
+                        args={
+                            "project_dir": project_dir,
+                            "file_path": rel_path,
+                            "start_line": max(1, first_line - 15),
+                            "end_line": first_line + 25,
+                        },
+                        ask_user=False,
+                        reason="Read surrounding context around candidate_lines and retry apply_patch with a unique old_text.",
+                    ),
                 }
             if replace_all:
                 after_text = after_text.replace(old_text, new_text)
@@ -202,11 +290,19 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
                 "errors": compliance_report["errors"],
                 "warnings": compliance_report["warnings"],
                 "scoped_rules": compliance_report["scoped_rules"],
+                "next_action": build_next_action(
+                    action="fix_and_retry",
+                    tool="apply_patch",
+                    args={"project_dir": project_dir, "file_path": rel_path},
+                    ask_user=False,
+                    reason="Fix the compliance error(s) listed in 'errors' and re-run apply_patch automatically without asking the user.",
+                ),
             }
 
     # Update incremental symbol index after successful write
     indexer.update_file(project_dir, rel_path)
 
+    test_integrity_warnings = check_test_regression_integrity(rel_path, before_text, after_text)
     return {
         "ok": True,
         "file": rel_path,
@@ -215,7 +311,267 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         "checkpoint_id": checkpoint_id,
         "diff": _make_unified_diff(rel_path, before_text, after_text),
         "warnings": compliance_report["warnings"] if compliance_report else [],
+        "test_integrity_warnings": test_integrity_warnings,
         "scoped_rules": compliance_report["scoped_rules"] if compliance_report else [],
+        "next_action": build_next_action(
+            action="verify_changes",
+            recommended_tools=["run_verify", "check_compliance", "git_inspect"],
+            ask_user=False,
+            reason="Patch succeeded. Continue directly to the next edit or run tests/compliance verification without pausing to ask the user.",
+        ),
+    }
+
+
+def _save_batch_checkpoint(
+    ctx: ToolContext,
+    project_dir: str,
+    entries: list[dict[str, Any]],
+) -> str:
+    cp_id = f"cp_batch_{int(time.time())}_{secrets.token_hex(4)}"
+    cp_root = _checkpoints_dir(ctx) / cp_id
+    cp_root.mkdir(parents=True, exist_ok=True)
+    saved_files: list[dict[str, Any]] = []
+    for idx, item in enumerate(entries):
+        bin_name: str | None = None
+        if item["existed"] and item["original_bytes"] is not None:
+            bin_name = f"file_{idx}.bin"
+            (cp_root / bin_name).write_bytes(item["original_bytes"])
+        saved_files.append(
+            {
+                "file_path": os.path.realpath(item["target_path"]),
+                "rel_path": item["rel_path"],
+                "existed": item["existed"],
+                "bin_name": bin_name,
+            }
+        )
+    meta = {
+        "checkpoint_id": cp_id,
+        "is_batch": True,
+        "created_at": time.time(),
+        "project_dir": os.path.realpath(project_dir),
+        "files": saved_files,
+    }
+    (cp_root / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return cp_id
+
+
+def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Atomically apply surgical edits or file creations across multiple files as one transaction."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_files = args.get("files")
+    verify_compliance = bool(args.get("verify_compliance", True))
+    allow_violations = bool(args.get("allow_violations", False))
+
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("'files' must be a non-empty array of file patch specs.")
+    if len(raw_files) > 30:
+        raise ValueError("Batch size exceeds limit of 30 files per transaction.")
+
+    # Phase 1: Validate & prepare every file in memory (zero disk writes on any match error)
+    prepared: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for f_idx, spec in enumerate(raw_files):
+        if not isinstance(spec, dict):
+            raise ValueError(f"File spec #{f_idx} must be an object.")
+        raw_file = str(spec.get("file_path", "")).strip()
+        if not raw_file:
+            raise ValueError(f"File spec #{f_idx} missing required 'file_path'.")
+        edits = spec.get("edits")
+        create_content = spec.get("create_content")
+        overwrite = bool(spec.get("overwrite", False))
+        if edits is None and create_content is None:
+            raise ValueError(f"File spec #{f_idx} ({raw_file}) must provide 'edits' or 'create_content'.")
+
+        target_path = ctx.guard.resolve_new_file(raw_file, base_dir=project_dir)
+        _assert_safe_write_target(target_path, project_dir, ctx.config.allow_dotenv_read)
+        rel_path = os.path.relpath(target_path, project_dir).replace(os.sep, "/")
+        if rel_path in seen_paths:
+            raise ValueError(f"Duplicate file_path '{rel_path}' in batch; combine edits into one entry.")
+        seen_paths.add(rel_path)
+
+        p = Path(target_path)
+        existed = p.is_file()
+        original_bytes = p.read_bytes() if existed else None
+        before_text = original_bytes.decode("utf-8", errors="replace") if original_bytes is not None else ""
+
+        if create_content is not None:
+            if existed and not overwrite:
+                return {
+                    "ok": False,
+                    "failed_file": rel_path,
+                    "error": f"File already exists: {rel_path}. Use 'edits' or pass overwrite=true.",
+                }
+            after_text = str(create_content)
+            applied_count = 1
+        else:
+            if not existed:
+                return {
+                    "ok": False,
+                    "failed_file": rel_path,
+                    "error": f"File does not exist: {rel_path}. Pass 'create_content' to create a new file.",
+                }
+            if not isinstance(edits, list) or not edits:
+                raise ValueError(f"File '{rel_path}': 'edits' must be a non-empty array.")
+            after_text = before_text
+            applied_count = 0
+            for e_idx, edit in enumerate(edits):
+                if not isinstance(edit, dict):
+                    raise ValueError(f"{rel_path} edit #{e_idx} must be an object.")
+                old_text = edit.get("old_text")
+                new_text = edit.get("new_text")
+                if not isinstance(old_text, str) or not old_text:
+                    raise ValueError(f"{rel_path} edit #{e_idx} requires non-empty 'old_text'.")
+                if not isinstance(new_text, str):
+                    raise ValueError(f"{rel_path} edit #{e_idx} requires string 'new_text'.")
+                replace_all = bool(edit.get("replace_all", False))
+                occurrences = after_text.count(old_text)
+                if occurrences == 0:
+                    return {
+                        "ok": False,
+                        "failed_file": rel_path,
+                        "error": f"{rel_path} edit #{e_idx} failed: 'old_text' not found. Zero files were modified.",
+                        "next_action": build_next_action(
+                            action="call_tool",
+                            tool="read_file",
+                            args={"project_dir": project_dir, "file_path": rel_path, "start_line": 1, "end_line": 120},
+                            ask_user=False,
+                            reason="Re-read the failed file and retry apply_batch_patch without asking the user.",
+                        ),
+                    }
+                if occurrences > 1 and not replace_all:
+                    candidate_lines: list[int] = []
+                    search_from = 0
+                    while len(candidate_lines) < 10:
+                        pos = after_text.find(old_text, search_from)
+                        if pos == -1:
+                            break
+                        candidate_lines.append(after_text.count("\n", 0, pos) + 1)
+                        search_from = pos + len(old_text)
+                    first_line = candidate_lines[0] if candidate_lines else 1
+                    return {
+                        "ok": False,
+                        "failed_file": rel_path,
+                        "candidate_lines": candidate_lines,
+                        "error": (
+                            f"{rel_path} edit #{e_idx} ambiguous: matched {occurrences} times at lines {candidate_lines}. "
+                            "Zero files were modified."
+                        ),
+                        "next_action": build_next_action(
+                            action="call_tool",
+                            tool="read_file",
+                            args={
+                                "project_dir": project_dir,
+                                "file_path": rel_path,
+                                "start_line": max(1, first_line - 15),
+                                "end_line": first_line + 25,
+                            },
+                            ask_user=False,
+                            reason="Read surrounding context around candidate_lines and retry apply_batch_patch.",
+                        ),
+                    }
+                if replace_all:
+                    after_text = after_text.replace(old_text, new_text)
+                    applied_count += occurrences
+                else:
+                    after_text = after_text.replace(old_text, new_text, 1)
+                    applied_count += 1
+
+        prepared.append(
+            {
+                "target_path": target_path,
+                "rel_path": rel_path,
+                "existed": existed,
+                "original_bytes": original_bytes,
+                "before_text": before_text,
+                "after_text": after_text,
+                "edits_applied": applied_count,
+            }
+        )
+
+    # Phase 2: Save single atomic batch checkpoint
+    checkpoint_id = _save_batch_checkpoint(ctx, project_dir, prepared)
+
+    # Phase 3: Write all files in the batch
+    for item in prepared:
+        p = Path(item["target_path"])
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(item["after_text"], encoding="utf-8")
+
+    # Phase 4: Sync index for all modified files, then evaluate compliance across the whole batch
+    indexer = _indexer_for(ctx)
+    for item in prepared:
+        indexer.update_file(project_dir, item["rel_path"])
+
+    errors_by_file: dict[str, list[dict[str, Any]]] = {}
+    warnings_by_file: dict[str, list[dict[str, Any]]] = {}
+    if verify_compliance:
+        for item in prepared:
+            rel_path = item["rel_path"]
+            pol = load_policy(project_dir, rel_path=rel_path)
+            rep = evaluate_file_compliance(
+                project_dir,
+                rel_path,
+                item["after_text"],
+                policy=pol,
+                indexer=indexer,
+                run_duplicate_check=True,
+                skip_sync=True,
+            )
+            if rep["errors"]:
+                errors_by_file[rel_path] = rep["errors"]
+            if rep["warnings"]:
+                warnings_by_file[rel_path] = rep["warnings"]
+
+        if errors_by_file and not allow_violations:
+            # Atomic rollback of EVERY file in the batch
+            for item in prepared:
+                _restore_file_state(item["target_path"], item["existed"], item["original_bytes"])
+                indexer.update_file(project_dir, item["rel_path"])
+            total_errs = sum(len(v) for v in errors_by_file.values())
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "rolled_back_files": [item["rel_path"] for item in prepared],
+                "error": (
+                    f"Batch Atomic Compliance Gate rejected transaction with {total_errs} error(s) across "
+                    f"{len(errors_by_file)} file(s). All {len(prepared)} file(s) were automatically rolled back."
+                ),
+                "errors_by_file": errors_by_file,
+                "warnings_by_file": warnings_by_file,
+                "next_action": build_next_action(
+                    action="fix_and_retry",
+                    tool="apply_batch_patch",
+                    args={"project_dir": project_dir},
+                    ask_user=False,
+                    reason="Fix the compliance error(s) in errors_by_file and re-run apply_batch_patch without asking the user.",
+                ),
+            }
+
+    # Phase 5: Success
+    diffs_by_file = {
+        item["rel_path"]: _make_unified_diff(item["rel_path"], item["before_text"], item["after_text"], max_lines=60)
+        for item in prepared
+    }
+    test_integrity_warnings: list[dict[str, Any]] = []
+    for item in prepared:
+        test_integrity_warnings.extend(
+            check_test_regression_integrity(item["rel_path"], item["before_text"], item["after_text"])
+        )
+    return {
+        "ok": True,
+        "checkpoint_id": checkpoint_id,
+        "files_count": len(prepared),
+        "files": [item["rel_path"] for item in prepared],
+        "total_edits_applied": sum(item["edits_applied"] for item in prepared),
+        "diffs_by_file": diffs_by_file,
+        "warnings_by_file": warnings_by_file,
+        "test_integrity_warnings": test_integrity_warnings,
+        "next_action": build_next_action(
+            action="verify_changes",
+            recommended_tools=["run_verify", "check_compliance", "git_inspect"],
+            ask_user=False,
+            reason="Batch patch succeeded atomically. Continue directly to tests/compliance verification without asking the user.",
+        ),
     }
 
 
@@ -255,6 +611,33 @@ def _handle_rollback_checkpoint(args: dict[str, Any], ctx: ToolContext) -> dict[
         _, chosen_meta, chosen_dir = candidates[0]
 
     assert chosen_meta is not None and chosen_dir is not None
+    indexer = _indexer_for(ctx)
+
+    if chosen_meta.get("is_batch"):
+        restored: list[dict[str, Any]] = []
+        for entry in chosen_meta.get("files", []):
+            target_path = ctx.guard.ensure_within_roots(str(entry["file_path"]))
+            existed = bool(entry.get("existed", False))
+            bin_name = entry.get("bin_name")
+            orig_bin = (chosen_dir / bin_name) if bin_name else None
+            original_bytes = orig_bin.read_bytes() if existed and orig_bin and orig_bin.is_file() else None
+            _restore_file_state(target_path, existed, original_bytes)
+            rel_path = os.path.relpath(target_path, project_dir).replace(os.sep, "/")
+            indexer.update_file(project_dir, rel_path)
+            restored.append(
+                {
+                    "file": rel_path,
+                    "action": "restored_original" if existed else "deleted_created_file",
+                }
+            )
+        return {
+            "ok": True,
+            "is_batch": True,
+            "checkpoint_id": chosen_meta["checkpoint_id"],
+            "restored_count": len(restored),
+            "restored_files": restored,
+        }
+
     target_path = ctx.guard.ensure_within_roots(str(chosen_meta["file_path"]))
     existed = bool(chosen_meta.get("existed", False))
     orig_bin = chosen_dir / "original.bin"
@@ -262,7 +645,7 @@ def _handle_rollback_checkpoint(args: dict[str, Any], ctx: ToolContext) -> dict[
 
     _restore_file_state(target_path, existed, original_bytes)
     rel_path = os.path.relpath(target_path, project_dir).replace(os.sep, "/")
-    _indexer_for(ctx).update_file(project_dir, rel_path)
+    indexer.update_file(project_dir, rel_path)
 
     return {
         "ok": True,
@@ -324,6 +707,136 @@ def _handle_git_inspect(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     return out
 
 
+def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for forbidden_key in _FORBIDDEN_PUSH_KEYS:
+        if args.get(forbidden_key):
+            raise PermissionError(
+                f"Option '{forbidden_key}' is blocked in git_push (--force, --no-verify, --delete, --mirror, and raw args are disallowed)."
+            )
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    remote = _validate_push_remote(str(args.get("remote") or "origin"))
+    set_upstream = bool(args.get("set_upstream", False))
+    dry_run = bool(args.get("dry_run", False))
+    timeout_sec = max(5, min(int(args.get("timeout_sec", 45)), 120))
+
+    raw_branch = args.get("branch")
+    validated_explicit_branch: str | None = None
+    if raw_branch is not None and str(raw_branch).strip():
+        validated_explicit_branch = _validate_push_branch(str(raw_branch))
+
+    # Verify git repo and that remote is explicitly configured
+    remotes_res = ctx.runner.run(["git", "remote"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    if not remotes_res.get("ok"):
+        return {
+            "ok": False,
+            "error": remotes_res.get("stderr") or remotes_res.get("error") or "Not a git repository.",
+        }
+    configured_remotes = [r.strip() for r in (remotes_res.get("stdout") or "").splitlines() if r.strip()]
+    if remote not in configured_remotes:
+        return {
+            "ok": False,
+            "error": f"Remote '{remote}' is not configured. Available remotes: {configured_remotes}",
+        }
+
+    if validated_explicit_branch is not None:
+        branch = validated_explicit_branch
+    else:
+        head_res = ctx.runner.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=project_dir,
+            timeout_sec=10,
+            req_id=ctx.req_id,
+        )
+        if not head_res.get("ok"):
+            return {
+                "ok": False,
+                "error": head_res.get("stderr") or head_res.get("error") or "Failed to determine current branch.",
+            }
+        current = (head_res.get("stdout") or "").strip()
+        if not current or current == "HEAD":
+            return {
+                "ok": False,
+                "error": "Detached HEAD: checkout a non-protected branch or specify 'branch' explicitly.",
+            }
+        branch = _validate_push_branch(current)
+
+    # Verify local branch ref exists
+    ref_check = ctx.runner.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if not ref_check.get("ok"):
+        return {"ok": False, "error": f"Local branch '{branch}' does not exist."}
+
+    # Block branches configured to merge/push onto a protected upstream branch
+    merge_res = ctx.runner.run(
+        ["git", "config", "--get", f"branch.{branch}.merge"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if merge_res.get("ok"):
+        merge_ref = (merge_res.get("stdout") or "").strip()
+        merge_short = merge_ref[len("refs/heads/"):] if merge_ref.startswith("refs/heads/") else merge_ref
+        if merge_short.lower() in PROTECTED_PUSH_BRANCHES:
+            raise PermissionError(
+                f"Branch '{branch}' tracks protected upstream branch '{merge_short}'. Push blocked."
+            )
+
+    # Stateful Quality Gate: ensure current workspace fingerprint passed compliance + tests before pushing
+    skip_quality_gate = bool(args.get("skip_quality_gate", False))
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    gate_status = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    if not dry_run and not skip_quality_gate and not gate_status["ready_to_push"]:
+        missing = gate_status["missing_checks"]
+        next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
+        return {
+            "ok": False,
+            "quality_gate_blocked": True,
+            "project_dir": project_dir,
+            "branch": branch,
+            "error": (
+                f"Stateful Quality Gate blocked git_push: current workspace fingerprint ({fp['fingerprint']}) "
+                f"is missing verified check(s): {missing}. Run them first or pass skip_quality_gate=true to override."
+            ),
+            "quality_gate": gate_status,
+            "next_action": build_next_action(
+                action="call_tool",
+                tool=next_tool,
+                args={"project_dir": project_dir} if next_tool == "check_compliance" else None,
+                recommended_tools=["check_compliance", "run_verify", "job_start"],
+                ask_user=False,
+                reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_push.",
+            ),
+        }
+
+    cmd = ["git", "push", "--verify"]
+    if set_upstream:
+        cmd.append("--set-upstream")
+    if dry_run:
+        cmd.append("--dry-run")
+    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+    cmd.extend(["--", remote, refspec])
+
+    push_res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=timeout_sec, req_id=ctx.req_id)
+    return {
+        "ok": bool(push_res.get("ok")),
+        "project_dir": project_dir,
+        "remote": remote,
+        "branch": branch,
+        "refspec": refspec,
+        "dry_run": dry_run,
+        "set_upstream": set_upstream,
+        "quality_gate": gate_status,
+        "exit_code": push_res.get("exit_code"),
+        "stdout": redact_secrets(truncate_output(push_res.get("stdout") or "", limit=8_000)),
+        "stderr": redact_secrets(truncate_output(push_res.get("stderr") or "", limit=8_000)),
+    }
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="apply_patch",
@@ -361,13 +874,57 @@ def register(registry: Registry) -> None:
         handler=_handle_apply_patch,
     )
     registry.register_tool(
-        name="rollback_checkpoint",
-        description="Restore a file to its exact state before a previous apply_patch call (defaults to the latest checkpoint for project_dir).",
+        name="apply_batch_patch",
+        description=(
+            "Atomically apply surgical edits or file creations across multiple files (up to 30) in a single transaction. "
+            "Validates all edits in memory before writing, saves a single batch checkpoint, runs cross-file Atomic Compliance Gate, "
+            "and rolls back ALL files automatically if any file fails compliance."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "checkpoint_id": {"type": "string", "description": "Optional checkpoint_id returned by apply_patch."},
+                "files": {
+                    "type": "array",
+                    "description": "List of file patch specs to apply atomically.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "old_text": {"type": "string"},
+                                        "new_text": {"type": "string"},
+                                        "replace_all": {"type": "boolean", "default": False},
+                                    },
+                                    "required": ["old_text", "new_text"],
+                                },
+                            },
+                            "create_content": {"type": "string"},
+                            "overwrite": {"type": "boolean", "default": False},
+                        },
+                        "required": ["file_path"],
+                    },
+                },
+                "verify_compliance": {"type": "boolean", "default": True},
+                "allow_violations": {"type": "boolean", "default": False},
+            },
+            "required": ["project_dir", "files"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_apply_batch_patch,
+    )
+    registry.register_tool(
+        name="rollback_checkpoint",
+        description="Restore file(s) to their exact state before a previous apply_patch or apply_batch_patch call (defaults to the latest checkpoint for project_dir).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "checkpoint_id": {"type": "string", "description": "Optional checkpoint_id returned by apply_patch or apply_batch_patch."},
             },
             "required": ["project_dir"],
         },
@@ -391,4 +948,27 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_inspect,
+    )
+    registry.register_tool(
+        name="git_push",
+        description=(
+            "Safely push a non-protected branch to a configured git remote inside an approved folder. "
+            "Hard-blocks main/master (including upstream-tracked), --force, --no-verify, --delete, --mirror, and raw URLs. "
+            "Enforces the Stateful Quality Gate (current workspace fingerprint must have passed check_compliance and tests unless skip_quality_gate=true)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "remote": {"type": "string", "default": "origin", "description": "Configured git remote name (default: origin)."},
+                "branch": {"type": "string", "description": "Optional non-protected branch name (defaults to current HEAD branch)."},
+                "set_upstream": {"type": "boolean", "default": False, "description": "Pass --set-upstream (-u) for new branches."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview push without updating remote refs."},
+                "skip_quality_gate": {"type": "boolean", "default": False, "description": "Explicitly bypass Stateful Quality Gate check."},
+                "timeout_sec": {"type": "integer", "default": 45, "description": "Timeout in seconds (5-120)."},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        handler=_handle_git_push,
     )

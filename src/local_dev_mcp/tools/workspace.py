@@ -19,7 +19,11 @@ from ..config import (
     is_blocked_sensitive_path,
     redact_secrets,
 )
+from ..failure_parser import parse_test_failures
+from ..lessons import LessonStore
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..workflow import build_next_action
 
 # Note: docker compose mutations are intentionally excluded here so they always go through docker.py guardrails.
 ALLOWED_VERIFIERS: dict[str, list[str] | None] = {
@@ -41,10 +45,96 @@ ALLOWED_VERIFIERS: dict[str, list[str] | None] = {
 ALLOWED_PYTHON_MODULES = frozenset({"unittest", "pytest", "py_compile", "mypy", "ruff"})
 
 COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+MONOREPO_CONTAINER_DIRS = ("services", "apps", "packages", "libs", "backend", "frontend", "mobile", "ios")
+_MAX_SUBPROJECTS = 24
+
+
+def _detect_subproject_entry(sub_dir: Path, root: Path) -> dict[str, Any] | None:
+    """Lightweight per-service stack & Dockerfile detector for monorepo subdirectories."""
+    if not sub_dir.is_dir():
+        return None
+    try:
+        sub_entries = sorted(p.name for p in sub_dir.iterdir())
+    except OSError:
+        return None
+
+    sub_stacks: list[str] = []
+    sub_dockerfiles = [e for e in sub_entries if e == "Dockerfile" or e.startswith("Dockerfile.")]
+    sub_compose = [f for f in COMPOSE_FILENAMES if (sub_dir / f).is_file()]
+    if sub_dockerfiles or sub_compose:
+        sub_stacks.append("docker")
+
+    has_xcode = any(e.endswith((".xcworkspace", ".xcodeproj")) for e in sub_entries) or (sub_dir / "Package.swift").is_file()
+    if has_xcode:
+        sub_stacks.append("xcode/swift")
+
+    sub_pm: str | None = None
+    if (sub_dir / "package.json").is_file():
+        sub_stacks.append("nodejs")
+        if (sub_dir / "pnpm-lock.yaml").is_file():
+            sub_pm = "pnpm"
+        elif (sub_dir / "yarn.lock").is_file():
+            sub_pm = "yarn"
+        elif (sub_dir / "bun.lockb").is_file() or (sub_dir / "bun.lock").is_file():
+            sub_pm = "bun"
+        else:
+            sub_pm = "npm"
+
+    if (sub_dir / "pyproject.toml").is_file() or (sub_dir / "requirements.txt").is_file() or (sub_dir / "setup.py").is_file():
+        sub_stacks.append("python")
+    if (sub_dir / "go.mod").is_file():
+        sub_stacks.append("go")
+    if (sub_dir / "Cargo.toml").is_file():
+        sub_stacks.append("rust")
+
+    if not sub_stacks:
+        return None
+
+    rel = os.path.relpath(str(sub_dir), str(root)).replace(os.sep, "/")
+    info: dict[str, Any] = {
+        "path": rel,
+        "stacks": sub_stacks,
+    }
+    if sub_dockerfiles:
+        info["dockerfiles"] = sub_dockerfiles
+    if sub_compose:
+        info["compose_files"] = sub_compose
+    if sub_pm:
+        info["package_manager"] = sub_pm
+    return info
+
+
+def _scan_monorepo_subprojects(root: Path) -> list[dict[str, Any]]:
+    """Scan common monorepo container directories (services/*, apps/*, packages/*, etc.) up to 2 levels deep."""
+    found: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    for container_name in MONOREPO_CONTAINER_DIRS:
+        container = root / container_name
+        if not container.is_dir():
+            continue
+        direct = _detect_subproject_entry(container, root)
+        if direct is not None and direct["path"] not in seen_paths:
+            seen_paths.add(direct["path"])
+            found.append(direct)
+            if len(found) >= _MAX_SUBPROJECTS:
+                break
+        try:
+            children = sorted(p for p in container.iterdir() if p.is_dir() and p.name not in IGNORED_DIRS and not p.name.startswith("."))
+        except OSError:
+            children = []
+        for child in children:
+            entry = _detect_subproject_entry(child, root)
+            if entry is not None and entry["path"] not in seen_paths:
+                seen_paths.add(entry["path"])
+                found.append(entry)
+                if len(found) >= _MAX_SUBPROJECTS:
+                    return found
+    return found
 
 
 def detect_project_stacks(project_dir: str) -> dict[str, Any]:
-    """Detect Xcode/Swift, Node.js, Docker, Python, Go, Rust stacks in a project directory."""
+    """Detect Xcode/Swift, Node.js, Docker, Python, Go, Rust stacks in a project directory and monorepo subprojects."""
     root = Path(project_dir)
     entries = sorted(p.name for p in root.iterdir()) if root.is_dir() else []
 
@@ -121,6 +211,21 @@ def detect_project_stacks(project_dir: str) -> dict[str, Any]:
         stacks.append("docker")
     stacks.extend(other_stacks)
 
+    subprojects = _scan_monorepo_subprojects(root) if root.is_dir() else []
+    service_dockerfiles: list[str] = []
+    for sub in subprojects:
+        for st in sub["stacks"]:
+            if st not in stacks:
+                stacks.append(st)
+        for df in sub.get("dockerfiles") or []:
+            service_dockerfiles.append(f"{sub['path']}/{df}")
+
+    if service_dockerfiles:
+        if docker_info is None:
+            docker_info = {"compose_files": [], "dockerfiles": [], "service_dockerfiles": service_dockerfiles}
+        else:
+            docker_info["service_dockerfiles"] = service_dockerfiles
+
     return {
         "project_dir": project_dir,
         "stacks": stacks,
@@ -133,6 +238,7 @@ def detect_project_stacks(project_dir: str) -> dict[str, Any]:
         else None,
         "nodejs": node_info,
         "docker": docker_info,
+        "subprojects": subprojects,
         "top_level_entries": [e for e in entries if e not in IGNORED_DIRS][:60],
     }
 
@@ -164,7 +270,10 @@ def _handle_project_overview(args: dict[str, Any], ctx: ToolContext) -> dict[str
     root = Path(project_dir)
 
     manifest_names = [
+        "AGENTS.md",
         "CLAUDE.md",
+        "ARCHITECTURE.md",
+        ".agent/rules/README.md",
         "README.md",
         "package.json",
         "compose.yaml",
@@ -174,6 +283,8 @@ def _handle_project_overview(args: dict[str, Any], ctx: ToolContext) -> dict[str
         "Dockerfile",
         "Package.swift",
         "pyproject.toml",
+        "Cargo.toml",
+        "go.mod",
     ]
     manifests: dict[str, str] = {}
     max_chars_per_file = int(args.get("max_chars_per_file", 4000))
@@ -286,6 +397,9 @@ def _handle_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         scoped = get_scoped_rules_for_file(rel_path, load_policy(policy_root, rel_path=rel_path))
         if scoped:
             result["scoped_rules"] = scoped
+        past_bugs = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_file(policy_root, rel_path, limit=2)
+        if past_bugs:
+            result["past_bug_warnings"] = past_bugs
 
     return result
 
@@ -401,7 +515,7 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             )
 
     safe_args = ctx.guard.validate_args(cmd_args, project_dir)
-    return ctx.runner.run(
+    res = ctx.runner.run(
         [binary, *safe_args],
         cwd=project_dir,
         timeout_sec=int(args.get("timeout_sec", 180)),
@@ -410,6 +524,46 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         on_progress=ctx.on_progress,
         progress_label=f"Running {binary}",
     )
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    gate = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    if res.get("ok"):
+        gate.record(
+            project_dir=project_dir,
+            kind="verify",
+            fingerprint=fp["fingerprint"],
+            passed=True,
+            detail=f"{binary} {' '.join(safe_args[:4])}".strip(),
+        )
+    else:
+        combined = f"{res.get('stdout') or ''}\n{res.get('stderr') or ''}"
+        parsed = parse_test_failures(combined)
+        res["parsed_failures"] = parsed
+        known = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_failures(project_dir, parsed, limit=2)
+        if known:
+            res["known_bug_matches"] = known
+        first = parsed["failures"][0] if parsed["failures"] else None
+        if first and first.get("file"):
+            ln = int(first.get("line") or 1)
+            res["next_action"] = build_next_action(
+                action="call_tool",
+                tool="read_file",
+                args={
+                    "project_dir": project_dir,
+                    "file_path": first["file"],
+                    "start_line": max(1, ln - 15),
+                    "end_line": ln + 25,
+                },
+                ask_user=False,
+                reason="Read the first failing location from parsed_failures, fix the bug with apply_patch, and re-run verification without asking the user.",
+            )
+        else:
+            res["next_action"] = build_next_action(
+                action="fix_and_retry",
+                recommended_tools=["read_file", "apply_patch", "run_verify"],
+                ask_user=False,
+                reason="Inspect the error output, fix the root cause, and re-run verification automatically.",
+            )
+    return res
 
 
 def register(registry: Registry) -> None:
@@ -422,7 +576,7 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="detect_project",
-        description="Auto-detect stacks (Xcode/Swift, Node.js, Docker/Compose, Python, Go, Rust) in an approved folder.",
+        description="Auto-detect stacks (Xcode/Swift, Node.js, Docker/Compose, Python, Go, Rust) in an approved folder, including per-service subprojects and Dockerfiles under services/*, apps/*, and packages/*.",
         input_schema={
             "type": "object",
             "properties": {"project_dir": {"type": "string"}},
@@ -433,7 +587,7 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="project_overview",
-        description="Read key project manifests (package.json, docker-compose.yml, Dockerfile, Package.swift, CLAUDE.md, README.md) in one call.",
+        description="Read key project manifests and agent guardrails (AGENTS.md, CLAUDE.md, ARCHITECTURE.md, .agent/rules/README.md, README.md, package.json, docker-compose.yml, Dockerfile, Package.swift, pyproject.toml, Cargo.toml, go.mod) in one call.",
         input_schema={
             "type": "object",
             "properties": {

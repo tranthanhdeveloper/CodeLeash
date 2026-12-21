@@ -80,6 +80,8 @@ class ServerConfig:
     agent_port: int = DEFAULT_AGENT_PORT
     agent_token_path: Path = DEFAULT_AGENT_TOKEN_PATH
     agent_mode: str = "auto"  # "auto" | "always" | "off"
+    hot_reload: bool = False
+    cli_roots: list[str] = field(default_factory=list)
 
     @property
     def agent_url(self) -> str:
@@ -259,6 +261,9 @@ def load_config(
     if agent_mode not in {"auto", "always", "off"}:
         agent_mode = "auto"
 
+    env_hot_reload = os.environ.get("MCP_DEV_HOT_RELOAD", "").strip().lower() in {"1", "true", "yes"}
+    hot_reload = env_hot_reload or bool(file_data.get("hot_reload", False))
+
     return ServerConfig(
         allowed_roots=unique_roots,
         developer_dir=detect_developer_dir(file_data.get("developer_dir")),
@@ -274,6 +279,8 @@ def load_config(
         agent_port=agent_port,
         agent_token_path=agent_token_path,
         agent_mode=agent_mode,
+        hot_reload=hot_reload,
+        cli_roots=list(cli_roots or []),
     )
 
 

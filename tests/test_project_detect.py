@@ -43,6 +43,53 @@ class TestProjectDetection(unittest.TestCase):
                 ["pnpm", "--filter", "web", "run", "test", "--", "--run"],
             )
 
+    def test_monorepo_subprojects_and_overview_manifests(self) -> None:
+        from local_dev_mcp.config import RootGuard, ServerConfig
+        from local_dev_mcp.registry import ToolContext
+        from local_dev_mcp.runner import CommandRunner
+        from local_dev_mcp.services import ServiceManager
+        from local_dev_mcp.tools.workspace import _handle_project_overview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agent Rules\nAlways run tests.\n", encoding="utf-8")
+            (root / "ARCHITECTURE.md").write_text("# Architecture\nMicroservices.\n", encoding="utf-8")
+            (root / ".agent" / "rules").mkdir(parents=True)
+            (root / ".agent" / "rules" / "README.md").write_text("# Rules Index\n", encoding="utf-8")
+
+            py_svc = root / "services" / "vn30f-trader"
+            py_svc.mkdir(parents=True)
+            (py_svc / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+            (py_svc / "pyproject.toml").write_text("[project]\nname = 'trader'\n", encoding="utf-8")
+
+            rs_svc = root / "services" / "matching-engine"
+            rs_svc.mkdir(parents=True)
+            (rs_svc / "Cargo.toml").write_text("[package]\nname = 'engine'\n", encoding="utf-8")
+
+            info = detect_project_stacks(str(root))
+            self.assertIn("docker", info["stacks"])
+            self.assertIn("python", info["stacks"])
+            self.assertIn("rust", info["stacks"])
+            self.assertIn("services/vn30f-trader/Dockerfile", info["docker"]["service_dockerfiles"])
+            sub_paths = {s["path"]: s for s in info["subprojects"]}
+            self.assertIn("services/vn30f-trader", sub_paths)
+            self.assertIn("python", sub_paths["services/vn30f-trader"]["stacks"])
+            self.assertIn("services/matching-engine", sub_paths)
+            self.assertIn("rust", sub_paths["services/matching-engine"]["stacks"])
+
+            cfg = ServerConfig(allowed_roots=[str(root)], agent_mode="off")
+            ctx = ToolContext(
+                config=cfg,
+                guard=RootGuard(cfg),
+                runner=CommandRunner(cfg, allow_agent_delegate=False),
+                services=ServiceManager(cfg),
+            )
+            overview = _handle_project_overview({"project_dir": str(root)}, ctx)
+            self.assertIn("AGENTS.md", overview["manifests"])
+            self.assertIn("ARCHITECTURE.md", overview["manifests"])
+            self.assertIn(".agent/rules/README.md", overview["manifests"])
+
 
 if __name__ == "__main__":
     unittest.main()

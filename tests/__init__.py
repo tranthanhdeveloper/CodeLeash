@@ -1,1 +1,1 @@
-"""Unit test suite for local-dev-mcp."""
+"""Unit test suite for CodeLeash (local-dev-mcp)."""
