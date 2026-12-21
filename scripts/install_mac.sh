@@ -139,9 +139,9 @@ if [ "${BOOTSTRAPPED}" -eq 1 ]; then
   SMOKE_JOB_ID="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PYEOF'
 import os, sys
 from local_dev_mcp.agent import call_agent_job_start, check_agent_health
-from local_dev_mcp.config import RootGuard, ServerConfig
+from local_dev_mcp.config import RootGuard, load_config
 
-cfg = ServerConfig.load()
+cfg = load_config()
 h = check_agent_health(cfg, timeout_sec=2.0)
 if not (h.get('reachable') and h.get('ok')):
     raise SystemExit(f'LaunchAgent not healthy: {h}')
@@ -163,11 +163,11 @@ PYEOF
 )"
   PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" - "${SMOKE_JOB_ID}" <<'PYEOF'
 import sys
-from local_dev_mcp.config import ServerConfig
+from local_dev_mcp.config import load_config
 from local_dev_mcp.jobs import JobManager
 
 job_id = sys.argv[1]
-cfg = ServerConfig.load()
+cfg = load_config()
 jm = JobManager(cfg)
 status = jm.status(job_id, wait_sec=5)
 if status.get('status') != 'done' or status.get('exit_code') != 0:
