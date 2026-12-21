@@ -26,6 +26,7 @@ class TestLaunchAgent(unittest.TestCase):
 
         self.cfg = ServerConfig(
             allowed_roots=[self.root],
+            audit_log_path=Path(self.root) / "_state" / "audit.jsonl",
             agent_host="127.0.0.1",
             agent_port=0,  # ephemeral port
             agent_token_path=self.token_path,
@@ -108,8 +109,16 @@ class TestLaunchAgent(unittest.TestCase):
         listed = call_agent_job_list(self.cfg)
         self.assertTrue(any(item.get("job_id") == job_id for item in listed))
 
-        # Simulate brand-new MCP stdio process with empty in-memory JobManager
-        fresh_jm = JobManager(self.cfg)
+        # Simulate brand-new MCP stdio process with empty in-memory JobManager & fresh state dir
+        client_cfg = ServerConfig(
+            allowed_roots=[self.root],
+            audit_log_path=Path(self.root) / "_client_state" / "audit.jsonl",
+            agent_host=self.cfg.agent_host,
+            agent_port=self.cfg.agent_port,
+            agent_token_path=self.token_path,
+            agent_mode="always",
+        )
+        fresh_jm = JobManager(client_cfg)
         recovered = fresh_jm.status(job_id, wait_sec=2)
         self.assertTrue(recovered["ok"])
         self.assertEqual(recovered["status"], "done")

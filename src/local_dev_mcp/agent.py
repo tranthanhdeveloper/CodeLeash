@@ -179,7 +179,7 @@ class _AgentState:
         self.guard = RootGuard(config)
         # Agent always runs commands directly on macOS, never recursively delegating.
         self.runner = CommandRunner(config, allow_agent_delegate=False)
-        self.jobs = JobManager(config, allow_agent_delegate=False)
+        self.jobs = JobManager(config, allow_agent_delegate=False, default_backend="launch_agent")
 
     def authorize(self, auth_header: Optional[str]) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):

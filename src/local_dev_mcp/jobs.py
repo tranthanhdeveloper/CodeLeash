@@ -159,9 +159,16 @@ class BackgroundJob:
 class JobManager:
     """Runs finite long-running build/test commands asynchronously with disk persistence & LaunchAgent delegation."""
 
-    def __init__(self, config: ServerConfig, *, allow_agent_delegate: bool = True) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        allow_agent_delegate: bool = True,
+        default_backend: str = "local",
+    ) -> None:
         self.config = config
         self.allow_agent_delegate = allow_agent_delegate
+        self.default_backend = default_backend
         self._lock = threading.Lock()
         self._jobs: dict[str, BackgroundJob] = {}
         self._jobs_dir = config.audit_log_path.parent / "jobs"
@@ -324,7 +331,7 @@ class JobManager:
             timeout_sec=eff_timeout,
             log_path=log_path,
             proc=proc,
-            execution_backend="local",
+            execution_backend=self.default_backend,
         )
         with self._lock:
             self._jobs[job_id] = job
