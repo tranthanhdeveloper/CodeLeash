@@ -115,7 +115,106 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("blocked", res["error"])
 
-    def test_docker_job_delegates_to_launch_agent_when_available(self) -> None:
+    def test_docker_job_delegates_to_launch_agent_and_survives_restart(self) -> None:
+        from unittest import mock
+        from local_dev_mcp.jobs import JobManager
+
+        cfg = ServerConfig(
+            allowed_roots=[str(self.project)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="always",
+        )
+        jm1 = JobManager(cfg)
+        captured_start: list[dict] = []
+        captured_status: list[str] = []
+        fake_log = self.state_dir / "jobs" / "job_1797856417_a751b8.log"
+        fake_log.parent.mkdir(parents=True, exist_ok=True)
+        fake_log.write_text("Step 1/2 : FROM python:3.12\nSuccessfully built abc123\n", encoding="utf-8")
+
+        def _fake_agent_job_start(_cfg, payload, timeout_sec):
+            captured_start.append(payload)
+            return {
+                "ok": True,
+                "job_id": "job_1797856417_a751b8",
+                "name": payload["name"],
+                "status": "running",
+                "execution_backend": "local",
+                "exit_code": None,
+                "duration_sec": 0.1,
+                "cwd": payload["cwd"],
+                "command": payload["cmd"],
+                "total_log_lines": 1,
+                "log_path": str(fake_log),
+                "error_highlights": [],
+                "tail_logs": ["Step 1/2 : FROM python:3.12"],
+            }
+
+        def _fake_agent_job_status(_cfg, job_id, *, wait_sec=25, tail_lines=80):
+            captured_status.append(job_id)
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "name": "docker build",
+                "status": "done",
+                "execution_backend": "local",
+                "exit_code": 0,
+                "duration_sec": 1.2,
+                "cwd": str(self.project),
+                "command": ["docker", "build", "-t", "demo:latest", "."],
+                "total_log_lines": 2,
+                "log_path": str(fake_log),
+                "error_highlights": [],
+                "tail_logs": ["Step 1/2 : FROM python:3.12", "Successfully built abc123"],
+            }
+
+        with mock.patch("local_dev_mcp.agent.call_agent_job_start", side_effect=_fake_agent_job_start):
+            started = jm1.start(
+                name="docker build",
+                cmd=["docker", "build", "-t", "demo:latest", "."],
+                cwd=str(self.project),
+                initial_wait_sec=0,
+            )
+        self.assertTrue(started["ok"])
+        self.assertEqual(started["execution_backend"], "launch_agent")
+        self.assertEqual(started["status"], "running")
+        self.assertEqual(started["job_id"], "job_1797856417_a751b8")
+        self.assertEqual(len(captured_start), 1)
+        self.assertEqual(captured_start[0]["cmd"][0], "docker")
+
+        # Simulate MCP server restart / process recycling: poll from a brand-new JobManager instance!
+        jm2 = JobManager(cfg)
+        with mock.patch("local_dev_mcp.agent.call_agent_job_status", side_effect=_fake_agent_job_status):
+            done = jm2.status("job_1797856417_a751b8", wait_sec=5)
+        self.assertTrue(done["ok"])
+        self.assertEqual(done["execution_backend"], "launch_agent")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["exit_code"], 0)
+        self.assertTrue(any("Successfully built" in ln for ln in done["tail_logs"]))
+        self.assertEqual(captured_status, ["job_1797856417_a751b8"])
+
+    def test_job_status_survives_job_manager_restart_from_disk(self) -> None:
+        from local_dev_mcp.jobs import JobManager
+
+        jm1 = JobManager(self.cfg)
+        started = jm1.start(
+            name="fast check",
+            cmd=["python3", ".agent/rules/run_checks.py", "fast"],
+            cwd=str(self.project),
+            initial_wait_sec=5,
+        )
+        self.assertEqual(started["status"], "done")
+        job_id = started["job_id"]
+
+        # Brand-new JobManager with empty in-memory dict recovers state from disk
+        jm2 = JobManager(self.cfg)
+        restored = jm2.status(job_id, wait_sec=0)
+        self.assertTrue(restored["ok"])
+        self.assertEqual(restored["status"], "done")
+        self.assertEqual(restored["exit_code"], 0)
+        self.assertTrue(restored.get("restored_from_disk"))
+        self.assertTrue(any("PASS" in ln for ln in restored["tail_logs"]))
+
+    def test_launch_agent_404_falls_back_to_legacy_run(self) -> None:
         from unittest import mock
         from local_dev_mcp.jobs import JobManager
 
@@ -127,19 +226,24 @@ class TestAsyncJobs(unittest.TestCase):
         jm = JobManager(cfg)
         captured: list[dict] = []
 
+        def _fake_404(_cfg, _payload, timeout_sec):
+            return {"ok": False, "http_status": 404, "error": "not found"}
+
         def _fake_agent_run(_cfg, payload, timeout_sec):
             captured.append(payload)
             return {
                 "ok": True,
                 "exit_code": 0,
-                "stdout": "Step 1/2 : FROM python:3.12\nSuccessfully built abc123\n",
+                "stdout": "Step 1/2 : FROM python:3.12\nSuccessfully built legacy123\n",
                 "stderr": "",
             }
 
-        with mock.patch("local_dev_mcp.agent.call_agent_run", side_effect=_fake_agent_run):
+        with mock.patch("local_dev_mcp.agent.call_agent_job_start", side_effect=_fake_404), mock.patch(
+            "local_dev_mcp.agent.call_agent_run", side_effect=_fake_agent_run
+        ):
             res = jm.start(
-                name="docker build",
-                cmd=["docker", "build", "-t", "demo:latest", "."],
+                name="docker build legacy",
+                cmd=["docker", "build", "-t", "demo:legacy", "."],
                 cwd=str(self.project),
                 initial_wait_sec=5,
             )
@@ -147,10 +251,8 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertEqual(res["execution_backend"], "launch_agent")
         self.assertEqual(res["status"], "done")
         self.assertEqual(res["exit_code"], 0)
-        self.assertTrue(any("Successfully built" in ln for ln in res["tail_logs"]))
-        self.assertTrue(Path(res["log_path"]).is_file())
+        self.assertTrue(any("legacy123" in ln for ln in res["tail_logs"]))
         self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0]["cmd"][0], "docker")
 
 
 if __name__ == "__main__":

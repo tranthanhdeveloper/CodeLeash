@@ -24,6 +24,7 @@ from .config import (
     get_or_create_agent_token,
     read_agent_token,
 )
+from .jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 from .runner import CommandRunner, log_stderr
 
 AGENT_ALLOWED_BINARIES = frozenset({
@@ -66,28 +67,28 @@ def check_agent_health(config: ServerConfig, timeout_sec: float = 1.0) -> dict[s
         return {"reachable": False, "url": url, "error": str(exc)}
 
 
-def call_agent_run(
+def _call_agent_json(
     config: ServerConfig,
-    payload: dict[str, Any],
+    method: str,
+    path: str,
+    payload: Optional[dict[str, Any]],
     timeout_sec: int,
 ) -> dict[str, Any]:
-    """Execute a command via the LaunchAgent HTTP API."""
     token = read_agent_token(config.agent_token_path)
     if not token:
         raise RuntimeError(f"Agent token not found at {config.agent_token_path}")
-    body = json.dumps(payload).encode("utf-8")
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
-        f"{config.agent_url}/run",
+        f"{config.agent_url}{path}",
         data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
+        method=method,
+        headers=headers,
     )
-    http_timeout = max(10, int(timeout_sec) + 20)
     try:
-        with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+        with urllib.request.urlopen(req, timeout=max(5, int(timeout_sec))) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -96,32 +97,79 @@ def call_agent_run(
         except json.JSONDecodeError:
             data = {"ok": False, "exit_code": -1, "error": raw or f"HTTP {exc.code}"}
         data.setdefault("ok", False)
-        data.setdefault("exit_code", -1)
         data["http_status"] = exc.code
         return data
 
 
+def call_agent_run(
+    config: ServerConfig,
+    payload: dict[str, Any],
+    timeout_sec: int,
+) -> dict[str, Any]:
+    """Execute a command via the LaunchAgent HTTP API."""
+    data = _call_agent_json(config, "POST", "/run", payload, timeout_sec=max(10, int(timeout_sec) + 20))
+    if not data.get("ok"):
+        data.setdefault("exit_code", -1)
+    return data
+
+
 def call_agent_cancel(config: ServerConfig, req_id: str | int) -> bool:
-    """Ask the LaunchAgent to cancel an in-flight job by request ID."""
-    token = read_agent_token(config.agent_token_path)
-    if not token:
-        return False
-    body = json.dumps({"req_id": req_id}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{config.agent_url}/cancel",
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-    )
+    """Ask the LaunchAgent to cancel an in-flight command by request ID."""
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return bool(data.get("cancelled", False))
+        data = _call_agent_json(config, "POST", "/cancel", {"req_id": req_id}, timeout_sec=5)
+        return bool(data.get("cancelled", False))
     except Exception:
         return False
+
+
+def call_agent_job_start(
+    config: ServerConfig,
+    payload: dict[str, Any],
+    timeout_sec: int = 60,
+) -> dict[str, Any]:
+    """Start a persistent async background job inside the LaunchAgent daemon."""
+    wait_hint = int(payload.get("initial_wait_sec", 5))
+    return _call_agent_json(
+        config,
+        "POST",
+        "/jobs/start",
+        payload,
+        timeout_sec=max(timeout_sec, wait_hint + 20),
+    )
+
+
+def call_agent_job_status(
+    config: ServerConfig,
+    job_id: str,
+    *,
+    wait_sec: int = 25,
+    tail_lines: int = 80,
+) -> dict[str, Any]:
+    """Poll status of an async background job managed by the LaunchAgent daemon."""
+    eff_wait = max(0, min(int(wait_sec), MAX_POLL_WAIT_SEC))
+    return _call_agent_json(
+        config,
+        "POST",
+        "/jobs/status",
+        {"job_id": job_id, "wait_sec": eff_wait, "tail_lines": int(tail_lines)},
+        timeout_sec=max(15, eff_wait + 15),
+    )
+
+
+def call_agent_job_cancel(config: ServerConfig, job_id: str) -> dict[str, Any]:
+    """Cancel an async background job managed by the LaunchAgent daemon."""
+    return _call_agent_json(config, "POST", "/jobs/cancel", {"job_id": job_id}, timeout_sec=10)
+
+
+def call_agent_job_list(config: ServerConfig) -> list[dict[str, Any]]:
+    """List async background jobs managed by the LaunchAgent daemon."""
+    try:
+        data = _call_agent_json(config, "GET", "/jobs/list", None, timeout_sec=5)
+        if data.get("ok") and isinstance(data.get("jobs"), list):
+            return data["jobs"]
+    except Exception:
+        pass
+    return []
 
 
 class _AgentState:
@@ -131,6 +179,7 @@ class _AgentState:
         self.guard = RootGuard(config)
         # Agent always runs commands directly on macOS, never recursively delegating.
         self.runner = CommandRunner(config, allow_agent_delegate=False)
+        self.jobs = JobManager(config, allow_agent_delegate=False)
 
     def authorize(self, auth_header: Optional[str]) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -173,6 +222,29 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 raise ValueError("JSON body must be an object.")
             return parsed
 
+        def _validate_cmd_and_cwd(self, body: dict[str, Any]) -> tuple[list[str], str] | None:
+            cmd = body.get("cmd")
+            cwd = body.get("cwd")
+            if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
+                self._send_json(400, {"ok": False, "error": "'cmd' must be a non-empty string array."})
+                return None
+            exe = os.path.basename(cmd[0])
+            if exe not in AGENT_ALLOWED_BINARIES:
+                self._send_json(403, {"ok": False, "error": f"Binary '{exe}' is not permitted by agent."})
+                return None
+            if not isinstance(cwd, str) or not cwd:
+                self._send_json(400, {"ok": False, "error": "'cwd' is required."})
+                return None
+            try:
+                safe_cwd = state.validate_cwd(cmd, cwd)
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+                return None
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return None
+            return cmd, safe_cwd
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
                 self._send_json(200, {
@@ -182,7 +254,17 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     "pid": os.getpid(),
                     "developer_dir": state.config.developer_dir,
                     "allowed_roots": state.config.allowed_roots,
+                    "supports_async_jobs": True,
                 })
+                return
+            if self.path == "/jobs/list":
+                if not state.authorize(self.headers.get("Authorization")):
+                    self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                    return
+                jobs = state.jobs.list_jobs()
+                for j in jobs:
+                    j["execution_backend"] = "launch_agent"
+                self._send_json(200, {"ok": True, "count": len(jobs), "jobs": jobs})
                 return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -203,27 +285,66 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 self._send_json(200, {"ok": True, "cancelled": cancelled})
                 return
 
-            if self.path == "/run":
-                cmd = body.get("cmd")
-                cwd = body.get("cwd")
-                if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and "\x00" not in c for c in cmd):
-                    self._send_json(400, {"ok": False, "error": "'cmd' must be a non-empty string array."})
+            if self.path == "/jobs/start":
+                validated = self._validate_cmd_and_cwd(body)
+                if validated is None:
                     return
-                exe = os.path.basename(cmd[0])
-                if exe not in AGENT_ALLOWED_BINARIES:
-                    self._send_json(403, {"ok": False, "error": f"Binary '{exe}' is not permitted by agent."})
-                    return
-                if not isinstance(cwd, str) or not cwd:
-                    self._send_json(400, {"ok": False, "error": "'cwd' is required."})
+                cmd, safe_cwd = validated
+                try:
+                    res = state.jobs.start(
+                        name=str(body.get("name") or cmd[0]),
+                        cmd=cmd,
+                        cwd=safe_cwd,
+                        timeout_sec=min(int(body.get("timeout_sec", 900)), MAX_JOB_TIMEOUT_SEC),
+                        use_xcode_env=bool(body.get("use_xcode_env", False)),
+                        initial_wait_sec=min(int(body.get("initial_wait_sec", 5)), MAX_POLL_WAIT_SEC),
+                        tail_lines=int(body.get("tail_lines", 60)),
+                    )
+                    res["execution_backend"] = "launch_agent"
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/jobs/status":
+                job_id = str(body.get("job_id") or "").strip()
+                if not job_id:
+                    self._send_json(400, {"ok": False, "error": "'job_id' is required."})
                     return
                 try:
-                    safe_cwd = state.validate_cwd(cmd, cwd)
-                except PermissionError as exc:
-                    self._send_json(403, {"ok": False, "error": str(exc)})
-                    return
+                    res = state.jobs.status(
+                        job_id,
+                        wait_sec=min(int(body.get("wait_sec", 25)), MAX_POLL_WAIT_SEC),
+                        tail_lines=int(body.get("tail_lines", 80)),
+                    )
+                    res["execution_backend"] = "launch_agent"
+                    self._send_json(200, res)
                 except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/jobs/cancel":
+                job_id = str(body.get("job_id") or "").strip()
+                if not job_id:
+                    self._send_json(400, {"ok": False, "error": "'job_id' is required."})
                     return
+                try:
+                    res = state.jobs.cancel(job_id)
+                    res["execution_backend"] = "launch_agent"
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/run":
+                validated = self._validate_cmd_and_cwd(body)
+                if validated is None:
+                    return
+                cmd, safe_cwd = validated
 
                 extra_env = body.get("extra_env")
                 if extra_env is not None and not (
@@ -261,6 +382,7 @@ def serve_agent(config: ServerConfig) -> int:
     def _on_signal(signum: int, _frame: Any) -> None:
         log_stderr(f"[{AGENT_NAME}] Received signal {signum}, shutting down...")
         state.runner.cancel_all()
+        state.jobs.cancel_all()
         server.shutdown()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -277,5 +399,6 @@ def serve_agent(config: ServerConfig) -> int:
         server.serve_forever()
     finally:
         state.runner.cancel_all()
+        state.jobs.cancel_all()
         server.server_close()
     return 0

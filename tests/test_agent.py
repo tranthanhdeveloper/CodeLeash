@@ -78,6 +78,44 @@ class TestLaunchAgent(unittest.TestCase):
         self.assertEqual(res["execution_backend"], "launch_agent")
         self.assertIn("agent-ok", res["stdout"])
 
+    def test_persistent_agent_jobs_survive_client_restart(self) -> None:
+        from local_dev_mcp.agent import call_agent_job_list, call_agent_job_start, call_agent_job_status
+        from local_dev_mcp.jobs import JobManager
+
+        started = call_agent_job_start(
+            self.cfg,
+            {
+                "name": "agent-async-smoke",
+                "cmd": ["python3", "-c", "import time; time.sleep(0.2); print('agent-job-ok')"],
+                "cwd": self.root,
+                "timeout_sec": 30,
+                "initial_wait_sec": 0,
+            },
+            timeout_sec=15,
+        )
+        self.assertTrue(started["ok"])
+        job_id = started["job_id"]
+        self.assertTrue(job_id.startswith("job_"))
+
+        # Poll via HTTP /jobs/status directly
+        done = call_agent_job_status(self.cfg, job_id, wait_sec=5)
+        self.assertTrue(done["ok"])
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["exit_code"], 0)
+        self.assertTrue(any("agent-job-ok" in ln for ln in done["tail_logs"]))
+
+        # Verify /jobs/list exposes the job
+        listed = call_agent_job_list(self.cfg)
+        self.assertTrue(any(item.get("job_id") == job_id for item in listed))
+
+        # Simulate brand-new MCP stdio process with empty in-memory JobManager
+        fresh_jm = JobManager(self.cfg)
+        recovered = fresh_jm.status(job_id, wait_sec=2)
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(recovered["status"], "done")
+        self.assertEqual(recovered["execution_backend"], "launch_agent")
+        self.assertEqual(recovered["exit_code"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -25,11 +27,44 @@ MAX_CONCURRENT_JOBS = 4
 # Binaries that require macOS GUI Aqua session (Keychain credentials, CoreSimulatorService, Xcode XPC)
 # and should delegate to the unsandboxed LaunchAgent whenever available.
 _AQUA_DELEGATE_BINARIES = frozenset({"docker", "xcodebuild", "xcrun", "swift"})
+_SAFE_JOB_ID_RE = re.compile(r"^job_[A-Za-z0-9_-]{4,64}$")
 
 _HIGHLIGHT_RE = re.compile(
     r"(?:^|\b)(?:FAIL(?:ED)?|ERROR|AssertionError|Traceback|Exception|fatal:|error:|✗|❌|\d+\s+failed)\b",
     re.IGNORECASE,
 )
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_log_tail_and_highlights(log_path: Path, tail_lines: int = 80) -> tuple[list[str], list[str], int]:
+    if not log_path.is_file():
+        return [], [], 0
+    try:
+        raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], [], 0
+    total = len(raw_lines)
+    highlights: list[str] = []
+    for idx, ln in enumerate(raw_lines, start=1):
+        if _HIGHLIGHT_RE.search(ln):
+            highlights.append(f"L{idx}: {ln[:220]}")
+            if len(highlights) >= 60:
+                break
+    tail_n = max(1, min(int(tail_lines), JOB_LOG_RING_SIZE))
+    return raw_lines[-tail_n:], highlights, total
 
 
 @dataclass
@@ -70,6 +105,25 @@ class BackgroundJob:
             items = list(self.logs)
         return items[-max(1, min(lines, JOB_LOG_RING_SIZE)) :]
 
+    def meta_dict(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "job_id": self.job_id,
+                "name": self.name,
+                "cmd": self.cmd,
+                "cwd": self.cwd,
+                "timeout_sec": self.timeout_sec,
+                "log_path": str(self.log_path),
+                "execution_backend": self.execution_backend,
+                "pid": self.proc.pid if self.proc is not None else None,
+                "started_at": self.started_at,
+                "finished_at": self.finished_at,
+                "status": self.status,
+                "exit_code": self.exit_code,
+                "hint": self.hint,
+                "total_log_lines": self.total_lines,
+            }
+
     def summary_dict(self, *, tail_lines: int = 60, include_highlights: bool = True) -> dict[str, Any]:
         with self.lock:
             st = self.status
@@ -103,21 +157,63 @@ class BackgroundJob:
 
 
 class JobManager:
-    """Runs finite long-running build/test commands asynchronously so MCP clients can poll in <45s chunks."""
+    """Runs finite long-running build/test commands asynchronously with disk persistence & LaunchAgent delegation."""
 
-    def __init__(self, config: ServerConfig) -> None:
+    def __init__(self, config: ServerConfig, *, allow_agent_delegate: bool = True) -> None:
         self.config = config
+        self.allow_agent_delegate = allow_agent_delegate
         self._lock = threading.Lock()
         self._jobs: dict[str, BackgroundJob] = {}
         self._jobs_dir = config.audit_log_path.parent / "jobs"
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
         atexit.register(self.cancel_all)
 
+    def _meta_path(self, job_id: str) -> Path | None:
+        if not _SAFE_JOB_ID_RE.match(job_id):
+            return None
+        return self._jobs_dir / f"{job_id}.json"
+
+    def _write_meta_dict(self, meta: dict[str, Any]) -> None:
+        job_id = str(meta.get("job_id") or "")
+        mp = self._meta_path(job_id)
+        if mp is None:
+            return
+        try:
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = mp.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, mp)
+        except OSError:
+            pass
+
+    def _persist_job(self, job: BackgroundJob) -> None:
+        self._write_meta_dict(job.meta_dict())
+
+    def _read_meta_dict(self, job_id: str) -> dict[str, Any] | None:
+        mp = self._meta_path(job_id)
+        if mp is None or not mp.is_file():
+            return None
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
     def _should_use_agent(self, cmd: list[str]) -> bool:
-        if not cmd or self.config.agent_mode == "off":
+        if not self.allow_agent_delegate or not cmd or self.config.agent_mode == "off":
             return False
         exe = os.path.basename(cmd[0])
         if exe not in _AQUA_DELEGATE_BINARIES:
+            return False
+        if self.config.agent_mode == "always":
+            return True
+        from .agent import check_agent_health
+
+        health = check_agent_health(self.config, timeout_sec=0.5)
+        return bool(health.get("reachable") and health.get("ok"))
+
+    def _agent_reachable(self) -> bool:
+        if not self.allow_agent_delegate or self.config.agent_mode == "off":
             return False
         if self.config.agent_mode == "always":
             return True
@@ -140,6 +236,58 @@ class JobManager:
         eff_timeout = max(10, min(int(timeout_sec), MAX_JOB_TIMEOUT_SEC))
         eff_wait = max(0, min(int(initial_wait_sec), MAX_POLL_WAIT_SEC))
 
+        if self._should_use_agent(cmd):
+            from .agent import call_agent_job_start
+
+            agent_res = call_agent_job_start(
+                self.config,
+                {
+                    "name": name or cmd[0],
+                    "cmd": cmd,
+                    "cwd": cwd,
+                    "timeout_sec": eff_timeout,
+                    "use_xcode_env": use_xcode_env,
+                    "initial_wait_sec": eff_wait,
+                    "tail_lines": tail_lines,
+                },
+                timeout_sec=max(30, eff_wait + 20),
+            )
+            # Native persistent LaunchAgent async job succeeded
+            if agent_res.get("job_id"):
+                agent_res["execution_backend"] = "launch_agent"
+                self._write_meta_dict(
+                    {
+                        "job_id": agent_res["job_id"],
+                        "name": agent_res.get("name", name or cmd[0]),
+                        "cmd": agent_res.get("command", cmd),
+                        "cwd": agent_res.get("cwd", cwd),
+                        "timeout_sec": eff_timeout,
+                        "log_path": agent_res.get("log_path", ""),
+                        "execution_backend": "launch_agent",
+                        "pid": agent_res.get("pid"),
+                        "started_at": time.time(),
+                        "finished_at": None if agent_res.get("status") == "running" else time.time(),
+                        "status": agent_res.get("status", "running"),
+                        "exit_code": agent_res.get("exit_code"),
+                        "total_log_lines": agent_res.get("total_log_lines", 0),
+                    }
+                )
+                return agent_res
+
+            # Backward-compatible fallback if an older LaunchAgent (<v4.1.2) returns 404 on /jobs/start
+            if agent_res.get("http_status") != 404:
+                return agent_res
+
+            return self._start_legacy_agent_run_job(
+                name=name,
+                cmd=cmd,
+                cwd=cwd,
+                eff_timeout=eff_timeout,
+                use_xcode_env=use_xcode_env,
+                eff_wait=eff_wait,
+                tail_lines=tail_lines,
+            )
+
         with self._lock:
             running = sum(1 for j in self._jobs.values() if j.status == "running")
             if running >= MAX_CONCURRENT_JOBS:
@@ -151,59 +299,85 @@ class JobManager:
         job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
         log_path = self._jobs_dir / f"{job_id}.log"
 
-        if self._should_use_agent(cmd):
-            job = BackgroundJob(
-                job_id=job_id,
-                name=name or cmd[0],
-                cmd=cmd,
-                cwd=cwd,
-                timeout_sec=eff_timeout,
-                log_path=log_path,
-                proc=None,
-                execution_backend="launch_agent",
-            )
-            with self._lock:
-                self._jobs[job_id] = job
-            threading.Thread(
-                target=self._monitor_agent_job,
-                args=(job, use_xcode_env),
-                daemon=True,
-            ).start()
-        else:
-            env = os.environ.copy()
-            env["PATH"] = build_macos_path(self.config.extra_paths)
-            if use_xcode_env and self.config.developer_dir:
-                env["DEVELOPER_DIR"] = self.config.developer_dir
+        env = os.environ.copy()
+        env["PATH"] = build_macos_path(self.config.extra_paths)
+        if use_xcode_env and self.config.developer_dir:
+            env["DEVELOPER_DIR"] = self.config.developer_dir
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=env,
-                shell=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                start_new_session=True,
-            )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
 
-            job = BackgroundJob(
-                job_id=job_id,
-                name=name or cmd[0],
-                cmd=cmd,
-                cwd=cwd,
-                timeout_sec=eff_timeout,
-                log_path=log_path,
-                proc=proc,
-                execution_backend="local",
-            )
-            with self._lock:
-                self._jobs[job_id] = job
-            threading.Thread(target=self._monitor_job, args=(job,), daemon=True).start()
+        job = BackgroundJob(
+            job_id=job_id,
+            name=name or cmd[0],
+            cmd=cmd,
+            cwd=cwd,
+            timeout_sec=eff_timeout,
+            log_path=log_path,
+            proc=proc,
+            execution_backend="local",
+        )
+        with self._lock:
+            self._jobs[job_id] = job
+        self._persist_job(job)
+        threading.Thread(target=self._monitor_job, args=(job,), daemon=True).start()
 
         if eff_wait > 0:
             job.done_event.wait(timeout=eff_wait)
 
+        res = job.summary_dict(tail_lines=tail_lines)
+        if res["status"] == "running":
+            res["next_step"] = (
+                f"Job is still running. Call job_status(job_id='{job_id}', wait_sec=25) "
+                "repeatedly until status != 'running'."
+            )
+        return res
+
+    def _start_legacy_agent_run_job(
+        self,
+        *,
+        name: str,
+        cmd: list[str],
+        cwd: str,
+        eff_timeout: int,
+        use_xcode_env: bool,
+        eff_wait: int,
+        tail_lines: int,
+    ) -> dict[str, Any]:
+        with self._lock:
+            running = sum(1 for j in self._jobs.values() if j.status == "running")
+            if running >= MAX_CONCURRENT_JOBS:
+                raise RuntimeError(
+                    f"Max concurrent background jobs ({MAX_CONCURRENT_JOBS}) reached. "
+                    "Wait for or cancel an existing job first."
+                )
+        job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
+        log_path = self._jobs_dir / f"{job_id}.log"
+        job = BackgroundJob(
+            job_id=job_id,
+            name=name or cmd[0],
+            cmd=cmd,
+            cwd=cwd,
+            timeout_sec=eff_timeout,
+            log_path=log_path,
+            proc=None,
+            execution_backend="launch_agent",
+        )
+        with self._lock:
+            self._jobs[job_id] = job
+        self._persist_job(job)
+        threading.Thread(target=self._monitor_agent_job, args=(job, use_xcode_env), daemon=True).start()
+        if eff_wait > 0:
+            job.done_event.wait(timeout=eff_wait)
         res = job.summary_dict(tail_lines=tail_lines)
         if res["status"] == "running":
             res["next_step"] = (
@@ -256,6 +430,7 @@ class JobManager:
             rc = res.get("exit_code")
             job.exit_code = int(rc) if isinstance(rc, int) else (0 if res.get("ok") else -1)
             job.finished_at = time.time()
+        self._persist_job(job)
         job.done_event.set()
 
     def _monitor_job(self, job: BackgroundJob) -> None:
@@ -310,55 +485,224 @@ class JobManager:
             if keychain_hint:
                 job.hint = keychain_hint
             job.finished_at = time.time()
+        self._persist_job(job)
         job.done_event.set()
 
-    def status(self, job_id: str, *, wait_sec: int = 25, tail_lines: int = 80) -> dict[str, Any]:
-        job = self._get(job_id)
-        eff_wait = max(0, min(int(wait_sec), MAX_POLL_WAIT_SEC))
-        if eff_wait > 0 and not job.done_event.is_set():
-            job.done_event.wait(timeout=eff_wait)
-        res = job.summary_dict(tail_lines=tail_lines)
-        if res["status"] == "running":
-            res["next_step"] = (
-                f"Still running ({res['duration_sec']}s elapsed). "
-                f"Call job_status(job_id='{job_id}', wait_sec=25) to continue waiting."
+    def _summary_from_meta(self, meta: dict[str, Any], *, tail_lines: int = 80) -> dict[str, Any]:
+        log_path = Path(str(meta.get("log_path") or (self._jobs_dir / f"{meta['job_id']}.log")))
+        tail_items, highlights, total = _read_log_tail_and_highlights(log_path, tail_lines=tail_lines)
+        st = str(meta.get("status") or "done")
+        rc = meta.get("exit_code")
+        pid = meta.get("pid")
+        backend = str(meta.get("execution_backend") or "local")
+
+        if st == "running" and backend == "local" and not _is_pid_alive(pid):
+            st = "done"
+            if rc is None:
+                rc = 0
+            meta["status"] = st
+            meta["exit_code"] = rc
+            meta["finished_at"] = meta.get("finished_at") or time.time()
+            self._write_meta_dict(meta)
+
+        started = float(meta.get("started_at") or time.time())
+        finished = meta.get("finished_at")
+        end_t = float(finished) if finished is not None else time.time()
+        ok = st == "running" or (st == "done" and rc == 0)
+        out: dict[str, Any] = {
+            "ok": ok,
+            "job_id": meta["job_id"],
+            "name": meta.get("name", ""),
+            "status": st,
+            "execution_backend": backend,
+            "pid": pid,
+            "exit_code": rc,
+            "duration_sec": round(max(0.0, end_t - started), 2),
+            "timeout_sec": meta.get("timeout_sec", 900),
+            "cwd": meta.get("cwd", ""),
+            "command": meta.get("cmd", []),
+            "total_log_lines": total or int(meta.get("total_log_lines") or 0),
+            "log_path": str(log_path),
+            "error_highlights": highlights,
+            "tail_logs": tail_items,
+            "restored_from_disk": True,
+        }
+        if meta.get("hint"):
+            out["hint"] = meta["hint"]
+        if st == "running":
+            out["next_step"] = (
+                f"Still running ({out['duration_sec']}s elapsed). "
+                f"Call job_status(job_id='{meta['job_id']}', wait_sec=25) to continue waiting."
             )
-        return res
+        return out
+
+    def status(self, job_id: str, *, wait_sec: int = 25, tail_lines: int = 80) -> dict[str, Any]:
+        eff_wait = max(0, min(int(wait_sec), MAX_POLL_WAIT_SEC))
+        with self._lock:
+            job = self._jobs.get(job_id)
+
+        if job is not None:
+            if eff_wait > 0 and not job.done_event.is_set():
+                job.done_event.wait(timeout=eff_wait)
+            res = job.summary_dict(tail_lines=tail_lines)
+            if res["status"] == "running":
+                res["next_step"] = (
+                    f"Still running ({res['duration_sec']}s elapsed). "
+                    f"Call job_status(job_id='{job_id}', wait_sec=25) to continue waiting."
+                )
+            return res
+
+        meta = self._read_meta_dict(job_id)
+        if meta is not None:
+            if meta.get("execution_backend") == "launch_agent" and self._agent_reachable():
+                from .agent import call_agent_job_status
+
+                agent_res = call_agent_job_status(
+                    self.config,
+                    job_id,
+                    wait_sec=eff_wait,
+                    tail_lines=tail_lines,
+                )
+                if agent_res.get("job_id"):
+                    agent_res["execution_backend"] = "launch_agent"
+                    meta["status"] = agent_res.get("status", meta.get("status"))
+                    meta["exit_code"] = agent_res.get("exit_code")
+                    if meta["status"] != "running":
+                        meta["finished_at"] = time.time()
+                    self._write_meta_dict(meta)
+                    return agent_res
+            return self._summary_from_meta(meta, tail_lines=tail_lines)
+
+        # Cross-process / cross-session fallback: query persistent LaunchAgent directly
+        if self._agent_reachable():
+            from .agent import call_agent_job_status
+
+            agent_res = call_agent_job_status(
+                self.config,
+                job_id,
+                wait_sec=eff_wait,
+                tail_lines=tail_lines,
+            )
+            if agent_res.get("job_id"):
+                agent_res["execution_backend"] = "launch_agent"
+                return agent_res
+
+        raise ValueError(f"Unknown job_id: {job_id}")
 
     def cancel(self, job_id: str) -> dict[str, Any]:
-        job = self._get(job_id)
-        with job.lock:
-            was_running = job.status == "running"
-            if was_running:
-                job.status = "cancelled"
-        if was_running:
-            if job.execution_backend == "launch_agent":
-                from .agent import call_agent_cancel
+        with self._lock:
+            job = self._jobs.get(job_id)
 
-                call_agent_cancel(self.config, job_id)
-                job.done_event.wait(timeout=5)
-            elif job.proc is not None and job.proc.poll() is None:
-                kill_process_group(job.proc)
-                job.done_event.wait(timeout=5)
-        return job.summary_dict(tail_lines=40)
+        if job is not None:
+            with job.lock:
+                was_running = job.status == "running"
+                if was_running:
+                    job.status = "cancelled"
+            if was_running:
+                if job.execution_backend == "launch_agent":
+                    from .agent import call_agent_cancel
+
+                    call_agent_cancel(self.config, job_id)
+                    job.done_event.wait(timeout=5)
+                elif job.proc is not None and job.proc.poll() is None:
+                    kill_process_group(job.proc)
+                    job.done_event.wait(timeout=5)
+            self._persist_job(job)
+            return job.summary_dict(tail_lines=40)
+
+        meta = self._read_meta_dict(job_id)
+        if meta is not None:
+            if meta.get("execution_backend") == "launch_agent" and self._agent_reachable():
+                from .agent import call_agent_job_cancel
+
+                agent_res = call_agent_job_cancel(self.config, job_id)
+                if agent_res.get("job_id"):
+                    agent_res["execution_backend"] = "launch_agent"
+                    meta["status"] = "cancelled"
+                    meta["finished_at"] = time.time()
+                    self._write_meta_dict(meta)
+                    return agent_res
+            pid = meta.get("pid")
+            if _is_pid_alive(pid):
+                try:
+                    os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+                except OSError:
+                    pass
+            meta["status"] = "cancelled"
+            meta["finished_at"] = time.time()
+            self._write_meta_dict(meta)
+            return self._summary_from_meta(meta, tail_lines=40)
+
+        if self._agent_reachable():
+            from .agent import call_agent_job_cancel
+
+            agent_res = call_agent_job_cancel(self.config, job_id)
+            if agent_res.get("job_id"):
+                agent_res["execution_backend"] = "launch_agent"
+                return agent_res
+
+        raise ValueError(f"Unknown job_id: {job_id}")
 
     def list_jobs(self) -> list[dict[str, Any]]:
+        merged: dict[str, tuple[float, dict[str, Any]]] = {}
+
+        # 1. Disk persisted metadata (survives restarts)
+        try:
+            for mp in self._jobs_dir.glob("job_*.json"):
+                try:
+                    meta = json.loads(mp.read_text(encoding="utf-8"))
+                    if not isinstance(meta, dict) or not meta.get("job_id"):
+                        continue
+                    started = float(meta.get("started_at") or 0.0)
+                    end_t = float(meta["finished_at"]) if meta.get("finished_at") is not None else time.time()
+                    merged[meta["job_id"]] = (
+                        started,
+                        {
+                            "job_id": meta["job_id"],
+                            "name": meta.get("name", ""),
+                            "status": meta.get("status", "done"),
+                            "execution_backend": meta.get("execution_backend", "local"),
+                            "exit_code": meta.get("exit_code"),
+                            "duration_sec": round(max(0.0, end_t - started), 2),
+                            "cwd": meta.get("cwd", ""),
+                            "total_log_lines": meta.get("total_log_lines", 0),
+                        },
+                    )
+                except (OSError, json.JSONDecodeError):
+                    continue
+        except OSError:
+            pass
+
+        # 2. LaunchAgent live jobs (overrides stale disk status)
+        if self._agent_reachable():
+            from .agent import call_agent_job_list
+
+            for item in call_agent_job_list(self.config):
+                jid = item.get("job_id")
+                if jid:
+                    prev_ts = merged[jid][0] if jid in merged else time.time()
+                    merged[jid] = (prev_ts, item)
+
+        # 3. Local in-memory jobs (most authoritative for current process)
         with self._lock:
             jobs = list(self._jobs.values())
-        jobs.sort(key=lambda j: j.started_at, reverse=True)
-        return [
-            {
-                "job_id": j.job_id,
-                "name": j.name,
-                "status": j.status,
-                "execution_backend": j.execution_backend,
-                "exit_code": j.exit_code,
-                "duration_sec": j.duration_sec(),
-                "cwd": j.cwd,
-                "total_log_lines": j.total_lines,
-            }
-            for j in jobs[:30]
-        ]
+        for j in jobs:
+            merged[j.job_id] = (
+                j.started_at,
+                {
+                    "job_id": j.job_id,
+                    "name": j.name,
+                    "status": j.status,
+                    "execution_backend": j.execution_backend,
+                    "exit_code": j.exit_code,
+                    "duration_sec": j.duration_sec(),
+                    "cwd": j.cwd,
+                    "total_log_lines": j.total_lines,
+                },
+            )
+
+        ordered = sorted(merged.values(), key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in ordered[:30]]
 
     def cancel_all(self) -> None:
         with self._lock:
@@ -376,10 +720,4 @@ class JobManager:
                         pass
                 elif job.proc is not None and job.proc.poll() is None:
                     kill_process_group(job.proc)
-
-    def _get(self, job_id: str) -> BackgroundJob:
-        with self._lock:
-            job = self._jobs.get(job_id)
-        if job is None:
-            raise ValueError(f"Unknown job_id: {job_id}")
-        return job
+                self._persist_job(job)
