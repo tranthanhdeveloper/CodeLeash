@@ -139,8 +139,7 @@ if [ "${BOOTSTRAPPED}" -eq 1 ]; then
   SMOKE_JOB_ID="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PYEOF'
 import os, sys
 from local_dev_mcp.agent import call_agent_job_start, check_agent_health
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.guard import RootGuard
+from local_dev_mcp.config import RootGuard, ServerConfig
 
 cfg = ServerConfig.load()
 h = check_agent_health(cfg, timeout_sec=2.0)
@@ -149,7 +148,7 @@ if not (h.get('reachable') and h.get('ok')):
 guard = RootGuard(cfg)
 target_cwd = sys.argv[1]
 try:
-    guard.ensure_dir(target_cwd)
+    guard.resolve_dir(target_cwd)
 except Exception:
     target_cwd = next((os.path.expanduser(r) for r in cfg.allowed_roots if os.path.isdir(os.path.expanduser(r))), sys.argv[1])
 res = call_agent_job_start(
