@@ -125,6 +125,20 @@ class TestLaunchAgent(unittest.TestCase):
         self.assertEqual(recovered["execution_backend"], "launch_agent")
         self.assertEqual(recovered["exit_code"], 0)
 
+    def test_cli_smoke_test_against_live_agent(self) -> None:
+        from local_dev_mcp.cli import run_smoke_test
+
+        client_cfg = ServerConfig(
+            allowed_roots=[self.root],
+            audit_log_path=Path(self.root) / "_smoke_state" / "audit.jsonl",
+            agent_host=self.cfg.agent_host,
+            agent_port=self.cfg.agent_port,
+            agent_token_path=self.token_path,
+            agent_mode="always",
+        )
+        rc = run_smoke_test(client_cfg, cwd_hint=self.root)
+        self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

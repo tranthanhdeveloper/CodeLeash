@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
 from . import SERVER_NAME, __version__
-from .agent import check_agent_health, serve_agent
+from .agent import call_agent_job_start, check_agent_health, serve_agent
 from .config import (
     DEFAULT_CONFIG_PATH,
+    RootGuard,
+    ServerConfig,
     build_macos_path,
     get_or_create_agent_token,
     load_config,
 )
+from .jobs import JobManager
 from .prompts import register_all_prompts
 from .protocol import MCPServer
 from .registry import Registry
@@ -84,6 +88,94 @@ def _cmd_init_config(config_path: Optional[str], roots: Optional[list[str]]) -> 
     return 0
 
 
+def run_smoke_test(cfg: ServerConfig, cwd_hint: Optional[str] = None) -> int:
+    """Verify live LaunchAgent health and cross-process async job recovery."""
+    health = check_agent_health(cfg, timeout_sec=2.0)
+    if not (health.get("reachable") and health.get("ok")):
+        print(
+            json.dumps({"ok": False, "stage": "health", "error": "LaunchAgent not healthy", "health": health}, indent=2),
+            file=sys.stderr,
+        )
+        return 1
+
+    guard = RootGuard(cfg)
+    candidates: list[str] = []
+    if cwd_hint:
+        candidates.append(cwd_hint)
+    candidates.append(os.getcwd())
+    candidates.extend(cfg.allowed_roots)
+
+    target_cwd: Optional[str] = None
+    for cand in candidates:
+        expanded = os.path.expanduser(cand)
+        if not os.path.isdir(expanded):
+            continue
+        try:
+            target_cwd = guard.resolve_dir(expanded)
+            break
+        except (PermissionError, ValueError):
+            continue
+
+    if not target_cwd:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "stage": "resolve_cwd",
+                    "error": "No existing directory found inside allowed_roots.",
+                    "allowed_roots": cfg.allowed_roots,
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    started = call_agent_job_start(
+        cfg,
+        {
+            "name": "install-smoke",
+            "cmd": ["python3", "--version"],
+            "cwd": target_cwd,
+            "timeout_sec": 30,
+            "initial_wait_sec": 0,
+        },
+        timeout_sec=15,
+    )
+    job_id = str(started.get("job_id") or "")
+    if not job_id:
+        print(
+            json.dumps({"ok": False, "stage": "job_start", "error": "LaunchAgent /jobs/start failed", "response": started}, indent=2),
+            file=sys.stderr,
+        )
+        return 1
+
+    # Fresh JobManager with empty in-memory registry simulates MCP stdio restart/recycling.
+    fresh_jm = JobManager(cfg)
+    status = fresh_jm.status(job_id, wait_sec=5)
+    ok = (
+        status.get("status") == "done"
+        and status.get("exit_code") == 0
+        and status.get("execution_backend") == "launch_agent"
+    )
+    summary = {
+        "ok": ok,
+        "job_id": job_id,
+        "cwd": target_cwd,
+        "status": status.get("status"),
+        "exit_code": status.get("exit_code"),
+        "execution_backend": status.get("execution_backend"),
+    }
+    if not ok:
+        summary["stage"] = "job_status"
+        summary["detail"] = status
+        print(json.dumps(summary, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="local-dev-mcp",
@@ -95,6 +187,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--agent-status", action="store_true", help="Check LaunchAgent health and exit")
     parser.add_argument("--init-token", action="store_true", help="Ensure agent.token exists (0600) and exit")
     parser.add_argument("--check", action="store_true", help="Print environment/config/agent diagnostics and exit")
+    parser.add_argument("--smoke-test", action="store_true", help="Run live LaunchAgent cross-process async job smoke test and exit")
+    parser.add_argument("--cwd", help="Preferred working directory for --smoke-test")
     parser.add_argument("--init-config", action="store_true", help="Generate default config.json and exit")
     parser.add_argument("--list-tools", action="store_true", help="List all registered MCP tools and exit")
     parser.add_argument("--feedback-report", action="store_true", help="Print prioritized open AI tool feedback report and exit")
@@ -127,6 +221,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return serve_agent(cfg)
     if args.check:
         return _cmd_check(args.config, args.roots)
+    if args.smoke_test:
+        return run_smoke_test(cfg, cwd_hint=args.cwd)
 
     registry = build_registry()
     if args.list_tools:

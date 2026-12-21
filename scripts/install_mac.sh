@@ -136,44 +136,7 @@ echo "==> Running environment & LaunchAgent check..."
 if [ "${BOOTSTRAPPED}" -eq 1 ]; then
   echo ""
   echo "==> Running live LaunchAgent cross-process job smoke test..."
-  SMOKE_JOB_ID="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PYEOF'
-import os, sys
-from local_dev_mcp.agent import call_agent_job_start, check_agent_health
-from local_dev_mcp.config import RootGuard, load_config
-
-cfg = load_config()
-h = check_agent_health(cfg, timeout_sec=2.0)
-if not (h.get('reachable') and h.get('ok')):
-    raise SystemExit(f'LaunchAgent not healthy: {h}')
-guard = RootGuard(cfg)
-target_cwd = sys.argv[1]
-try:
-    guard.resolve_dir(target_cwd)
-except Exception:
-    target_cwd = next((os.path.expanduser(r) for r in cfg.allowed_roots if os.path.isdir(os.path.expanduser(r))), sys.argv[1])
-res = call_agent_job_start(
-    cfg,
-    {'name': 'install-smoke', 'cmd': ['python3', '--version'], 'cwd': target_cwd, 'timeout_sec': 30, 'initial_wait_sec': 0},
-    timeout_sec=15,
-)
-if not res.get('job_id'):
-    raise SystemExit(f'LaunchAgent /jobs/start failed: {res}')
-print(res['job_id'])
-PYEOF
-)"
-  PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" - "${SMOKE_JOB_ID}" <<'PYEOF'
-import sys
-from local_dev_mcp.config import load_config
-from local_dev_mcp.jobs import JobManager
-
-job_id = sys.argv[1]
-cfg = load_config()
-jm = JobManager(cfg)
-status = jm.status(job_id, wait_sec=5)
-if status.get('status') != 'done' or status.get('exit_code') != 0:
-    raise SystemExit(f'Cross-process job_status smoke test failed: {status}')
-print(f'    Smoke test PASS: {job_id} recovered in fresh process (exit_code=0, backend={status.get("execution_backend")})')
-PYEOF
+  "${WRAPPER_BIN}" --smoke-test --cwd "${PROJECT_ROOT}"
 fi
 
 echo ""
