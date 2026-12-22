@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .config import redact_secrets
+from .config import open_sqlite_wal, redact_secrets
 
 FEEDBACK_CATEGORIES = (
     "bug",
@@ -41,8 +40,26 @@ def _sanitize_input_payload(sample_input: Any) -> str:
     return redact_secrets(raw)[:4000]
 
 
-_FEEDBACK_INIT_LOCK = threading.Lock()
-_INITIALIZED_FEEDBACK_DBS: set[str] = set()
+_FEEDBACK_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS feedback (
+    feedback_id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    status TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    details TEXT NOT NULL,
+    sample_input TEXT NOT NULL,
+    suggested_fix TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    client_name TEXT NOT NULL,
+    resolution_note TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback(status);
+CREATE INDEX IF NOT EXISTS idx_feedback_tool ON feedback(tool_name);
+"""
 
 
 class FeedbackStore:
@@ -54,47 +71,7 @@ class FeedbackStore:
         self.db_path = self.db_dir / "feedback.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
-        db_key = str(self.db_path.resolve())
-        need_init = db_key not in _INITIALIZED_FEEDBACK_DBS or not self.db_path.is_file()
-        if need_init:
-            with _FEEDBACK_INIT_LOCK:
-                if db_key not in _INITIALIZED_FEEDBACK_DBS or not self.db_path.is_file():
-                    self.db_dir.mkdir(parents=True, exist_ok=True)
-                    init_conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-                    try:
-                        init_conn.execute("PRAGMA busy_timeout=10000")
-                        init_conn.execute("PRAGMA journal_mode=WAL")
-                        init_conn.execute("PRAGMA synchronous=NORMAL")
-                        init_conn.executescript(
-                            """
-                            CREATE TABLE IF NOT EXISTS feedback (
-                                feedback_id TEXT PRIMARY KEY,
-                                created_at REAL NOT NULL,
-                                updated_at REAL NOT NULL,
-                                status TEXT NOT NULL,
-                                tool_name TEXT NOT NULL,
-                                category TEXT NOT NULL,
-                                severity TEXT NOT NULL,
-                                summary TEXT NOT NULL,
-                                details TEXT NOT NULL,
-                                sample_input TEXT NOT NULL,
-                                suggested_fix TEXT NOT NULL,
-                                project_dir TEXT NOT NULL,
-                                client_name TEXT NOT NULL,
-                                resolution_note TEXT NOT NULL
-                            );
-                            CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback(status);
-                            CREATE INDEX IF NOT EXISTS idx_feedback_tool ON feedback(tool_name);
-                            """
-                        )
-                        init_conn.commit()
-                    finally:
-                        init_conn.close()
-                    _INITIALIZED_FEEDBACK_DBS.add(db_key)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        return open_sqlite_wal(self.db_path, _FEEDBACK_SCHEMA_SQL)
 
     def submit(
         self,

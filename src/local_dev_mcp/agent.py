@@ -94,7 +94,10 @@ def _call_agent_json(
         with _NO_PROXY_OPENER.open(req, timeout=max(5, int(timeout_sec))) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        finally:
+            exc.close()
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:

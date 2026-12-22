@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -392,3 +394,36 @@ class RootGuard:
                     self.ensure_within_roots(resolved)
             clean.append(raw)
         return clean
+
+
+_SQLITE_INIT_LOCK = threading.Lock()
+_INITIALIZED_SQLITE_DBS: set[str] = set()
+
+
+def open_sqlite_wal(
+    db_path: Path,
+    schema_sql: str,
+    *,
+    timeout: float = 10.0,
+    busy_timeout_ms: int = 10000,
+) -> sqlite3.Connection:
+    """Open a WAL-mode SQLite connection, running WAL + schema DDL once per db_path."""
+    db_key = str(db_path.resolve())
+    if db_key not in _INITIALIZED_SQLITE_DBS or not db_path.is_file():
+        with _SQLITE_INIT_LOCK:
+            if db_key not in _INITIALIZED_SQLITE_DBS or not db_path.is_file():
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                init_conn = sqlite3.connect(str(db_path), timeout=timeout)
+                try:
+                    init_conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                    init_conn.execute("PRAGMA journal_mode=WAL")
+                    init_conn.execute("PRAGMA synchronous=NORMAL")
+                    init_conn.executescript(schema_sql)
+                    init_conn.commit()
+                finally:
+                    init_conn.close()
+                _INITIALIZED_SQLITE_DBS.add(db_key)
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+    return conn

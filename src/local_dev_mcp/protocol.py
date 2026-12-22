@@ -5,7 +5,6 @@ from __future__ import annotations
 import faulthandler
 import importlib
 import json
-import os
 import signal
 import sys
 import threading
@@ -390,8 +389,13 @@ class MCPServer:
         self.jobs.cancel_all()
 
     def serve_forever(self) -> None:
+        log_path = self._server_log_path()
+        crash_log_path = log_path.parent / "crash.log"
+
         def _on_signal(signum: int, _frame: Any) -> None:
-            log_stderr(f"Received signal {signum}, shutting down child processes...")
+            msg = f"Received signal {signum}, shutting down child processes..."
+            log_stderr(msg)
+            log_server_event(msg, log_path)
             self.shutdown()
             raise SystemExit(0)
 
@@ -413,11 +417,10 @@ class MCPServer:
         if self.config.hot_reload:
             self.start_watcher()
 
-        log_path = self._server_log_path()
         fault_fh = None
         try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            fault_fh = log_path.open("a", encoding="utf-8")
+            crash_log_path.parent.mkdir(parents=True, exist_ok=True)
+            fault_fh = crash_log_path.open("a", encoding="utf-8")
             faulthandler.enable(file=fault_fh, all_threads=True)
         except Exception:
             if fault_fh is not None:

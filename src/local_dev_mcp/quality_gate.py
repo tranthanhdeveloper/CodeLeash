@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from .config import open_sqlite_wal
 from .runner import CommandRunner
 
 DEFAULT_GATE_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "quality_gate"
@@ -113,8 +113,17 @@ def compute_workspace_fingerprint(project_dir: str, runner: CommandRunner | None
     }
 
 
-_GATE_INIT_LOCK = threading.Lock()
-_INITIALIZED_GATE_DBS: set[str] = set()
+_GATE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS stamps (
+    project_dir TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    detail TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (project_dir, kind)
+);
+"""
 
 
 class QualityGateStore:
@@ -126,38 +135,7 @@ class QualityGateStore:
         self.db_path = base / "gate.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
-        db_key = str(self.db_path.resolve())
-        need_init = db_key not in _INITIALIZED_GATE_DBS or not self.db_path.is_file()
-        if need_init:
-            with _GATE_INIT_LOCK:
-                if db_key not in _INITIALIZED_GATE_DBS or not self.db_path.is_file():
-                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                    init_conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-                    try:
-                        init_conn.execute("PRAGMA busy_timeout=10000")
-                        init_conn.execute("PRAGMA journal_mode=WAL")
-                        init_conn.execute("PRAGMA synchronous=NORMAL")
-                        init_conn.execute(
-                            """
-                            CREATE TABLE IF NOT EXISTS stamps (
-                                project_dir TEXT NOT NULL,
-                                kind TEXT NOT NULL,
-                                fingerprint TEXT NOT NULL,
-                                passed INTEGER NOT NULL,
-                                detail TEXT NOT NULL,
-                                updated_at REAL NOT NULL,
-                                PRIMARY KEY (project_dir, kind)
-                            )
-                            """
-                        )
-                        init_conn.commit()
-                    finally:
-                        init_conn.close()
-                    _INITIALIZED_GATE_DBS.add(db_key)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        return open_sqlite_wal(self.db_path, _GATE_SCHEMA_SQL)
 
     def record(
         self,
