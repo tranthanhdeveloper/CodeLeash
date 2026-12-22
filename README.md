@@ -1,4 +1,4 @@
-# CodeLeash (`v4.1.0`)
+# CodeLeash (`v4.2.0`)
 
 **CodeLeash** is a zero-dependency, pure Python 3.9+ stdlib **Model Context Protocol (MCP)** server and macOS **LaunchAgent** harness that keeps AI coding agents (Claude Desktop, ChatGPT Desktop, Cursor, Gemini) fast, deterministic, and strictly bounded inside approved local repositories.
 
@@ -6,7 +6,10 @@ It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**,
 
 > **Compatibility note**: CodeLeash retains the internal Python package `local_dev_mcp`, CLI command `local-dev-mcp` (alongside the `codeleash-mcp` alias), config directory `~/.config/local-dev-mcp`, and LaunchAgent label `com.localdevmcp.agent` so existing MCP client setups continue working without breaking changes.
 
-## Key Capabilities (v4.1.0)
+## Key Capabilities (v4.2.0)
+
+- **Safe Git Workflow & Native MCP Image Reading (v4.2)**: `git_checkout`, `git_pull` (defaulting to `--ff-only`), and scoped `git_commit` route through the unsandboxed LaunchAgent so SSH keys, hooks, index hygiene, and the Stateful Quality Gate work seamlessly; `read_image` safely inspects `.png`/`.jpg`/`.jpeg`/`.webp` files inside `allowed_roots` (magic-byte + dimension validation, 5MB cap, optional zero-dep macOS `sips` resize) and returns native MCP `image` content blocks.
+- **Persistent Async Jobs & CLI Root Management (v4.1.2–v4.2)**: Long-running builds/tests persist via LaunchAgent `/jobs/*` endpoints and atomic disk state (`~/.local/state/local-dev-mcp/jobs/`), surviving MCP stdio process restarts; manage approved folders and live daemon verification from the CLI with `--add-root`, `--remove-root`, `--list-roots`, and `--smoke-test`.
 
 - **GitHub Workflow Toolset (v4.1)**: 11 `gh` CLI-powered tools (`github_pr_*`, `github_issue_*`, `github_ci_status`, `github_repo_info`, `github_auth_status`) + `github://prs/open` resource. Enforces Stateful Quality Gate and protected-branch blocks on `github_pr_create`, strips lockfile noise from `github_pr_diff`, and parses failed Actions logs through `failure_parser.py` + Déjà Vu bug memory.
 - **Atomic Single & Multi-File Patching**: `apply_patch` and `apply_batch_patch` (up to 30 files) validate edits in memory, save a single checkpoint, run the cross-file **Atomic Compliance Gate** (syntax, banned calls/imports, architecture boundaries, duplicate detection), and automatically roll back on any error-level violation.
@@ -25,13 +28,13 @@ CodeLeash/
 ├── config.example.json
 ├── templates/                      # Starter .mcp-policy.json presets (iOS MVVM, React/Next, Microservices)
 ├── scripts/
-│   ├── install_mac.sh              # Installs ~/.local/bin wrappers, LaunchAgent, runs tests & --check
+│   ├── install_mac.sh              # Installs ~/.local/bin wrappers, LaunchAgent, runs tests, --check & --smoke-test
 │   ├── uninstall_agent.sh          # Cleanly stops and removes com.localdevmcp.agent
 │   └── benchmark.py                # Reproducible performance & accuracy benchmark suite
 ├── src/local_dev_mcp/
-│   ├── cli.py                      # CLI (--check, --init-config, --list-tools, --agent, --watch, --version)
+│   ├── cli.py                      # CLI (--check, --smoke-test, --add-root/--remove-root/--list-roots, --agent, --watch)
 │   ├── config.py                   # Fail-closed RootGuard, symlink check, secret redaction
-│   ├── protocol.py                 # MCP JSON-RPC 2.0 stdio (2025-11-25..2024-11-05)
+│   ├── protocol.py                 # MCP JSON-RPC 2.0 stdio (2025-11-25..2024-11-05) + native image blocks
 │   ├── registry.py                 # Declarative tool, resource, and prompt registry
 │   ├── agent.py                    # Unsandboxed localhost LaunchAgent daemon (256-bit bearer token)
 │   ├── runner.py                   # Safe subprocess runner (shell=False, killpg, dir lock, audit log)
@@ -48,11 +51,11 @@ CodeLeash/
 │   ├── services.py                 # Background dev-server manager with ring-buffer logs & healthcheck
 │   ├── resources.py                # 10 live MCP resources (dev://*, docker://*, xcode://*, github://*)
 │   ├── prompts.py                  # 4 built-in MCP workflow prompts
-│   └── tools/                      # 14 modular tool packs (70 tools total)
-│       ├── workspace.py            # Roots, stack detection, overview, find/read/grep, run_verify
+│   └── tools/                      # 14 modular tool packs (74 tools total)
+│       ├── workspace.py            # Roots, stack detection, overview, find/read/read_image/grep, run_verify
 │       ├── code_intel.py           # Outline, find_reusable, get_symbol_impact
 │       ├── compliance.py           # check_compliance, list_policies, init_policy
-│       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect, git_push
+│       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect/checkout/pull/commit/push
 │       ├── github.py               # 11 GitHub PR, Issue, Comment & CI tools via gh CLI
 │       ├── lessons.py              # record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
 │       ├── workflow.py             # workflow_start, workflow_advance, workflow_status
@@ -63,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (68 tests across 16 modules)
+└── tests/                          # Standard-library unittest suite (89 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -72,7 +75,7 @@ CodeLeash/
 - **No Shell Injection**: All commands execute with `shell=False` and validated argument arrays.
 - **Authenticated LaunchAgent**: Localhost HTTP daemon secured by a `0600` 256-bit bearer token and strict binary allowlist so Xcode, CoreSimulatorService, Docker, and Git run cleanly outside Seatbelt sandboxes.
 - **Secret Protection**: Redacts tokens/keys (`sk-...`, `ghp_...`, `AIza...`, `Bearer ...`, `PASSWORD=...`, etc.) in stdout, stderr, logs, feedback, and file reads; blocks reading `.env*` and private key files by default; `docker_inspect` exposes only env variable **names**, never values.
-- **Destructive Action Guards**: `docker_compose_down` blocks `volumes: true` unless explicitly enabled; `git_push` hard-blocks `main`/`master`, `--force`, `--no-verify`, `--delete`, `--mirror`, raw URLs, and unverified workspaces.
+- **Destructive Action Guards**: `docker_compose_down` blocks `volumes: true` unless explicitly enabled; `git_push` hard-blocks `main`/`master`, `--force`, `--no-verify`, `--delete`, `--mirror`, raw URLs, and unverified workspaces; `git_checkout`/`git_pull`/`git_commit` enforce clean/ff-only defaults and block destructive flags; `--add-root` rejects overly broad roots (`/`, `/System`, `$HOME`).
 - **Per-Directory Build Lock & Process-Group Cleanup**: Prevents Xcode `build.db` collisions, supports `notifications/cancelled` with `os.killpg`, and auto-stops background services on exit.
 - **Audit Trail**: Every executed command and mutation is logged as JSONL to `~/.local/state/local-dev-mcp/audit.jsonl`.
 
@@ -95,7 +98,15 @@ PYTHONPATH=src python3 scripts/benchmark.py
 
 ### 2. Configure Approved Folders
 
-Edit `~/.config/local-dev-mcp/config.json`:
+Add, list, or remove approved project folders persistently from the CLI (atomic writes to `~/.config/local-dev-mcp/config.json`, rejecting overly broad paths like `/` or `$HOME`):
+
+```bash
+~/.local/bin/local-dev-mcp --add-root /Users/thanhtran/devs/MyProject
+~/.local/bin/local-dev-mcp --list-roots
+~/.local/bin/local-dev-mcp --remove-root /Users/thanhtran/devs/OldProject
+```
+
+Or edit `~/.config/local-dev-mcp/config.json` directly:
 
 ```json
 {
@@ -110,10 +121,11 @@ Edit `~/.config/local-dev-mcp/config.json`:
 }
 ```
 
-Verify environment, LaunchAgent health, and detected binaries (`xcodebuild`, `docker`, `node`, `pnpm`, `rg`):
+Verify environment, LaunchAgent health, detected binaries (`git`, `gh`, `xcodebuild`, `docker`, `node`, `pnpm`, `rg`), and cross-process async job recovery:
 
 ```bash
-PYTHONPATH=src python3 -m local_dev_mcp --check
+~/.local/bin/local-dev-mcp --check
+~/.local/bin/local-dev-mcp --smoke-test
 ```
 
 ### 3. Register in Cursor / Claude Desktop / Gemini CLI
@@ -152,12 +164,12 @@ Or run directly from source:
 ./scripts/uninstall_agent.sh
 ```
 
-## Tool, Resource & Prompt Reference (70 Tools · 10 Resources · 4 Prompts)
+## Tool, Resource & Prompt Reference (74 Tools · 10 Resources · 4 Prompts)
 
-- **Workspace & Verification (7)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `grep_code`, `run_verify`
+- **Workspace & Verification (8)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `read_image`, `grep_code`, `run_verify`
 - **Code Intelligence (3)**: `get_file_outline`, `find_reusable`, `get_symbol_impact`
 - **Compliance & Policy (3)**: `check_compliance`, `list_policies`, `init_policy`
-- **Surgical Editor & Safe Git (5)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_push`
+- **Surgical Editor & Safe Git (8)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_push`
 - **GitHub Workflow (11)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
 - **Anti-Rot Bug Memory (3)**: `record_bug_lesson`, `search_bug_lessons`, `promote_lesson_to_policy`
 - **Agentic Workflows (3)**: `workflow_start`, `workflow_advance`, `workflow_status`
