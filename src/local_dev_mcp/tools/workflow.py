@@ -19,13 +19,44 @@ def _store(ctx: ToolContext) -> WorkflowStore:
     return WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
 
 
+def _extract_meta_conversation_id(ctx: ToolContext) -> str:
+    meta = getattr(ctx, "meta", None)
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("conversationId", "conversation_id", "sessionId", "session_id"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:128]
+    return ""
+
+
+def _resolve_conversation_id(raw: Any, ctx: ToolContext) -> str:
+    explicit = str(raw or "").strip()
+    if explicit:
+        return explicit[:128]
+    return _extract_meta_conversation_id(ctx)
+
+
+def _detect_git_branch(project_dir: str, ctx: ToolContext) -> str:
+    res = ctx.runner.run(
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        cwd=project_dir,
+        timeout_sec=3,
+        req_id=ctx.req_id,
+    )
+    if not res.get("ok"):
+        return ""
+    branch = (res.get("stdout") or "").strip()
+    return "" if (not branch or branch == "HEAD") else branch[:255]
+
+
 def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     goal = str(args.get("goal", "")).strip()
     template = str(args.get("template", "implement")).strip()
     max_retries = int(args.get("max_retries", 3))
     custom_steps = args.get("steps")
-    conversation_id = str(args.get("conversation_id") or "").strip()
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
     return _store(ctx).start(
         project_dir=project_dir,
         goal=goal,
@@ -74,14 +105,25 @@ def _handle_workflow_status(args: dict[str, Any], ctx: ToolContext) -> dict[str,
 
 def _handle_conversation_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    meta = args.get("metadata")
+    raw_meta = args.get("metadata")
+    merged_meta: dict[str, Any] | None = dict(raw_meta) if isinstance(raw_meta, dict) else None
+    client_name = str(getattr(ctx, "client_name", "") or "").strip()
+    if client_name:
+        if merged_meta is None:
+            merged_meta = {"client": client_name}
+        elif "client" not in merged_meta:
+            merged_meta["client"] = client_name
+    raw_branch = args.get("git_branch")
+    git_branch = str(raw_branch).strip() if (raw_branch is not None and str(raw_branch).strip()) else _detect_git_branch(project_dir, ctx)
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx) or None
     return _store(ctx).upsert_conversation(
         project_dir=project_dir,
-        conversation_id=args.get("conversation_id"),
+        conversation_id=cid,
         title=args.get("title"),
         summary=args.get("summary"),
         status=args.get("status"),
-        metadata=meta if isinstance(meta, dict) else None,
+        git_branch=git_branch,
+        metadata=merged_meta,
     )
 
 
@@ -90,6 +132,7 @@ def _handle_conversation_list(args: dict[str, Any], ctx: ToolContext) -> dict[st
     project_dir = ctx.guard.resolve_dir(str(raw_dir)) if raw_dir else None
     return _store(ctx).list_conversations(
         project_dir=project_dir,
+        branch=args.get("branch"),
         status=args.get("status"),
         query=args.get("query"),
         limit=int(args.get("limit", 20)),
@@ -97,7 +140,7 @@ def _handle_conversation_list(args: dict[str, Any], ctx: ToolContext) -> dict[st
 
 
 def _handle_conversation_get(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    cid = str(args.get("conversation_id") or "").strip()
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
     if not cid:
         raise ValueError("Missing required parameter: conversation_id.")
     return _store(ctx).get_conversation(conversation_id=cid)
@@ -105,10 +148,13 @@ def _handle_conversation_get(args: dict[str, Any], ctx: ToolContext) -> dict[str
 
 def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    cid = str(args.get("conversation_id") or "").strip()
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
     if not cid:
         raise ValueError("Missing required parameter: conversation_id.")
     raw_order = args.get("order_index")
+    raw_branch = args.get("git_branch")
+    git_branch = str(raw_branch).strip() if (raw_branch is not None and str(raw_branch).strip()) else _detect_git_branch(project_dir, ctx)
+    client_name = str(getattr(ctx, "client_name", "") or "").strip() or None
     return _store(ctx).upsert_task(
         project_dir=project_dir,
         conversation_id=cid,
@@ -120,6 +166,8 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         note=args.get("note"),
         blocked_reason=args.get("blocked_reason"),
         order_index=int(raw_order) if raw_order is not None else None,
+        git_branch=git_branch,
+        client_name=client_name,
     )
 
 
@@ -219,18 +267,20 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="conversation_upsert",
         description=(
-            "Create or update a persistent AI conversation record (title, summary, status, metadata) "
-            "scoped to an approved project_dir so tasks and workflows can be tracked and resumed across sessions."
+            "Create or update a persistent AI conversation record (title, summary, status, git_branch, metadata) "
+            "scoped to an approved project_dir. Prefer passing the host app's real conversation_id (e.g. Gemini ID or Claude Code session_id); "
+            "automatically inherits _meta.conversationId/sessionId, clientInfo.name, and current git branch when omitted."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Optional existing or custom ID (auto-generated if omitted)."},
+                "conversation_id": {"type": "string", "description": "Host app's real conversation/session ID (falls back to _meta or auto-generated)."},
                 "title": {"type": "string", "description": "Required when creating a new conversation."},
                 "summary": {"type": "string", "description": "Current context/handoff summary for resuming later."},
                 "status": {"type": "string", "enum": list(CONVERSATION_STATUSES), "default": "active"},
-                "metadata": {"type": "object", "description": "Optional key/value metadata (branch, pr_number, tags, client)."},
+                "git_branch": {"type": "string", "description": "Optional git branch (auto-detected from HEAD if omitted)."},
+                "metadata": {"type": "object", "description": "Optional key/value metadata (pr_number, tags, client)."},
             },
             "required": ["project_dir"],
         },
@@ -239,11 +289,12 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="conversation_list",
-        description="List or search persistent AI conversations with task count breakdowns by status.",
+        description="List or search persistent AI conversations (filterable by project_dir, git branch, status, or query) with task count breakdowns.",
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
+                "branch": {"type": "string", "description": "Optional exact git_branch filter for resuming work on a branch."},
                 "status": {"type": "string", "enum": ["all", *CONVERSATION_STATUSES]},
                 "query": {"type": "string", "description": "Optional substring filter on title, summary, or conversation_id."},
                 "limit": {"type": "integer", "default": 20},
@@ -254,13 +305,12 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="conversation_get",
-        description="Fetch a conversation record together with all its ordered tasks and linked agentic workflows.",
+        description="Fetch a conversation record together with all its ordered tasks and linked agentic workflows (falls back to _meta.conversationId when omitted).",
         input_schema={
             "type": "object",
             "properties": {
                 "conversation_id": {"type": "string"},
             },
-            "required": ["conversation_id"],
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_conversation_get,
@@ -276,7 +326,7 @@ def register(registry: Registry) -> None:
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string"},
+                "conversation_id": {"type": "string", "description": "Host app's real conversation/session ID (falls back to _meta.conversationId/sessionId)."},
                 "task_id": {"type": "string", "description": "Omit to create a new task; pass existing ID to update."},
                 "title": {"type": "string", "description": "Required when creating a new task."},
                 "description": {"type": "string"},
@@ -285,8 +335,9 @@ def register(registry: Registry) -> None:
                 "note": {"type": "string", "description": "Progress note appended to the task's timestamped history."},
                 "blocked_reason": {"type": "string"},
                 "order_index": {"type": "integer"},
+                "git_branch": {"type": "string", "description": "Optional git branch used when auto-creating the parent conversation."},
             },
-            "required": ["project_dir", "conversation_id"],
+            "required": ["project_dir"],
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_task_upsert,

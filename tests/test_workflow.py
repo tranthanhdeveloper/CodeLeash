@@ -481,6 +481,75 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         finally:
             server2.shutdown()
 
+    def test_protocol_captures_client_info_and_meta_conversation_id(self) -> None:
+        # Simulate MCP initialize with clientInfo
+        self.out.seek(0)
+        self.out.truncate(0)
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": {"name": "gemini-app", "version": "1.0"},
+                },
+            },
+            threaded=False,
+        )
+
+        def call_with_meta(name: str, arguments: dict, meta: dict) -> dict:
+            self.out.seek(0)
+            self.out.truncate(0)
+            self.server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments, "_meta": meta},
+                },
+                threaded=False,
+            )
+            return json.loads(self.out.getvalue().strip())["result"]["structuredContent"]
+
+        meta = {"conversationId": "c_host_meta_123"}
+        conv = call_with_meta(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "Meta-bound session"},
+            meta,
+        )
+        self.assertTrue(conv["ok"])
+        self.assertEqual(conv["conversation"]["conversation_id"], "c_host_meta_123")
+        self.assertEqual(conv["conversation"]["metadata"].get("client"), "gemini-app")
+
+        task = call_with_meta(
+            "task_upsert",
+            {"project_dir": str(self.root), "title": "Implicit meta task"},
+            meta,
+        )
+        self.assertTrue(task["ok"])
+        self.assertEqual(task["task"]["conversation_id"], "c_host_meta_123")
+
+        fetched = call_with_meta("conversation_get", {}, meta)
+        self.assertTrue(fetched["ok"])
+        self.assertEqual(len(fetched["tasks"]), 1)
+
+    def test_conversation_auto_detects_and_filters_git_branch(self) -> None:
+        import subprocess
+
+        subprocess.run(["git", "init", "-b", "feat/task-ledger"], cwd=str(self.root), check=True, capture_output=True)
+        res = self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "Branch tracked session"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["conversation"]["git_branch"], "feat/task-ledger")
+
+        matched = self._call("conversation_list", {"project_dir": str(self.root), "branch": "feat/task-ledger"})
+        self.assertEqual(matched["count"], 1)
+        missed = self._call("conversation_list", {"project_dir": str(self.root), "branch": "other-branch"})
+        self.assertEqual(missed["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

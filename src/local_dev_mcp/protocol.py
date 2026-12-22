@@ -47,6 +47,7 @@ class MCPServer:
         self._stdout_lock = threading.Lock()
         self._reload_lock = threading.RLock()
         self._watcher: HotReloadWatcher | None = None
+        self.client_info: dict[str, Any] = {}
 
     def _server_log_path(self) -> Path:
         return self.config.audit_log_path.parent / "server.log"
@@ -216,6 +217,9 @@ class MCPServer:
         params = msg.get("params") or {}
 
         if method == "initialize":
+            raw_client_info = params.get("clientInfo")
+            if isinstance(raw_client_info, dict):
+                self.client_info = dict(raw_client_info)
             client_proto = params.get("protocolVersion")
             negotiated = (
                 client_proto if client_proto in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
@@ -290,6 +294,8 @@ class MCPServer:
                     jobs=self.jobs,
                     req_id=req_id,
                     on_reload=self.hot_reload,
+                    client_name=str(self.client_info.get("name") or ""),
+                    meta=params.get("_meta") if isinstance(params.get("_meta"), dict) else {},
                 )
                 payload = spec.handler(ctx)
                 self.send_result(
@@ -342,6 +348,8 @@ class MCPServer:
             req_id=req_id,
             on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
             on_reload=self.hot_reload,
+            client_name=str(self.client_info.get("name") or ""),
+            meta=meta if isinstance(meta, dict) else {},
         )
         try:
             payload = spec.handler(arguments, ctx)

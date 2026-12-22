@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS workflows (
 CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY,
     project_dir TEXT NOT NULL,
+    git_branch TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
@@ -257,10 +258,19 @@ class WorkflowStore:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
         if "conversation_id" not in cols:
             conn.execute("ALTER TABLE workflows ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+        conv_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "git_branch" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN git_branch TEXT NOT NULL DEFAULT ''")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_workflows_conversation
                 ON workflows (conversation_id, updated_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_conversations_project_branch
+                ON conversations (project_dir, git_branch, updated_at DESC)
             """
         )
         conn.execute("PRAGMA foreign_keys = ON")
@@ -551,9 +561,11 @@ class WorkflowStore:
                 metadata = {}
         except (json.JSONDecodeError, TypeError, ValueError):
             metadata = {}
+        row_keys = set(row.keys())
         out: dict[str, Any] = {
             "conversation_id": row["conversation_id"],
             "project_dir": row["project_dir"],
+            "git_branch": row["git_branch"] if "git_branch" in row_keys else "",
             "title": row["title"],
             "summary": row["summary"],
             "status": row["status"],
@@ -573,11 +585,13 @@ class WorkflowStore:
         title: str | None = None,
         summary: str | None = None,
         status: str | None = None,
+        git_branch: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         now = time.time()
         clean_id = (conversation_id or "").strip()[:128] or f"conv_{int(now)}_{secrets.token_hex(4)}"
+        clean_branch = redact_secrets((git_branch or "").strip())[:255] if git_branch is not None else None
 
         clean_status: str | None = None
         if status is not None and status.strip():
@@ -599,10 +613,20 @@ class WorkflowStore:
                 merged_meta = _sanitize_metadata(metadata)
                 conn.execute(
                     """
-                    INSERT INTO conversations (conversation_id, project_dir, title, summary, status, metadata_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO conversations (conversation_id, project_dir, git_branch, title, summary, status, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_id, norm_dir, clean_title, clean_summary, clean_status or "active", json.dumps(merged_meta), now, now),
+                    (
+                        clean_id,
+                        norm_dir,
+                        clean_branch or "",
+                        clean_title,
+                        clean_summary,
+                        clean_status or "active",
+                        json.dumps(merged_meta),
+                        now,
+                        now,
+                    ),
                 )
                 created = True
             else:
@@ -613,6 +637,7 @@ class WorkflowStore:
                 new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
                 new_summary = redact_secrets(summary.strip())[:2000] if summary is not None else existing["summary"]
                 new_status = clean_status or existing["status"]
+                new_branch = clean_branch if (clean_branch is not None and clean_branch) else existing["git_branch"]
                 try:
                     existing_meta = json.loads(existing["metadata_json"])
                     if not isinstance(existing_meta, dict):
@@ -624,10 +649,10 @@ class WorkflowStore:
                 conn.execute(
                     """
                     UPDATE conversations
-                    SET title = ?, summary = ?, status = ?, metadata_json = ?, updated_at = ?
+                    SET git_branch = ?, title = ?, summary = ?, status = ?, metadata_json = ?, updated_at = ?
                     WHERE conversation_id = ?
                     """,
-                    (new_title, new_summary, new_status, json.dumps(existing_meta), now, clean_id),
+                    (new_branch, new_title, new_summary, new_status, json.dumps(existing_meta), now, clean_id),
                 )
                 created = False
             conn.commit()
@@ -648,6 +673,7 @@ class WorkflowStore:
         self,
         *,
         project_dir: str | None = None,
+        branch: str | None = None,
         status: str | None = None,
         query: str | None = None,
         limit: int = 20,
@@ -657,6 +683,9 @@ class WorkflowStore:
         if project_dir:
             clauses.append("project_dir = ?")
             params.append(os.path.realpath(project_dir))
+        if branch and branch.strip():
+            clauses.append("git_branch = ?")
+            params.append(branch.strip())
         if status and status.strip().lower() != "all":
             clean_status = status.strip().lower()
             if clean_status not in CONVERSATION_STATUSES:
@@ -737,6 +766,8 @@ class WorkflowStore:
         note: str | None = None,
         blocked_reason: str | None = None,
         order_index: int | None = None,
+        git_branch: str | None = None,
+        client_name: str | None = None,
     ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         cid = conversation_id.strip()[:128]
@@ -785,12 +816,14 @@ class WorkflowStore:
             ).fetchone()
             if conv_row is None:
                 auto_title = redact_secrets((title or "").strip())[:120] or cid
+                auto_branch = redact_secrets((git_branch or "").strip())[:255]
+                auto_meta = _sanitize_metadata({"client": client_name}) if client_name else {}
                 conn.execute(
                     """
-                    INSERT INTO conversations (conversation_id, project_dir, title, summary, status, metadata_json, created_at, updated_at)
-                    VALUES (?, ?, ?, '', 'active', '{}', ?, ?)
+                    INSERT INTO conversations (conversation_id, project_dir, git_branch, title, summary, status, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, '', 'active', ?, ?, ?)
                     """,
-                    (cid, norm_dir, auto_title, now, now),
+                    (cid, norm_dir, auto_branch, auto_title, json.dumps(auto_meta), now, now),
                 )
             elif str(conv_row["project_dir"]) != norm_dir:
                 raise ValueError(

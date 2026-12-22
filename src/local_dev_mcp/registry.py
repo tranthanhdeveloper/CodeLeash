@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .config import RootGuard, ServerConfig
@@ -21,6 +21,8 @@ class ToolContext:
     req_id: str | int | None = None
     on_progress: ProgressFn | None = None
     on_reload: Callable[..., dict[str, Any]] | None = None
+    client_name: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], dict[str, Any]]
