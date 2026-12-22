@@ -198,7 +198,8 @@ CREATE TABLE IF NOT EXISTS conversation_tasks (
     blocked_reason TEXT NOT NULL DEFAULT '',
     order_index INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_conversation
@@ -256,7 +257,14 @@ class WorkflowStore:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
         if "conversation_id" not in cols:
             conn.execute("ALTER TABLE workflows ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
-            conn.commit()
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_workflows_conversation
+                ON workflows (conversation_id, updated_at DESC)
+            """
+        )
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.commit()
         return conn
 
     def _format_workflow(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -379,6 +387,15 @@ class WorkflowStore:
         clean_conv_id = conversation_id.strip()[:128]
         conn = self._connect()
         try:
+            if clean_conv_id:
+                conv_row = conn.execute(
+                    "SELECT project_dir FROM conversations WHERE conversation_id = ?",
+                    (clean_conv_id,),
+                ).fetchone()
+                if conv_row is not None and str(conv_row["project_dir"]) != norm_dir:
+                    raise ValueError(
+                        f"Conversation '{clean_conv_id}' belongs to project '{conv_row['project_dir']}', not '{norm_dir}'."
+                    )
             conn.execute(
                 """
                 INSERT INTO workflows (workflow_id, project_dir, conversation_id, goal, template, status, current_index, max_retries, steps_json, created_at, updated_at)
@@ -589,6 +606,10 @@ class WorkflowStore:
                 )
                 created = True
             else:
+                if str(existing["project_dir"]) != norm_dir:
+                    raise ValueError(
+                        f"Conversation '{clean_id}' belongs to project '{existing['project_dir']}', not '{norm_dir}'."
+                    )
                 new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
                 new_summary = redact_secrets(summary.strip())[:2000] if summary is not None else existing["summary"]
                 new_status = clean_status or existing["status"]
@@ -740,8 +761,28 @@ class WorkflowStore:
 
         conn = self._connect()
         try:
-            # Ensure parent conversation exists so tasks are never orphaned
-            conv_row = conn.execute("SELECT conversation_id FROM conversations WHERE conversation_id = ?", (cid,)).fetchone()
+            # Validate existing task BEFORE auto-creating any parent conversation (prevents cross-conv/project hijacking)
+            existing = None
+            if clean_tid:
+                existing = conn.execute(
+                    "SELECT * FROM conversation_tasks WHERE task_id = ?",
+                    (clean_tid,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["conversation_id"]) != cid:
+                        raise ValueError(
+                            f"Task '{clean_tid}' belongs to conversation '{existing['conversation_id']}', not '{cid}'."
+                        )
+                    if str(existing["project_dir"]) != norm_dir:
+                        raise ValueError(
+                            f"Task '{clean_tid}' belongs to project '{existing['project_dir']}', not '{norm_dir}'."
+                        )
+
+            # Ensure parent conversation exists and matches project_dir
+            conv_row = conn.execute(
+                "SELECT conversation_id, project_dir FROM conversations WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
             if conv_row is None:
                 auto_title = redact_secrets((title or "").strip())[:120] or cid
                 conn.execute(
@@ -751,13 +792,10 @@ class WorkflowStore:
                     """,
                     (cid, norm_dir, auto_title, now, now),
                 )
-
-            existing = None
-            if clean_tid:
-                existing = conn.execute(
-                    "SELECT * FROM conversation_tasks WHERE task_id = ?",
-                    (clean_tid,),
-                ).fetchone()
+            elif str(conv_row["project_dir"]) != norm_dir:
+                raise ValueError(
+                    f"Conversation '{cid}' belongs to project '{conv_row['project_dir']}', not '{norm_dir}'."
+                )
 
             if existing is None:
                 tid = clean_tid or f"task_{int(now)}_{secrets.token_hex(4)}"

@@ -416,6 +416,71 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         self.assertEqual(listed["workflows"][0]["workflow_id"], "wf_legacy")
         self.assertEqual(listed["workflows"][0]["conversation_id"], "")
 
+    def test_cross_conversation_and_cross_project_guards(self) -> None:
+        other_proj = self.base / "other_proj"
+        other_proj.mkdir(parents=True, exist_ok=True)
+        cfg2 = ServerConfig(
+            allowed_roots=[str(self.root), str(other_proj)],
+            audit_log_path=self.state / "audit.jsonl",
+            agent_mode="off",
+        )
+        server2 = MCPServer(cfg2, self.registry, stdout=self.out)
+        try:
+            def call2(name: str, arguments: dict) -> dict:
+                self.out.seek(0)
+                self.out.truncate(0)
+                server2.handle_message(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+                    threaded=False,
+                )
+                return json.loads(self.out.getvalue().strip())["result"]
+
+            created = call2(
+                "task_upsert",
+                {
+                    "project_dir": str(self.root),
+                    "conversation_id": "conv_a",
+                    "title": "Task in A",
+                },
+            )["structuredContent"]
+            tid = created["task"]["task_id"]
+
+            # Wrong conversation_id must fail and MUST NOT create a ghost conversation 'conv_b'
+            bad_conv = call2(
+                "task_upsert",
+                {
+                    "project_dir": str(self.root),
+                    "conversation_id": "conv_b",
+                    "task_id": tid,
+                    "status": "done",
+                },
+            )
+            self.assertTrue(bad_conv.get("isError"))
+            self.assertIn("conv_a", bad_conv["content"][0]["text"])
+            ghost = call2("conversation_get", {"conversation_id": "conv_b"})["structuredContent"]
+            self.assertFalse(ghost["ok"])
+
+            # Wrong project_dir on conversation_upsert, task_upsert, and workflow_start must fail
+            bad_proj_conv = call2(
+                "conversation_upsert",
+                {"project_dir": str(other_proj), "conversation_id": "conv_a", "title": "Hijack"},
+            )
+            self.assertTrue(bad_proj_conv.get("isError"))
+
+            bad_proj_task = call2(
+                "task_upsert",
+                {"project_dir": str(other_proj), "conversation_id": "conv_a", "title": "Hijack task"},
+            )
+            self.assertTrue(bad_proj_task.get("isError"))
+
+            bad_proj_wf = call2(
+                "workflow_start",
+                {"project_dir": str(other_proj), "conversation_id": "conv_a", "goal": "Hijack wf"},
+            )
+            self.assertTrue(bad_proj_wf.get("isError"))
+        finally:
+            server2.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
