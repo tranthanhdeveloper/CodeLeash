@@ -49,16 +49,16 @@ CodeLeash/
 │   ├── feedback.py                 # Structured AI tool feedback store with secret redaction
 │   ├── jobs.py                     # Async background job manager (build/test runners)
 │   ├── services.py                 # Background dev-server manager with ring-buffer logs & healthcheck
-│   ├── resources.py                # 10 live MCP resources (dev://*, docker://*, xcode://*, github://*)
+│   ├── resources.py                # 11 live MCP resources (dev://*, docker://*, xcode://*, github://*)
 │   ├── prompts.py                  # 4 built-in MCP workflow prompts
-│   └── tools/                      # 14 modular tool packs (74 tools total)
+│   └── tools/                      # 14 modular tool packs (79 tools total)
 │       ├── workspace.py            # Roots, stack detection, overview, find/read/read_image/grep, run_verify
 │       ├── code_intel.py           # Outline, find_reusable, get_symbol_impact
 │       ├── compliance.py           # check_compliance, list_policies, init_policy
 │       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect/checkout/pull/commit/push
 │       ├── github.py               # 11 GitHub PR, Issue, Comment & CI tools via gh CLI
 │       ├── lessons.py              # record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
-│       ├── workflow.py             # workflow_start, workflow_advance, workflow_status
+│       ├── workflow.py             # workflow_*, conversation_*, task_* orchestration
 │       ├── jobs.py                 # job_start, job_status, job_cancel, job_list
 │       ├── feedback.py             # submit_tool_feedback, review_tool_feedback, update_feedback_status
 │       ├── reload.py               # reload_server
@@ -66,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (100 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (104 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -165,7 +165,7 @@ Or run directly from source:
 ./scripts/uninstall_agent.sh
 ```
 
-## Tool, Resource & Prompt Reference (74 Tools · 10 Resources · 4 Prompts)
+## Tool, Resource & Prompt Reference (79 Tools · 11 Resources · 4 Prompts)
 
 - **Workspace & Verification (8)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `read_image`, `grep_code`, `run_verify`
 - **Code Intelligence (3)**: `get_file_outline`, `find_reusable`, `get_symbol_impact`
@@ -173,7 +173,7 @@ Or run directly from source:
 - **Surgical Editor & Safe Git (8)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_push`
 - **GitHub Workflow (11)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
 - **Anti-Rot Bug Memory (3)**: `record_bug_lesson`, `search_bug_lessons`, `promote_lesson_to_policy`
-- **Agentic Workflows (3)**: `workflow_start`, `workflow_advance`, `workflow_status`
+- **Agentic Workflows, Conversations & Tasks (8)**: `workflow_start`, `workflow_advance`, `workflow_status`, `conversation_upsert`, `conversation_list`, `conversation_get`, `task_upsert`, `task_list`
 - **Async Background Jobs (4)**: `job_start`, `job_status`, `job_cancel`, `job_list`
 - **AI Tool Feedback (3)**: `submit_tool_feedback`, `review_tool_feedback`, `update_feedback_status`
 - **Hot Reload (1)**: `reload_server`

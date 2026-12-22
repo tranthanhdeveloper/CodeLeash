@@ -231,6 +231,191 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         self.assertEqual(done["status"], "done")
         self.assertNotIn("next_action", done)
 
+    def test_conversation_and_task_full_lifecycle(self) -> None:
+        conv_res = self._call(
+            "conversation_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "title": "Refactor auth flow",
+                "summary": "Splitting token refresh logic",
+                "metadata": {"branch": "feat/auth-refactor", "pr_number": 42},
+            },
+        )
+        self.assertTrue(conv_res["ok"])
+        self.assertTrue(conv_res["created"])
+        self.assertEqual(conv_res["conversation"]["conversation_id"], "conv_demo_1")
+
+        # Create two tasks
+        t1 = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "title": "Add refresh endpoint",
+                "status": "in_progress",
+                "priority": "high",
+                "note": "Started editing router",
+            },
+        )
+        self.assertTrue(t1["created"])
+        tid1 = t1["task"]["task_id"]
+
+        t2 = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "title": "Write unit tests",
+                "status": "pending",
+                "priority": "normal",
+            },
+        )
+        self.assertTrue(t2["created"])
+        tid2 = t2["task"]["task_id"]
+
+        # Update t1 status and append second note (history preserved)
+        t1_upd = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "task_id": tid1,
+                "status": "done",
+                "note": "Endpoint implemented and checked",
+            },
+        )
+        self.assertFalse(t1_upd["created"])
+        self.assertEqual(t1_upd["task"]["status"], "done")
+        self.assertEqual(len(t1_upd["task"]["notes"]), 2)
+        self.assertEqual(t1_upd["conversation_task_summary"]["progress"], "1/2")
+
+        # Block t2 with reason, then inspect via conversation_get and resource
+        self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "task_id": tid2,
+                "status": "blocked",
+                "blocked_reason": "Waiting on fixture key",
+            },
+        )
+
+        # Link a workflow to the same conversation
+        wf = self._call(
+            "workflow_start",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_demo_1",
+                "goal": "Verify auth refactor",
+                "template": "review",
+            },
+        )
+        self.assertEqual(wf["workflow"]["conversation_id"], "conv_demo_1")
+
+        # conversation_get returns tasks + linked workflow + counts
+        fetched = self._call("conversation_get", {"conversation_id": "conv_demo_1"})
+        self.assertTrue(fetched["ok"])
+        self.assertEqual(len(fetched["tasks"]), 2)
+        self.assertEqual(len(fetched["workflows"]), 1)
+        self.assertEqual(fetched["conversation"]["task_summary"]["by_status"]["blocked"], 1)
+        self.assertEqual(fetched["conversation"]["task_summary"]["by_status"]["done"], 1)
+
+        # task_list filtering
+        blocked_tasks = self._call("task_list", {"conversation_id": "conv_demo_1", "status": "blocked"})
+        self.assertEqual(blocked_tasks["count"], 1)
+        self.assertEqual(blocked_tasks["tasks"][0]["task_id"], tid2)
+
+        # workflow_status filtering by conversation_id
+        wfs = self._call("workflow_status", {"conversation_id": "conv_demo_1"})
+        self.assertEqual(wfs["count"], 1)
+
+        # conversation_list search + active resource
+        listed = self._call("conversation_list", {"project_dir": str(self.root), "query": "auth"})
+        self.assertEqual(listed["count"], 1)
+        res_active = self._read_resource("dev://conversations/active")
+        self.assertEqual(res_active["count"], 1)
+        self.assertEqual(res_active["conversations"][0]["conversation_id"], "conv_demo_1")
+
+        # Marking conversation completed removes it from active resource
+        self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_demo_1", "status": "completed"},
+        )
+        self.assertEqual(self._read_resource("dev://conversations/active")["count"], 0)
+
+    def test_task_upsert_auto_creates_conversation_and_redacts_secrets(self) -> None:
+        res = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_auto_sec",
+                "title": "Fix key ghp_1234567890abcdefghijklmnopqrstuvwx",
+                "note": "Checked token sk-abcdefghijklmnopqrstuvwxyz1234",
+            },
+        )
+        self.assertTrue(res["ok"])
+        self.assertNotIn("ghp_1234567890", res["task"]["title"])
+        self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz", res["task"]["notes"][0]["text"])
+        conv = self._call("conversation_get", {"conversation_id": "conv_auto_sec"})
+        self.assertTrue(conv["ok"])
+        self.assertEqual(conv["conversation"]["status"], "active")
+
+    def test_workflow_advance_reset_unblocks_circuit_breaker(self) -> None:
+        started = self._call(
+            "workflow_start",
+            {"project_dir": str(self.root), "goal": "Unblock test", "template": "bugfix", "max_retries": 1},
+        )
+        wf_id = started["workflow"]["workflow_id"]
+        tripped = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "failed", "error": "Boom"})
+        self.assertEqual(tripped["workflow"]["status"], "blocked")
+
+        reset = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "outcome": "reset", "note": "User fixed env"},
+        )
+        self.assertTrue(reset["ok"])
+        self.assertEqual(reset["workflow"]["status"], "active")
+        self.assertEqual(reset["workflow"]["current_step"]["attempts"], 0)
+        self.assertEqual(reset["workflow"]["next_action"]["action"], "execute_step")
+
+    def test_legacy_workflows_sqlite_migration_adds_conversation_id(self) -> None:
+        import sqlite3
+
+        wf_dir = self.state / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        db = wf_dir / "workflows.sqlite"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            """
+            CREATE TABLE workflows (
+                workflow_id TEXT PRIMARY KEY,
+                project_dir TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                template TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_index INTEGER NOT NULL,
+                max_retries INTEGER NOT NULL,
+                steps_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO workflows VALUES ('wf_legacy', ?, 'Old goal', 'review', 'active', 0, 3, '[]', 1.0, 1.0)",
+            (str(self.root),),
+        )
+        conn.commit()
+        conn.close()
+
+        listed = self._call("workflow_status", {"project_dir": str(self.root)})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["workflows"][0]["workflow_id"], "wf_legacy")
+        self.assertEqual(listed["workflows"][0]["conversation_id"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

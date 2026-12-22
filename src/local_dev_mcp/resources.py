@@ -54,6 +54,12 @@ def _res_workflows_active(ctx: ToolContext) -> dict[str, Any]:
     return WorkflowStore(state_dir=ctx.config.audit_log_path.parent).status(include_completed=False, limit=20)
 
 
+def _res_conversations_active(ctx: ToolContext) -> dict[str, Any]:
+    from .workflow import WorkflowStore
+
+    return WorkflowStore(state_dir=ctx.config.audit_log_path.parent).list_conversations(status="active", limit=20)
+
+
 def _res_quality_status(ctx: ToolContext) -> dict[str, Any]:
     from .quality_gate import QualityGateStore
 
@@ -115,6 +121,12 @@ def register_all_resources(registry: Registry) -> None:
         name="Active Agentic Workflows",
         description="Currently active or paused multi-step coding workflows with next_action state.",
         handler=_res_workflows_active,
+    )
+    registry.register_resource(
+        uri="dev://conversations/active",
+        name="Active AI Conversations",
+        description="Active AI conversations with task count breakdowns by status.",
+        handler=_res_conversations_active,
     )
     registry.register_resource(
         uri="dev://quality/status",

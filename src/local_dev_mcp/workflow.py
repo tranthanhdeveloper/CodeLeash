@@ -151,10 +151,17 @@ def build_next_action(
     return out
 
 
+CONVERSATION_STATUSES = ("active", "paused", "completed", "archived")
+TASK_STATUSES = ("pending", "in_progress", "blocked", "done", "skipped", "failed", "cancelled")
+TASK_PRIORITIES = ("low", "normal", "high", "urgent")
+_MAX_TASK_NOTES = 50
+
+
 _WORKFLOW_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS workflows (
     workflow_id TEXT PRIMARY KEY,
     project_dir TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
     goal TEXT NOT NULL,
     template TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -164,11 +171,79 @@ CREATE TABLE IF NOT EXISTS workflows (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    project_dir TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversations_project_status
+    ON conversations (project_dir, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_tasks (
+    task_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    blocked_reason TEXT NOT NULL DEFAULT '',
+    order_index INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_conversation
+    ON conversation_tasks (conversation_id, order_index ASC, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_status
+    ON conversation_tasks (project_dir, status, updated_at DESC);
 """
 
 
+def _sanitize_metadata(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for k, v in list(raw.items())[:30]:
+        key = str(k).strip()[:64]
+        if not key:
+            continue
+        if isinstance(v, str):
+            cleaned[key] = redact_secrets(v.strip())[:300]
+        elif isinstance(v, (int, float, bool)) or v is None:
+            cleaned[key] = v
+        elif isinstance(v, list):
+            cleaned[key] = [redact_secrets(str(x))[:120] for x in v[:20]]
+        else:
+            cleaned[key] = redact_secrets(str(v))[:200]
+    return cleaned
+
+
+def _summarize_task_counts(statuses: list[str]) -> dict[str, Any]:
+    counts: dict[str, int] = {s: 0 for s in TASK_STATUSES}
+    for st in statuses:
+        counts[st] = counts.get(st, 0) + 1
+    total = len(statuses)
+    completed = counts.get("done", 0) + counts.get("skipped", 0)
+    return {
+        "total": total,
+        "completed": completed,
+        "progress": f"{completed}/{total}",
+        "by_status": counts,
+    }
+
+
 class WorkflowStore:
-    """SQLite-backed persistent agentic workflow engine with circuit breaker."""
+    """SQLite-backed persistent agentic workflow, conversation, and task engine."""
 
     def __init__(self, state_dir: Path | None = None) -> None:
         base = (state_dir / "workflows") if state_dir is not None else DEFAULT_WORKFLOW_DIR
@@ -176,7 +251,13 @@ class WorkflowStore:
         self.db_path = base / "workflows.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
-        return open_sqlite_wal(self.db_path, _WORKFLOW_SCHEMA_SQL)
+        conn = open_sqlite_wal(self.db_path, _WORKFLOW_SCHEMA_SQL)
+        # Safe in-place migration for legacy workflows.sqlite missing conversation_id
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
+        if "conversation_id" not in cols:
+            conn.execute("ALTER TABLE workflows ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+            conn.commit()
+        return conn
 
     def _format_workflow(self, row: sqlite3.Row) -> dict[str, Any]:
         steps: list[dict[str, Any]] = json.loads(row["steps_json"])
@@ -226,9 +307,11 @@ class WorkflowStore:
                     reason=current_step.get("instruction") or f"Execute step '{current_step['id']}'.",
                 )
 
+        row_keys = set(row.keys())
         return {
             "workflow_id": row["workflow_id"],
             "project_dir": row["project_dir"],
+            "conversation_id": row["conversation_id"] if "conversation_id" in row_keys else "",
             "goal": row["goal"],
             "template": row["template"],
             "status": status,
@@ -248,6 +331,7 @@ class WorkflowStore:
         template: str = "implement",
         max_retries: int = 3,
         custom_steps: list[dict[str, Any]] | None = None,
+        conversation_id: str = "",
     ) -> dict[str, Any]:
         clean_goal = redact_secrets(goal.strip())
         if not clean_goal:
@@ -292,14 +376,15 @@ class WorkflowStore:
         wf_id = f"wf_{int(time.time())}_{secrets.token_hex(4)}"
         now = time.time()
         norm_dir = os.path.realpath(project_dir)
+        clean_conv_id = conversation_id.strip()[:128]
         conn = self._connect()
         try:
             conn.execute(
                 """
-                INSERT INTO workflows (workflow_id, project_dir, goal, template, status, current_index, max_retries, steps_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)
+                INSERT INTO workflows (workflow_id, project_dir, conversation_id, goal, template, status, current_index, max_retries, steps_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)
                 """,
-                (wf_id, norm_dir, clean_goal, tpl_name, retries, json.dumps(steps), now, now),
+                (wf_id, norm_dir, clean_conv_id, clean_goal, tpl_name, retries, json.dumps(steps), now, now),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (wf_id,)).fetchone()
@@ -317,8 +402,8 @@ class WorkflowStore:
         step_id: str | None = None,
     ) -> dict[str, Any]:
         clean_outcome = outcome.strip().lower()
-        if clean_outcome not in {"done", "failed", "skipped"}:
-            raise ValueError("outcome must be one of: 'done', 'failed', 'skipped'.")
+        if clean_outcome not in {"done", "failed", "skipped", "reset"}:
+            raise ValueError("outcome must be one of: 'done', 'failed', 'skipped', 'reset'.")
 
         conn = self._connect()
         try:
@@ -350,6 +435,13 @@ class WorkflowStore:
                 cur["note"] = clean_note
                 idx += 1
                 status = "completed" if idx >= len(steps) else "active"
+            elif clean_outcome == "reset":
+                cur["attempts"] = 0
+                cur["last_error"] = ""
+                cur["status"] = "pending"
+                if clean_note:
+                    cur["note"] = clean_note
+                status = "active"
             else:
                 cur["attempts"] = int(cur.get("attempts", 0)) + 1
                 cur["last_error"] = clean_err or clean_note or "Step failed."
@@ -376,6 +468,7 @@ class WorkflowStore:
         *,
         workflow_id: str | None = None,
         project_dir: str | None = None,
+        conversation_id: str | None = None,
         include_completed: bool = False,
         limit: int = 10,
     ) -> dict[str, Any]:
@@ -392,6 +485,9 @@ class WorkflowStore:
             if project_dir:
                 clauses.append("project_dir = ?")
                 params.append(os.path.realpath(project_dir))
+            if conversation_id:
+                clauses.append("conversation_id = ?")
+                params.append(conversation_id.strip())
             if not include_completed:
                 clauses.append("status != 'completed'")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -405,4 +501,399 @@ class WorkflowStore:
             "ok": True,
             "count": len(rows),
             "workflows": [self._format_workflow(r) for r in rows],
+        }
+
+    # --- Conversation & Task Tracking ---
+
+    def _format_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            notes = json.loads(row["notes_json"])
+            if not isinstance(notes, list):
+                notes = []
+        except (json.JSONDecodeError, TypeError, ValueError):
+            notes = []
+        return {
+            "task_id": row["task_id"],
+            "conversation_id": row["conversation_id"],
+            "project_dir": row["project_dir"],
+            "title": row["title"],
+            "description": row["description"],
+            "status": row["status"],
+            "priority": row["priority"],
+            "blocked_reason": row["blocked_reason"],
+            "order_index": int(row["order_index"]),
+            "notes": notes,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _format_conversation(self, row: sqlite3.Row, task_statuses: list[str] | None = None) -> dict[str, Any]:
+        try:
+            metadata = json.loads(row["metadata_json"])
+            if not isinstance(metadata, dict):
+                metadata = {}
+        except (json.JSONDecodeError, TypeError, ValueError):
+            metadata = {}
+        out: dict[str, Any] = {
+            "conversation_id": row["conversation_id"],
+            "project_dir": row["project_dir"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "status": row["status"],
+            "metadata": metadata,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if task_statuses is not None:
+            out["task_summary"] = _summarize_task_counts(task_statuses)
+        return out
+
+    def upsert_conversation(
+        self,
+        *,
+        project_dir: str,
+        conversation_id: str | None = None,
+        title: str | None = None,
+        summary: str | None = None,
+        status: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        norm_dir = os.path.realpath(project_dir)
+        now = time.time()
+        clean_id = (conversation_id or "").strip()[:128] or f"conv_{int(now)}_{secrets.token_hex(4)}"
+
+        clean_status: str | None = None
+        if status is not None and status.strip():
+            clean_status = status.strip().lower()
+            if clean_status not in CONVERSATION_STATUSES:
+                raise ValueError(f"status must be one of: {', '.join(CONVERSATION_STATUSES)}.")
+
+        conn = self._connect()
+        try:
+            existing = conn.execute(
+                "SELECT * FROM conversations WHERE conversation_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if existing is None:
+                clean_title = redact_secrets((title or "").strip())[:200]
+                if not clean_title:
+                    raise ValueError("Missing required parameter: title (for new conversation).")
+                clean_summary = redact_secrets((summary or "").strip())[:2000]
+                merged_meta = _sanitize_metadata(metadata)
+                conn.execute(
+                    """
+                    INSERT INTO conversations (conversation_id, project_dir, title, summary, status, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_id, norm_dir, clean_title, clean_summary, clean_status or "active", json.dumps(merged_meta), now, now),
+                )
+                created = True
+            else:
+                new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
+                new_summary = redact_secrets(summary.strip())[:2000] if summary is not None else existing["summary"]
+                new_status = clean_status or existing["status"]
+                try:
+                    existing_meta = json.loads(existing["metadata_json"])
+                    if not isinstance(existing_meta, dict):
+                        existing_meta = {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    existing_meta = {}
+                if metadata is not None:
+                    existing_meta.update(_sanitize_metadata(metadata))
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET title = ?, summary = ?, status = ?, metadata_json = ?, updated_at = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (new_title, new_summary, new_status, json.dumps(existing_meta), now, clean_id),
+                )
+                created = False
+            conn.commit()
+            row = conn.execute("SELECT * FROM conversations WHERE conversation_id = ?", (clean_id,)).fetchone()
+            st_rows = conn.execute(
+                "SELECT status FROM conversation_tasks WHERE conversation_id = ?",
+                (clean_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "created": created,
+            "conversation": self._format_conversation(row, [str(r["status"]) for r in st_rows]),
+        }
+
+    def list_conversations(
+        self,
+        *,
+        project_dir: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_dir:
+            clauses.append("project_dir = ?")
+            params.append(os.path.realpath(project_dir))
+        if status and status.strip().lower() != "all":
+            clean_status = status.strip().lower()
+            if clean_status not in CONVERSATION_STATUSES:
+                raise ValueError(f"status must be one of: all, {', '.join(CONVERSATION_STATUSES)}.")
+            clauses.append("status = ?")
+            params.append(clean_status)
+        if query and query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(title LIKE ? OR summary LIKE ? OR conversation_id LIKE ?)")
+            params.extend([like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(int(limit), 50))
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM conversations {where} ORDER BY updated_at DESC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+            conv_ids = [str(r["conversation_id"]) for r in rows]
+            statuses_by_conv: dict[str, list[str]] = {cid: [] for cid in conv_ids}
+            if conv_ids:
+                placeholders = ",".join("?" for _ in conv_ids)
+                t_rows = conn.execute(
+                    f"SELECT conversation_id, status FROM conversation_tasks WHERE conversation_id IN ({placeholders})",
+                    tuple(conv_ids),
+                ).fetchall()
+                for tr in t_rows:
+                    statuses_by_conv.setdefault(str(tr["conversation_id"]), []).append(str(tr["status"]))
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "count": len(rows),
+            "conversations": [
+                self._format_conversation(r, statuses_by_conv.get(str(r["conversation_id"]), []))
+                for r in rows
+            ],
+        }
+
+    def get_conversation(self, *, conversation_id: str) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if not cid:
+            raise ValueError("Missing required parameter: conversation_id.")
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM conversations WHERE conversation_id = ?", (cid,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"Conversation not found: {cid}"}
+            task_rows = conn.execute(
+                "SELECT * FROM conversation_tasks WHERE conversation_id = ? ORDER BY order_index ASC, created_at ASC",
+                (cid,),
+            ).fetchall()
+            wf_rows = conn.execute(
+                "SELECT * FROM workflows WHERE conversation_id = ? ORDER BY updated_at DESC LIMIT 20",
+                (cid,),
+            ).fetchall()
+        finally:
+            conn.close()
+        tasks = [self._format_task(r) for r in task_rows]
+        return {
+            "ok": True,
+            "conversation": self._format_conversation(row, [t["status"] for t in tasks]),
+            "tasks": tasks,
+            "workflows": [self._format_workflow(w) for w in wf_rows],
+        }
+
+    def upsert_task(
+        self,
+        *,
+        project_dir: str,
+        conversation_id: str,
+        task_id: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+        priority: str | None = None,
+        note: str | None = None,
+        blocked_reason: str | None = None,
+        order_index: int | None = None,
+    ) -> dict[str, Any]:
+        norm_dir = os.path.realpath(project_dir)
+        cid = conversation_id.strip()[:128]
+        if not cid:
+            raise ValueError("Missing required parameter: conversation_id.")
+        clean_tid = (task_id or "").strip()[:128]
+        now = time.time()
+
+        clean_status: str | None = None
+        if status is not None and status.strip():
+            clean_status = status.strip().lower()
+            if clean_status not in TASK_STATUSES:
+                raise ValueError(f"status must be one of: {', '.join(TASK_STATUSES)}.")
+
+        clean_priority: str | None = None
+        if priority is not None and priority.strip():
+            clean_priority = priority.strip().lower()
+            if clean_priority not in TASK_PRIORITIES:
+                raise ValueError(f"priority must be one of: {', '.join(TASK_PRIORITIES)}.")
+
+        clean_note = redact_secrets((note or "").strip())[:500] if note else ""
+
+        conn = self._connect()
+        try:
+            # Ensure parent conversation exists so tasks are never orphaned
+            conv_row = conn.execute("SELECT conversation_id FROM conversations WHERE conversation_id = ?", (cid,)).fetchone()
+            if conv_row is None:
+                auto_title = redact_secrets((title or "").strip())[:120] or cid
+                conn.execute(
+                    """
+                    INSERT INTO conversations (conversation_id, project_dir, title, summary, status, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, '', 'active', '{}', ?, ?)
+                    """,
+                    (cid, norm_dir, auto_title, now, now),
+                )
+
+            existing = None
+            if clean_tid:
+                existing = conn.execute(
+                    "SELECT * FROM conversation_tasks WHERE task_id = ?",
+                    (clean_tid,),
+                ).fetchone()
+
+            if existing is None:
+                tid = clean_tid or f"task_{int(now)}_{secrets.token_hex(4)}"
+                clean_title = redact_secrets((title or "").strip())[:200]
+                if not clean_title:
+                    raise ValueError("Missing required parameter: title (for new task).")
+                clean_desc = redact_secrets((description or "").strip())[:1500]
+                clean_blocked = redact_secrets((blocked_reason or "").strip())[:500]
+                if order_index is None:
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(order_index), -1) FROM conversation_tasks WHERE conversation_id = ?",
+                        (cid,),
+                    ).fetchone()
+                    idx_val = int(max_row[0]) + 1 if max_row else 0
+                else:
+                    idx_val = int(order_index)
+                notes = [{"at": now, "status": clean_status or "pending", "text": clean_note}] if clean_note else []
+                conn.execute(
+                    """
+                    INSERT INTO conversation_tasks
+                        (task_id, conversation_id, project_dir, title, description, status, priority, notes_json, blocked_reason, order_index, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        cid,
+                        norm_dir,
+                        clean_title,
+                        clean_desc,
+                        clean_status or "pending",
+                        clean_priority or "normal",
+                        json.dumps(notes),
+                        clean_blocked,
+                        idx_val,
+                        now,
+                        now,
+                    ),
+                )
+                created = True
+            else:
+                tid = str(existing["task_id"])
+                new_status = clean_status or str(existing["status"])
+                new_priority = clean_priority or str(existing["priority"])
+                new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
+                new_desc = redact_secrets(description.strip())[:1500] if description is not None else existing["description"]
+                new_order = int(order_index) if order_index is not None else int(existing["order_index"])
+                if blocked_reason is not None:
+                    new_blocked = redact_secrets(blocked_reason.strip())[:500]
+                elif new_status in {"done", "skipped", "in_progress", "cancelled"}:
+                    new_blocked = ""
+                else:
+                    new_blocked = existing["blocked_reason"]
+                try:
+                    notes = json.loads(existing["notes_json"])
+                    if not isinstance(notes, list):
+                        notes = []
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    notes = []
+                if clean_note:
+                    notes.append({"at": now, "status": new_status, "text": clean_note})
+                    notes = notes[-_MAX_TASK_NOTES:]
+                conn.execute(
+                    """
+                    UPDATE conversation_tasks
+                    SET title = ?, description = ?, status = ?, priority = ?, notes_json = ?, blocked_reason = ?, order_index = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (new_title, new_desc, new_status, new_priority, json.dumps(notes), new_blocked, new_order, now, tid),
+                )
+                created = False
+
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (now, cid))
+            conn.commit()
+            t_row = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+            st_rows = conn.execute(
+                "SELECT status FROM conversation_tasks WHERE conversation_id = ?",
+                (cid,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "created": created,
+            "task": self._format_task(t_row),
+            "conversation_task_summary": _summarize_task_counts([str(r["status"]) for r in st_rows]),
+        }
+
+    def list_tasks(
+        self,
+        *,
+        conversation_id: str | None = None,
+        project_dir: str | None = None,
+        status: str | None = None,
+        priority: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if conversation_id and conversation_id.strip():
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id.strip())
+        if project_dir:
+            clauses.append("project_dir = ?")
+            params.append(os.path.realpath(project_dir))
+        if status and status.strip().lower() != "all":
+            clean_status = status.strip().lower()
+            if clean_status not in TASK_STATUSES:
+                raise ValueError(f"status must be one of: all, {', '.join(TASK_STATUSES)}.")
+            clauses.append("status = ?")
+            params.append(clean_status)
+        if priority and priority.strip().lower() != "all":
+            clean_priority = priority.strip().lower()
+            if clean_priority not in TASK_PRIORITIES:
+                raise ValueError(f"priority must be one of: all, {', '.join(TASK_PRIORITIES)}.")
+            clauses.append("priority = ?")
+            params.append(clean_priority)
+        if query and query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(title LIKE ? OR description LIKE ? OR notes_json LIKE ?)")
+            params.extend([like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(int(limit), 100))
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM conversation_tasks {where} ORDER BY order_index ASC, updated_at DESC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+        finally:
+            conn.close()
+        tasks = [self._format_task(r) for r in rows]
+        return {
+            "ok": True,
+            "count": len(tasks),
+            "task_summary": _summarize_task_counts([t["status"] for t in tasks]),
+            "tasks": tasks,
         }
