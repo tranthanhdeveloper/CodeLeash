@@ -333,6 +333,107 @@ def run_smoke_test(cfg: ServerConfig, cwd_hint: Optional[str] = None) -> int:
     return 0
 
 
+def _read_tail_lines(path: Path, limit: int) -> list[str]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-limit:] if limit > 0 else []
+    except OSError:
+        return []
+
+
+def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
+    """Diagnose recent MCP disconnects by inspecting LaunchAgent health, server.log, and crash.log."""
+    state_dir = cfg.audit_log_path.parent
+    server_log = state_dir / "server.log"
+    crash_log = state_dir / "crash.log"
+
+    agent_health = check_agent_health(cfg, timeout_sec=1.5)
+    agent_ok = bool(agent_health.get("reachable") and agent_health.get("ok"))
+    agent_version = str(agent_health.get("version") or "")
+    version_mismatch = bool(agent_ok and agent_version and agent_version != __version__)
+
+    server_all = _read_tail_lines(server_log, 400)
+    crash_tail = _read_tail_lines(crash_log, max(1, int(tail_lines)))
+    server_tail = server_all[-max(1, int(tail_lines)) :] if server_all else []
+
+    counts = {
+        "starts": sum(1 for ln in server_all if " started |" in ln),
+        "clean_eofs": sum(1 for ln in server_all if "stdin reached EOF" in ln),
+        "signals": sum(1 for ln in server_all if "Received signal " in ln),
+        "broken_pipes": sum(1 for ln in server_all if "stdout write failed" in ln),
+        "fatal_errors": sum(
+            1 for ln in server_all if ("Fatal error in serve_forever" in ln or "Unhandled error in handle_message" in ln)
+        ),
+        "tool_exceptions": sum(1 for ln in server_all if " raised " in ln and "Tool '" in ln),
+        "crash_log_lines": len(crash_tail),
+    }
+
+    has_crash = any(ln.strip() for ln in crash_tail)
+    exit_code = 0
+    if has_crash:
+        likely_source = "server_crash"
+        verdict = "Fatal native crash recorded in crash.log (faulthandler)."
+        recommendation = "Inspect crash_log_tail and report the stack trace; re-run ./scripts/install_mac.sh."
+        exit_code = 1
+    elif counts["fatal_errors"] > 0:
+        likely_source = "server_exception"
+        verdict = "Unhandled exception recorded in server.log."
+        recommendation = "Inspect server_log_tail for the traceback and fix the handler."
+        exit_code = 1
+    elif cfg.agent_mode != "off" and not agent_ok:
+        likely_source = "launch_agent_down"
+        verdict = "LaunchAgent daemon is unreachable."
+        recommendation = "Run ./scripts/install_mac.sh to restart com.localdevmcp.agent."
+        exit_code = 1
+    elif version_mismatch:
+        likely_source = "stale_daemon"
+        verdict = f"LaunchAgent is running v{agent_version} while CLI is v{__version__}."
+        recommendation = "Run ./scripts/install_mac.sh and open a new MCP chat so both daemon and stdio run the latest version."
+    elif counts["clean_eofs"] > 0 or counts["signals"] > 0 or counts["broken_pipes"] > 0:
+        likely_source = "client_or_bridge_disconnect"
+        verdict = (
+            "CodeLeash exited cleanly on client EOF/signal/broken pipe with zero server crashes — "
+            "disconnect likely originated in the MCP client app, sleep/App Nap, or network bridge."
+        )
+        recommendation = "Mention @CodeLeash again or start a fresh chat; use job_start/job_status for >15s commands."
+    elif counts["starts"] > 0:
+        likely_source = "healthy_active"
+        verdict = "Server started cleanly with no recorded disconnects or crashes."
+        recommendation = "No action needed."
+    else:
+        likely_source = "no_logs_yet"
+        verdict = "No server.log or crash.log entries found yet."
+        recommendation = "Ensure you ran ./scripts/install_mac.sh and opened a new MCP chat on v4.2.1+."
+
+    report = {
+        "ok": exit_code == 0,
+        "cli_version": __version__,
+        "likely_source": likely_source,
+        "verdict": verdict,
+        "recommendation": recommendation,
+        "agent": {
+            "mode": cfg.agent_mode,
+            "reachable": agent_ok,
+            "version": agent_version or None,
+            "version_mismatch": version_mismatch,
+            "url": cfg.agent_url,
+        },
+        "counts": counts,
+        "logs": {
+            "server_log_path": str(server_log),
+            "server_log_exists": server_log.is_file(),
+            "crash_log_path": str(crash_log),
+            "crash_log_exists": crash_log.is_file(),
+            "server_log_tail": server_tail,
+            "crash_log_tail": crash_tail,
+        },
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return exit_code
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="local-dev-mcp",
@@ -347,6 +448,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--agent-status", action="store_true", help="Check LaunchAgent health and exit")
     parser.add_argument("--init-token", action="store_true", help="Ensure agent.token exists (0600) and exit")
     parser.add_argument("--check", action="store_true", help="Print environment/config/agent diagnostics and exit")
+    parser.add_argument("--diagnose", action="store_true", help="Diagnose recent disconnects using server.log, crash.log, and LaunchAgent health")
+    parser.add_argument("--tail", type=int, default=25, help="Tail line count for --diagnose (default: 25)")
     parser.add_argument("--smoke-test", action="store_true", help="Run live LaunchAgent cross-process async job smoke test and exit")
     parser.add_argument("--cwd", help="Preferred working directory for --smoke-test")
     parser.add_argument("--init-config", action="store_true", help="Generate default config.json and exit")
@@ -387,6 +490,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return serve_agent(cfg)
     if args.check:
         return _cmd_check(args.config, args.roots)
+    if args.diagnose:
+        return run_diagnose(cfg, tail_lines=args.tail)
     if args.smoke_test:
         return run_smoke_test(cfg, cwd_hint=args.cwd)
 

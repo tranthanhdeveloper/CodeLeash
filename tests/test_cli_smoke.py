@@ -245,5 +245,89 @@ class TestCliRootManagement(unittest.TestCase):
             self.assertFalse(json.loads(err.getvalue())["ok"])
 
 
+class TestCliDiagnose(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir()
+        self.cfg_path = self.root / "config.json"
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "allowed_roots": [str(self.root)],
+                    "audit_log_path": str(self.state_dir / "audit.jsonl"),
+                    "agent_mode": "auto",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_diagnose_classifies_clean_client_eof_as_client_bridge(self) -> None:
+        from local_dev_mcp import __version__
+
+        (self.state_dir / "server.log").write_text(
+            "[2026-12-22T10:00:00Z] [pid=100] v4.2.1 started | roots=[]\n"
+            "[2026-12-22T10:05:00Z] [pid=100] stdin reached EOF; shutting down cleanly.\n",
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with mock.patch(
+            "local_dev_mcp.cli.check_agent_health",
+            return_value={"reachable": True, "ok": True, "version": __version__},
+        ), contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--diagnose", "--tail", "10"])
+
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["likely_source"], "client_or_bridge_disconnect")
+        self.assertEqual(res["counts"]["clean_eofs"], 1)
+
+    def test_diagnose_classifies_crash_log_as_server_crash(self) -> None:
+        from local_dev_mcp import __version__
+
+        (self.state_dir / "crash.log").write_text(
+            "Fatal Python error: Segmentation fault\nCurrent thread 0x0001:\n",
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with mock.patch(
+            "local_dev_mcp.cli.check_agent_health",
+            return_value={"reachable": True, "ok": True, "version": __version__},
+        ), contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--diagnose"])
+
+        self.assertEqual(rc, 1)
+        res = json.loads(out.getvalue())
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["likely_source"], "server_crash")
+        self.assertEqual(res["counts"]["crash_log_lines"], 2)
+
+    def test_diagnose_flags_unreachable_launch_agent_and_version_mismatch(self) -> None:
+        out = io.StringIO()
+        with mock.patch(
+            "local_dev_mcp.cli.check_agent_health",
+            return_value={"reachable": False, "error": "Connection refused"},
+        ), contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--diagnose"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out.getvalue())["likely_source"], "launch_agent_down")
+
+        out2 = io.StringIO()
+        with mock.patch(
+            "local_dev_mcp.cli.check_agent_health",
+            return_value={"reachable": True, "ok": True, "version": "4.1.0"},
+        ), contextlib.redirect_stdout(out2):
+            rc2 = main(["--config", str(self.cfg_path), "--diagnose"])
+        self.assertEqual(rc2, 0)
+        res2 = json.loads(out2.getvalue())
+        self.assertEqual(res2["likely_source"], "stale_daemon")
+        self.assertTrue(res2["agent"]["version_mismatch"])
+
+
 if __name__ == "__main__":
     unittest.main()

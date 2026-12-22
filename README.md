@@ -32,7 +32,7 @@ CodeLeash/
 │   ├── uninstall_agent.sh          # Cleanly stops and removes com.localdevmcp.agent
 │   └── benchmark.py                # Reproducible performance & accuracy benchmark suite
 ├── src/local_dev_mcp/
-│   ├── cli.py                      # CLI (--check, --smoke-test, --add-root/--remove-root/--list-roots, --agent, --watch)
+│   ├── cli.py                      # CLI (--check, --diagnose, --smoke-test, --add-root/--remove-root/--list-roots, --agent, --watch)
 │   ├── config.py                   # Fail-closed RootGuard, symlink check, secret redaction
 │   ├── protocol.py                 # MCP JSON-RPC 2.0 stdio (2025-11-25..2024-11-05) + native image blocks
 │   ├── registry.py                 # Declarative tool, resource, and prompt registry
@@ -66,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (92 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (95 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -126,6 +126,7 @@ Verify environment, LaunchAgent health, detected binaries (`git`, `gh`, `xcodebu
 ```bash
 ~/.local/bin/local-dev-mcp --check
 ~/.local/bin/local-dev-mcp --smoke-test
+~/.local/bin/local-dev-mcp --diagnose
 ```
 
 ### 3. Register in Cursor / Claude Desktop / Gemini CLI
