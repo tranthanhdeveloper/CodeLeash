@@ -13,7 +13,7 @@ It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**,
 
 - **GitHub Workflow Toolset (v4.1)**: 11 `gh` CLI-powered tools (`github_pr_*`, `github_issue_*`, `github_ci_status`, `github_repo_info`, `github_auth_status`) + `github://prs/open` resource. Enforces Stateful Quality Gate and protected-branch blocks on `github_pr_create`, strips lockfile noise from `github_pr_diff`, and parses failed Actions logs through `failure_parser.py` + Déjà Vu bug memory.
 - **Atomic Single & Multi-File Patching**: `apply_patch` and `apply_batch_patch` (up to 30 files) validate edits in memory, save a single checkpoint, run the cross-file **Atomic Compliance Gate** (syntax, banned calls/imports, architecture boundaries, duplicate detection), and automatically roll back on any error-level violation.
-- **Stateful Quality Gate**: `check_compliance`, `run_verify`, and `job_status` automatically stamp a deterministic workspace fingerprint (filtering build/cache noise like `__pycache__` and `.DS_Store`) in SQLite WAL. `git_push` blocks pushing unverified or stale workspaces by default, while hard-blocking protected branches (`main`/`master`), `--force`, and `--no-verify`.
+- **Stateful Quality Gate**: `check_compliance`, `run_verify`, and `job_status` automatically stamp a deterministic workspace fingerprint (filtering build/cache noise like `__pycache__` and `.DS_Store`) in SQLite WAL. `git_push` blocks pushing unverified or stale workspaces and branches whose GitHub PR is already `MERGED` (unless explicitly overridden), while hard-blocking protected branches (`main`/`master`), `--force`, and `--no-verify`.
 - **Evidence-Based Anti-Rot Bug Memory (v4.0)**: `record_bug_lesson`, `search_bug_lessons`, and `promote_lesson_to_policy` store anchored bug lessons with mandatory `instead_do` alternatives and automatic 60-day TTL / deleted-file staleness pruning. `read_file` injects targeted `past_bug_warnings`, `run_verify`/`job_status` detect Déjà Vu error matches, `apply_patch`/`apply_batch_patch` guard regression tests against deleted tests or weakened assertions, and regex promotion enforces a **Two-Sided Rule Gate** (`bad_example` must match, `good_example` must not).
 - **Incremental Code Intelligence**: SQLite Schema v2 (`FTS5` + inverted shingle index + named import graph) powers sub-millisecond `find_duplicates`, `find_reusable`, `get_file_outline`, and `get_symbol_impact`.
 - **Structured Multi-Runner Failure Parser**: Extracts structured `file:line` failures from `pytest`, `unittest`, `ruff`, `mypy`, `tsc`, `jest`/`vitest`, `xcodebuild`/`xctest`, `go test`, and `cargo` logs.
@@ -66,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (95 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (100 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -75,7 +75,7 @@ CodeLeash/
 - **No Shell Injection**: All commands execute with `shell=False` and validated argument arrays.
 - **Authenticated LaunchAgent**: Localhost HTTP daemon secured by a `0600` 256-bit bearer token and strict binary allowlist so Xcode, CoreSimulatorService, Docker, and Git run cleanly outside Seatbelt sandboxes.
 - **Secret Protection**: Redacts tokens/keys (`sk-...`, `ghp_...`, `AIza...`, `Bearer ...`, `PASSWORD=...`, etc.) in stdout, stderr, logs, feedback, and file reads; blocks reading `.env*` and private key files by default; `docker_inspect` exposes only env variable **names**, never values.
-- **Destructive Action Guards**: `docker_compose_down` blocks `volumes: true` unless explicitly enabled; `git_push` hard-blocks `main`/`master`, `--force`, `--no-verify`, `--delete`, `--mirror`, raw URLs, and unverified workspaces; `git_checkout`/`git_pull`/`git_commit` enforce clean/ff-only defaults and block destructive flags; `--add-root` rejects overly broad roots (`/`, `/System`, `$HOME`).
+- **Destructive Action Guards**: `docker_compose_down` blocks `volumes: true` unless explicitly enabled; `git_push` hard-blocks `main`/`master`, `--force`, `--no-verify`, `--delete`, `--mirror`, raw URLs, unverified workspaces, and branches with already-`MERGED` GitHub PRs; `git_checkout`/`git_pull`/`git_commit` enforce clean/ff-only defaults and block destructive flags; `--add-root` rejects overly broad roots (`/`, `/System`, `$HOME`).
 - **Per-Directory Build Lock & Process-Group Cleanup**: Prevents Xcode `build.db` collisions, supports `notifications/cancelled` with `os.killpg`, and auto-stops background services on exit.
 - **Audit Trail**: Every executed command and mutation is logged as JSONL to `~/.local/state/local-dev-mcp/audit.jsonl`.
 

@@ -716,6 +716,95 @@ def _handle_git_inspect(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     return out
 
 
+def _is_local_git_remote_url(url: str) -> bool:
+    u = url.strip()
+    if not u:
+        return True
+    if u.startswith(("/", "./", "../", "file://")):
+        return True
+    if os.path.exists(u):
+        return True
+    return False
+
+
+def _check_merged_pr_branch(
+    project_dir: str,
+    remote: str,
+    branch: str,
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    """Check via `gh pr list` whether `branch` already has a MERGED PR and no OPEN PR.
+
+    Fails open for local bare remotes, non-GitHub remotes, or when `gh` is missing/offline/unauthenticated.
+    """
+    url_res = ctx.runner.run(
+        ["git", "remote", "get-url", remote],
+        cwd=project_dir,
+        timeout_sec=5,
+        req_id=ctx.req_id,
+    )
+    if not url_res.get("ok"):
+        return {"checked": False, "skipped_reason": "remote_url_unavailable"}
+    remote_url = (url_res.get("stdout") or "").strip()
+    if _is_local_git_remote_url(remote_url):
+        return {"checked": False, "skipped_reason": "local_remote"}
+
+    gh_res = ctx.runner.run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--json",
+            "number,state,title,url,mergedAt,baseRefName",
+            "--limit",
+            "20",
+        ],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if not gh_res.get("ok"):
+        detail = redact_secrets((gh_res.get("stderr") or gh_res.get("error") or "").strip())
+        return {
+            "checked": False,
+            "skipped_reason": "gh_unavailable_or_error",
+            "detail": truncate_output(detail, limit=300),
+        }
+
+    raw_stdout = (gh_res.get("stdout") or "").strip()
+    try:
+        prs = json.loads(raw_stdout) if raw_stdout else []
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {"checked": False, "skipped_reason": "gh_invalid_json"}
+    if not isinstance(prs, list):
+        return {"checked": False, "skipped_reason": "gh_invalid_json"}
+
+    open_prs = [pr for pr in prs if isinstance(pr, dict) and str(pr.get("state") or "").upper() == "OPEN"]
+    merged_prs = [pr for pr in prs if isinstance(pr, dict) and str(pr.get("state") or "").upper() == "MERGED"]
+    compact_merged = [
+        {
+            "number": pr.get("number"),
+            "title": pr.get("title"),
+            "state": pr.get("state"),
+            "url": pr.get("url"),
+            "mergedAt": pr.get("mergedAt"),
+            "baseRefName": pr.get("baseRefName"),
+        }
+        for pr in merged_prs[:5]
+    ]
+    return {
+        "checked": True,
+        "blocked": bool(merged_prs) and not open_prs,
+        "open_pr_count": len(open_prs),
+        "merged_pr_count": len(merged_prs),
+        "merged_prs": compact_merged,
+    }
+
+
 def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     for forbidden_key in _FORBIDDEN_PUSH_KEYS:
         if args.get(forbidden_key):
@@ -795,6 +884,45 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
                 f"Branch '{branch}' tracks protected upstream branch '{merge_short}'. Push blocked."
             )
 
+    # Merged-PR Guard: block pushing new commits to a branch whose GitHub PR is already MERGED (with no OPEN PR)
+    allow_merged_pr_branch = bool(args.get("allow_merged_pr_branch", False))
+    if allow_merged_pr_branch:
+        merged_pr_check: dict[str, Any] = {"checked": False, "skipped_reason": "override_allowed"}
+    else:
+        merged_pr_check = _check_merged_pr_branch(project_dir, remote, branch, ctx)
+
+    if not dry_run and not allow_merged_pr_branch and merged_pr_check.get("blocked"):
+        merged_list = merged_pr_check.get("merged_prs") or []
+        pr_refs = ", ".join(f"#{pr['number']}" for pr in merged_list if pr.get("number") is not None) or "merged PR"
+        raw_base = str((merged_list[0].get("baseRefName") if merged_list else "") or "main").strip()
+        base_branch = raw_base if _SAFE_BRANCH_RE.match(raw_base) else "main"
+        return {
+            "ok": False,
+            "merged_pr_blocked": True,
+            "project_dir": project_dir,
+            "remote": remote,
+            "branch": branch,
+            "merged_prs": merged_list,
+            "merged_pr_check": merged_pr_check,
+            "error": (
+                f"Push blocked: branch '{branch}' already has MERGED PR(s) ({pr_refs}) on GitHub and no OPEN PR. "
+                f"Do not push new commits to a merged PR branch. "
+                f"Checkout '{base_branch}', pull latest changes, and create a new feature branch instead "
+                f"(or pass allow_merged_pr_branch=true to explicitly override)."
+            ),
+            "next_action": build_next_action(
+                action="call_tool",
+                tool="git_checkout",
+                args={"project_dir": project_dir, "branch": base_branch},
+                recommended_tools=["git_checkout", "git_pull", "git_push"],
+                ask_user=False,
+                reason=(
+                    f"Switch to '{base_branch}', run git_pull, cut a fresh feature branch with "
+                    f"git_checkout(create=true), move your commit(s), then push."
+                ),
+            ),
+        }
+
     # Stateful Quality Gate: ensure current workspace fingerprint passed compliance + tests before pushing
     skip_quality_gate = bool(args.get("skip_quality_gate", False))
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
@@ -839,6 +967,7 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "refspec": refspec,
         "dry_run": dry_run,
         "set_upstream": set_upstream,
+        "merged_pr_check": merged_pr_check,
         "quality_gate": gate_status,
         "exit_code": push_res.get("exit_code"),
         "stdout": redact_secrets(truncate_output(push_res.get("stdout") or "", limit=8_000)),
@@ -1267,7 +1396,8 @@ def register(registry: Registry) -> None:
         description=(
             "Safely push a non-protected branch to a configured git remote inside an approved folder. "
             "Hard-blocks main/master (including upstream-tracked), --force, --no-verify, --delete, --mirror, and raw URLs. "
-            "Enforces the Stateful Quality Gate (current workspace fingerprint must have passed check_compliance and tests unless skip_quality_gate=true)."
+            "Blocks pushing to a branch whose GitHub PR is already MERGED (with no OPEN PR) unless allow_merged_pr_branch=true, "
+            "and enforces the Stateful Quality Gate (current workspace fingerprint must have passed check_compliance and tests unless skip_quality_gate=true)."
         ),
         input_schema={
             "type": "object",
@@ -1277,6 +1407,11 @@ def register(registry: Registry) -> None:
                 "branch": {"type": "string", "description": "Optional non-protected branch name (defaults to current HEAD branch)."},
                 "set_upstream": {"type": "boolean", "default": False, "description": "Pass --set-upstream (-u) for new branches."},
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview push without updating remote refs."},
+                "allow_merged_pr_branch": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly allow pushing to a branch whose GitHub PR is already MERGED.",
+                },
                 "skip_quality_gate": {"type": "boolean", "default": False, "description": "Explicitly bypass Stateful Quality Gate check."},
                 "timeout_sec": {"type": "integer", "default": 45, "description": "Timeout in seconds (5-120)."},
             },

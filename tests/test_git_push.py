@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from local_dev_mcp.cli import build_registry
 from local_dev_mcp.config import ServerConfig
@@ -133,10 +134,145 @@ class TestGitPush(unittest.TestCase):
         self.assertTrue(sc["ok"], sc)
         self.assertEqual(sc["branch"], "feat/test-push")
         self.assertEqual(sc["refspec"], "refs/heads/feat/test-push:refs/heads/feat/test-push")
+        self.assertEqual(sc["merged_pr_check"]["skipped_reason"], "local_remote")
 
         # Verify remote actually received the branch
         remote_heads = _git(self.bare, "branch")
         self.assertIn("feat/test-push", remote_heads)
+
+    def _with_fake_gh(self, script_body: str):
+        """Point origin fetch URL to a GitHub URL while keeping push URL local to self.bare, and prepend fake `gh` to PATH."""
+        _git(self.repo, "remote", "set-url", "origin", "https://github.com/example/demo.git")
+        _git(self.repo, "remote", "set-url", "--push", "origin", str(self.bare))
+        bin_dir = self.root / "_fake_bin"
+        bin_dir.mkdir(exist_ok=True)
+        gh_path = bin_dir / "gh"
+        gh_path.write_text("#!/bin/sh\n" + script_body + "\n", encoding="utf-8")
+        gh_path.chmod(gh_path.stat().st_mode | stat.S_IEXEC)
+        new_path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        return mock.patch.dict(os.environ, {"PATH": new_path})
+
+    def test_blocks_push_to_branch_with_merged_pr_and_no_open_pr(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "number": 5,
+                    "state": "MERGED",
+                    "title": "feat: test push",
+                    "url": "https://github.com/example/demo/pull/5",
+                    "mergedAt": "2026-12-20T10:00:00Z",
+                    "baseRefName": "main",
+                }
+            ]
+        )
+        with self._with_fake_gh(f"printf '%s\\n' '{payload}'"):
+            res = self._call_raw({"project_dir": str(self.repo), "skip_quality_gate": True})
+
+        sc = res["structuredContent"]
+        self.assertFalse(sc["ok"])
+        self.assertTrue(sc["merged_pr_blocked"])
+        self.assertEqual(sc["merged_prs"][0]["number"], 5)
+        self.assertEqual(sc["next_action"]["tool"], "git_checkout")
+        self.assertEqual(sc["next_action"]["args"]["branch"], "main")
+        self.assertIn("#5", sc["error"])
+        # Confirm nothing was pushed to bare remote
+        self.assertNotIn("feat/test-push", _git(self.bare, "branch"))
+
+    def test_allows_push_when_branch_has_both_merged_and_open_pr(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "number": 5,
+                    "state": "MERGED",
+                    "title": "feat: old",
+                    "url": "https://github.com/example/demo/pull/5",
+                    "mergedAt": "2026-12-20T10:00:00Z",
+                    "baseRefName": "main",
+                },
+                {
+                    "number": 9,
+                    "state": "OPEN",
+                    "title": "feat: active",
+                    "url": "https://github.com/example/demo/pull/9",
+                    "mergedAt": None,
+                    "baseRefName": "main",
+                },
+            ]
+        )
+        with self._with_fake_gh(f"printf '%s\\n' '{payload}'"):
+            res = self._call_raw({"project_dir": str(self.repo), "skip_quality_gate": True})
+
+        sc = res["structuredContent"]
+        self.assertTrue(sc["ok"], sc)
+        self.assertTrue(sc["merged_pr_check"]["checked"])
+        self.assertFalse(sc["merged_pr_check"]["blocked"])
+        self.assertEqual(sc["merged_pr_check"]["open_pr_count"], 1)
+        self.assertIn("feat/test-push", _git(self.bare, "branch"))
+
+    def test_allows_push_to_merged_pr_branch_with_explicit_override(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "number": 5,
+                    "state": "MERGED",
+                    "title": "feat: old",
+                    "url": "https://github.com/example/demo/pull/5",
+                    "mergedAt": "2026-12-20T10:00:00Z",
+                    "baseRefName": "main",
+                }
+            ]
+        )
+        with self._with_fake_gh(f"printf '%s\\n' '{payload}'"):
+            res = self._call_raw(
+                {
+                    "project_dir": str(self.repo),
+                    "skip_quality_gate": True,
+                    "allow_merged_pr_branch": True,
+                }
+            )
+
+        sc = res["structuredContent"]
+        self.assertTrue(sc["ok"], sc)
+        self.assertEqual(sc["merged_pr_check"]["skipped_reason"], "override_allowed")
+        self.assertIn("feat/test-push", _git(self.bare, "branch"))
+
+    def test_dry_run_on_merged_pr_branch_reports_status_without_pushing(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "number": 5,
+                    "state": "MERGED",
+                    "title": "feat: old",
+                    "url": "https://github.com/example/demo/pull/5",
+                    "mergedAt": "2026-12-20T10:00:00Z",
+                    "baseRefName": "main",
+                }
+            ]
+        )
+        with self._with_fake_gh(f"printf '%s\\n' '{payload}'"):
+            res = self._call_raw({"project_dir": str(self.repo), "dry_run": True})
+
+        sc = res["structuredContent"]
+        self.assertTrue(sc["ok"], sc)
+        self.assertTrue(sc["dry_run"])
+        self.assertTrue(sc["merged_pr_check"]["blocked"])
+        self.assertNotIn("feat/test-push", _git(self.bare, "branch"))
+
+    def test_fails_open_when_gh_cli_errors_or_returns_invalid_json(self) -> None:
+        with self._with_fake_gh("echo 'not logged into any GitHub hosts' >&2; exit 1"):
+            res_err = self._call_raw({"project_dir": str(self.repo), "dry_run": True})
+        sc_err = res_err["structuredContent"]
+        self.assertTrue(sc_err["ok"], sc_err)
+        self.assertFalse(sc_err["merged_pr_check"]["checked"])
+        self.assertEqual(sc_err["merged_pr_check"]["skipped_reason"], "gh_unavailable_or_error")
+
+        with self._with_fake_gh("printf 'not-valid-json\\n'"):
+            res_bad = self._call_raw({"project_dir": str(self.repo), "skip_quality_gate": True})
+        sc_bad = res_bad["structuredContent"]
+        self.assertTrue(sc_bad["ok"], sc_bad)
+        self.assertFalse(sc_bad["merged_pr_check"]["checked"])
+        self.assertEqual(sc_bad["merged_pr_check"]["skipped_reason"], "gh_invalid_json")
+        self.assertIn("feat/test-push", _git(self.bare, "branch"))
 
 
 if __name__ == "__main__":
