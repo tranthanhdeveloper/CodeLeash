@@ -27,6 +27,7 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.peer = self.root / "peer"
 
         self._git(self.root, "init", "--bare", str(self.bare))
+        self._git(self.bare, "symbolic-ref", "HEAD", "refs/heads/main")
         self.repo.mkdir()
         self._git(self.repo, "init", "-b", "main")
         self._git(self.repo, "config", "user.email", "dev@example.com")
@@ -107,7 +108,7 @@ class TestSafeGitWorkflow(unittest.TestCase):
 
     def test_git_pull_ff_only_from_bare_remote_and_dirty_guard(self) -> None:
         # Clone a peer repo, commit, and push to bare origin/main
-        self._git(self.root, "clone", str(self.bare), str(self.peer))
+        self._git(self.root, "clone", "-b", "main", str(self.bare), str(self.peer))
         self._git(self.peer, "config", "user.email", "peer@example.com")
         self._git(self.peer, "config", "user.name", "Peer Dev")
         (self.peer / "notes.txt").write_text("remote update\n", encoding="utf-8")
