@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -151,6 +152,10 @@ def build_next_action(
     return out
 
 
+_WORKFLOW_INIT_LOCK = threading.Lock()
+_INITIALIZED_WORKFLOW_DBS: set[str] = set()
+
+
 class WorkflowStore:
     """SQLite-backed persistent agentic workflow engine with circuit breaker."""
 
@@ -160,26 +165,40 @@ class WorkflowStore:
         self.db_path = base / "workflows.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
+        db_key = str(self.db_path.resolve())
+        need_init = db_key not in _INITIALIZED_WORKFLOW_DBS or not self.db_path.is_file()
+        if need_init:
+            with _WORKFLOW_INIT_LOCK:
+                if db_key not in _INITIALIZED_WORKFLOW_DBS or not self.db_path.is_file():
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                    init_conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+                    try:
+                        init_conn.execute("PRAGMA busy_timeout=10000")
+                        init_conn.execute("PRAGMA journal_mode=WAL")
+                        init_conn.execute("PRAGMA synchronous=NORMAL")
+                        init_conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS workflows (
+                                workflow_id TEXT PRIMARY KEY,
+                                project_dir TEXT NOT NULL,
+                                goal TEXT NOT NULL,
+                                template TEXT NOT NULL,
+                                status TEXT NOT NULL,
+                                current_index INTEGER NOT NULL,
+                                max_retries INTEGER NOT NULL,
+                                steps_json TEXT NOT NULL,
+                                created_at REAL NOT NULL,
+                                updated_at REAL NOT NULL
+                            )
+                            """
+                        )
+                        init_conn.commit()
+                    finally:
+                        init_conn.close()
+                    _INITIALIZED_WORKFLOW_DBS.add(db_key)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS workflows (
-                workflow_id TEXT PRIMARY KEY,
-                project_dir TEXT NOT NULL,
-                goal TEXT NOT NULL,
-                template TEXT NOT NULL,
-                status TEXT NOT NULL,
-                current_index INTEGER NOT NULL,
-                max_retries INTEGER NOT NULL,
-                steps_json TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     def _format_workflow(self, row: sqlite3.Row) -> dict[str, Any]:

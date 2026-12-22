@@ -1,6 +1,6 @@
 {
   "allowed_roots": [
-    "/Users/thanhtran/devs/LumaWake"
+    "/path/to/your-project"
   ],
   "developer_dir": "/Applications/Xcode.app/Contents/Developer",
   "allow_dotenv_read": false,

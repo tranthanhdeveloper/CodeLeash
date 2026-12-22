@@ -3,7 +3,7 @@
 
 Usage:
     PYTHONPATH=src python3 scripts/benchmark.py
-    PYTHONPATH=src python3 scripts/benchmark.py --repos /Users/thanhtran/devs/CodeLeash /Users/thanhtran/devs/LumaWake
+    PYTHONPATH=src python3 scripts/benchmark.py --repos /path/to/CodeLeash /path/to/MyProject
     PYTHONPATH=src python3 scripts/benchmark.py --json
 """
 
@@ -295,11 +295,7 @@ def main() -> int:
     if args.repos:
         repo_paths = [Path(p).expanduser().resolve() for p in args.repos if _is_accessible_dir(Path(p).expanduser())]
     else:
-        candidates = [
-            ROOT_DIR,
-            Path("/Users/thanhtran/devs/LumaWake"),
-            Path("/Users/thanhtran/devs/StockAnalyzer"),
-        ]
+        candidates = [ROOT_DIR]
         repo_paths = [p.resolve() for p in candidates if _is_accessible_dir(p)]
 
     engine = benchmark_engine_primitives(iterations=args.iterations)

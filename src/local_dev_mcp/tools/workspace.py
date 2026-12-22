@@ -401,9 +401,14 @@ def _handle_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         scoped = get_scoped_rules_for_file(rel_path, load_policy(policy_root, rel_path=rel_path))
         if scoped:
             result["scoped_rules"] = scoped
-        past_bugs = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_file(policy_root, rel_path, limit=2)
-        if past_bugs:
-            result["past_bug_warnings"] = past_bugs
+        try:
+            past_bugs = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_file(policy_root, rel_path, limit=2)
+            if past_bugs:
+                result["past_bug_warnings"] = past_bugs
+        except Exception as exc:
+            from ..runner import log_stderr
+
+            log_stderr(f"read_file lesson lookup skipped for {rel_path}: {exc}")
 
     return result
 

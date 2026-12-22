@@ -77,7 +77,7 @@ class TestRootGuard(unittest.TestCase):
             assert_safe_value("--privileged", "scheme")
         with self.assertRaises(ValueError):
             assert_safe_value("foo\nbar", "tag")
-        self.assertEqual(assert_safe_value("LumaWake", "scheme"), "LumaWake")
+        self.assertEqual(assert_safe_value("MyApp", "scheme"), "MyApp")
 
     def test_run_verify_does_not_allow_docker_compose_bypass(self) -> None:
         self.assertNotIn("compose", ALLOWED_VERIFIERS["docker"])

@@ -69,7 +69,7 @@ class _FakeRunner:
                     "ok": True,
                     "exit_code": 0,
                     "stdout": "",
-                    "stderr": "github.com\n  ✓ Logged in to github.com account thanhtran (keyring)\n  - Token: ghp_supersecret12345678901234567890",
+                    "stderr": "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Token: ghp_supersecret12345678901234567890",
                 }
             if cmd[1:3] == ["repo", "view"]:
                 return {

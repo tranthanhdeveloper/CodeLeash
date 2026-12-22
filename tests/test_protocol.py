@@ -5,12 +5,20 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import tempfile
+import time
 import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
 
+from local_dev_mcp.agent import _NO_PROXY_OPENER
 from local_dev_mcp.cli import build_registry
 from local_dev_mcp.config import ServerConfig
+from local_dev_mcp.lessons import LessonStore
 from local_dev_mcp.protocol import MCPServer
+from local_dev_mcp.runner import CommandRunner
 
 
 class TestMCPProtocol(unittest.TestCase):
@@ -74,6 +82,157 @@ class TestMCPProtocol(unittest.TestCase):
             resp["result"]["structuredContent"]["allowed_roots"],
             [os.path.realpath(self.tmp.name)],
         )
+
+    def test_parallel_burst_read_file_git_inspect_and_feedback(self) -> None:
+        root = os.path.realpath(self.tmp.name)
+        state_dir = Path(root) / ".state"
+        cfg = ServerConfig(
+            allowed_roots=[root],
+            audit_log_path=state_dir / "audit.jsonl",
+            agent_mode="off",
+        )
+        # Initialize a small git repo inside temp dir
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True)
+        for i in range(6):
+            (Path(root) / f"mod_{i}.py").write_text(f"def fn_{i}():\n    return {i}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+        # Seed both an active and a stale-anchor bug lesson to exercise concurrent match_for_file + pruning
+        store = LessonStore(state_dir=state_dir)
+        store.record(
+            project_dir=root,
+            title="Active lesson",
+            symptom="s1",
+            root_cause="rc1",
+            instead_do="do safe thing",
+            file_anchors=["mod_0.py"],
+        )
+        store.record(
+            project_dir=root,
+            title="Deleted branch file lesson",
+            symptom="s2",
+            root_cause="rc2",
+            instead_do="do other safe thing",
+            file_anchors=["deleted_after_checkout.py"],
+        )
+
+        out = io.StringIO()
+        srv = MCPServer(cfg, build_registry(), stdout=out)
+        requests: list[dict] = []
+        for i in range(6):
+            requests.append({
+                "jsonrpc": "2.0",
+                "id": f"read-{i}",
+                "method": "tools/call",
+                "params": {
+                    "name": "read_file",
+                    "arguments": {"project_dir": root, "file_path": f"mod_{i}.py", "start_line": 1, "end_line": 20},
+                },
+            })
+        for i in range(2):
+            requests.append({
+                "jsonrpc": "2.0",
+                "id": f"git-{i}",
+                "method": "tools/call",
+                "params": {
+                    "name": "git_inspect",
+                    "arguments": {"project_dir": root, "stat_only": True},
+                },
+            })
+        for i in range(2):
+            requests.append({
+                "jsonrpc": "2.0",
+                "id": f"fb-{i}",
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_tool_feedback",
+                    "arguments": {
+                        "tool_name": "read_file",
+                        "category": "other",
+                        "severity": "low",
+                        "summary": f"Concurrent burst test #{i}",
+                        "project_dir": root,
+                    },
+                },
+            })
+
+        try:
+            for req in requests:
+                srv.handle_message(req, threaded=True)
+
+            deadline = time.monotonic() + 15.0
+            lines: list[str] = []
+            while time.monotonic() < deadline:
+                with srv._stdout_lock:
+                    raw = out.getvalue()
+                lines = [ln for ln in raw.splitlines() if ln.strip()]
+                if len(lines) >= len(requests):
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(len(lines), len(requests))
+            seen_ids: set[str] = set()
+            for ln in lines:
+                parsed = json.loads(ln)
+                seen_ids.add(parsed["id"])
+                self.assertFalse(parsed["result"]["isError"], f"Request {parsed['id']} errored: {parsed}")
+                self.assertTrue(parsed["result"]["structuredContent"]["ok"])
+            self.assertEqual(seen_ids, {r["id"] for r in requests})
+        finally:
+            srv.shutdown()
+
+    def test_agent_no_proxy_opener_and_health_cache(self) -> None:
+        # Passing ProxyHandler({}) to build_opener strips the default system ProxyHandler
+        # so localhost requests never invoke macOS _scproxy / getproxies().
+        proxy_handlers = [h for h in _NO_PROXY_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(proxy_handlers, [])
+
+        cfg = ServerConfig(allowed_roots=[os.path.realpath(self.tmp.name)], agent_mode="auto")
+        runner = CommandRunner(cfg, allow_agent_delegate=True)
+        with mock.patch(
+            "local_dev_mcp.agent.check_agent_health",
+            return_value={"reachable": True, "ok": True},
+        ) as m_health:
+            self.assertTrue(runner._should_use_agent())
+            self.assertTrue(runner._should_use_agent())
+            self.assertTrue(runner._should_use_agent())
+            self.assertEqual(m_health.call_count, 1)
+
+            runner._invalidate_agent_health_cache()
+            self.assertTrue(runner._should_use_agent())
+            self.assertEqual(m_health.call_count, 2)
+
+    def test_serve_forever_survives_malformed_and_logs_lifecycle(self) -> None:
+        root = os.path.realpath(self.tmp.name)
+        state_dir = Path(root) / ".state"
+        cfg = ServerConfig(
+            allowed_roots=[root],
+            audit_log_path=state_dir / "audit.jsonl",
+            agent_mode="off",
+        )
+        stdin_data = (
+            "not-json\n"
+            "[1, 2, 3]\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+            + "\n"
+        )
+        out = io.StringIO()
+        srv = MCPServer(cfg, build_registry(), stdin=io.StringIO(stdin_data), stdout=out)
+        srv.serve_forever()
+
+        responses = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(responses), 3)
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+        self.assertEqual(responses[2]["id"], 99)
+        self.assertEqual(responses[2]["result"], {})
+
+        log_text = (state_dir / "server.log").read_text(encoding="utf-8")
+        self.assertIn("started |", log_text)
+        self.assertIn("stdin reached EOF", log_text)
 
 
 if __name__ == "__main__":

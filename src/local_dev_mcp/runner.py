@@ -9,17 +9,46 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import SERVER_NAME
 from .config import DEFAULT_TIMEOUT_SEC, ServerConfig, build_macos_path, truncate_output
 
 ProgressFn = Callable[[float, str, Optional[float]], None]
+_STDERR_LOCK = threading.Lock()
+_SERVER_LOG_LOCK = threading.Lock()
+_MAX_SERVER_LOG_BYTES = 1024 * 1024  # 1 MB
+_AGENT_HEALTH_TTL_SEC = 3.0
 
 
 def log_stderr(msg: str) -> None:
-    sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
-    sys.stderr.flush()
+    with _STDERR_LOCK:
+        try:
+            sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+
+def log_server_event(msg: str, log_path: Optional[Path] = None) -> None:
+    """Append a thread-safe timestamped diagnostic line to server.log with lightweight rotation."""
+    target = log_path or (Path.home() / ".local" / "state" / SERVER_NAME / "server.log")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    line = f"[{ts}] [pid={os.getpid()}] {msg}\n"
+    with _SERVER_LOG_LOCK:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and target.stat().st_size > _MAX_SERVER_LOG_BYTES:
+                backup = target.with_suffix(".log.1")
+                try:
+                    os.replace(target, backup)
+                except OSError:
+                    pass
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
 
 
 class CommandRunner:
@@ -33,6 +62,10 @@ class CommandRunner:
         self._cancelled_ids: set[str | int] = set()
         self._dir_locks_guard = threading.Lock()
         self._dir_locks: dict[str, threading.Lock] = {}
+        self._audit_lock = threading.Lock()
+        self._agent_health_lock = threading.Lock()
+        self._agent_health_ok: Optional[bool] = None
+        self._agent_health_ts: float = 0.0
 
     def get_dir_lock(self, cwd: str) -> threading.Lock:
         with self._dir_locks_guard:
@@ -41,13 +74,14 @@ class CommandRunner:
             return self._dir_locks[cwd]
 
     def write_audit(self, entry: dict[str, Any]) -> None:
-        try:
-            self.config.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
-            record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}
-            with self.config.audit_log_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except Exception as exc:
-            log_stderr(f"Audit log write failed: {exc}")
+        with self._audit_lock:
+            try:
+                self.config.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+                record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}
+                with self.config.audit_log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except Exception as exc:
+                log_stderr(f"Audit log write failed: {exc}")
 
     def read_recent_audit(self, limit: int = 30) -> list[dict[str, Any]]:
         if not self.config.audit_log_path.is_file():
@@ -58,15 +92,28 @@ class CommandRunner:
         except Exception:
             return []
 
+    def _invalidate_agent_health_cache(self) -> None:
+        with self._agent_health_lock:
+            self._agent_health_ok = None
+            self._agent_health_ts = 0.0
+
     def _should_use_agent(self) -> bool:
         if not self.allow_agent_delegate or self.config.agent_mode == "off":
             return False
         if self.config.agent_mode == "always":
             return True
+        now = time.monotonic()
+        with self._agent_health_lock:
+            if self._agent_health_ok is not None and (now - self._agent_health_ts) < _AGENT_HEALTH_TTL_SEC:
+                return self._agent_health_ok
         from .agent import check_agent_health
 
         health = check_agent_health(self.config, timeout_sec=0.5)
-        return bool(health.get("reachable") and health.get("ok"))
+        ok = bool(health.get("reachable") and health.get("ok"))
+        with self._agent_health_lock:
+            self._agent_health_ok = ok
+            self._agent_health_ts = time.monotonic()
+        return ok
 
     def cancel(self, req_id: str | int) -> bool:
         with self._active_lock:
@@ -136,6 +183,7 @@ class CommandRunner:
                     timeout_sec=timeout_sec,
                 )
             except Exception as exc:
+                self._invalidate_agent_health_cache()
                 if self.config.agent_mode == "always":
                     return {
                         "ok": False,

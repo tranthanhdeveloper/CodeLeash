@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import faulthandler
 import importlib
 import json
+import os
 import signal
 import sys
 import threading
 import time
+import traceback
+from pathlib import Path
 from typing import Any, TextIO
 
 from . import SERVER_NAME, SUPPORTED_PROTOCOLS
@@ -15,7 +19,7 @@ from .config import RootGuard, ServerConfig, load_config
 from .jobs import JobManager
 from .registry import Registry, ToolContext
 from .reloader import HotReloadWatcher, package_root_dir, reload_code_modules
-from .runner import CommandRunner, log_stderr
+from .runner import CommandRunner, log_server_event, log_stderr
 from .services import ServiceManager
 
 
@@ -45,11 +49,18 @@ class MCPServer:
         self._reload_lock = threading.RLock()
         self._watcher: HotReloadWatcher | None = None
 
+    def _server_log_path(self) -> Path:
+        return self.config.audit_log_path.parent / "server.log"
+
     def send_json(self, msg: dict[str, Any]) -> None:
         line = json.dumps(msg, ensure_ascii=False) + "\n"
         with self._stdout_lock:
-            self.stdout.write(line)
-            self.stdout.flush()
+            try:
+                self.stdout.write(line)
+                self.stdout.flush()
+            except (BrokenPipeError, OSError) as exc:
+                log_server_event(f"stdout write failed ({type(exc).__name__}: {exc})", self._server_log_path())
+                log_stderr(f"stdout write failed ({type(exc).__name__}: {exc})")
 
     def send_result(self, req_id: Any, result: Any) -> None:
         self.send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -356,6 +367,10 @@ class MCPServer:
                 },
             )
         except Exception as exc:
+            log_server_event(
+                f"Tool '{name}' (req_id={req_id}) raised {type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                self._server_log_path(),
+            )
             err_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             self.send_result(
                 req_id,
@@ -398,12 +413,32 @@ class MCPServer:
         if self.config.hot_reload:
             self.start_watcher()
 
-        log_stderr(
+        log_path = self._server_log_path()
+        fault_fh = None
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            fault_fh = log_path.open("a", encoding="utf-8")
+            faulthandler.enable(file=fault_fh, all_threads=True)
+        except Exception:
+            if fault_fh is not None:
+                try:
+                    fault_fh.close()
+                except Exception:
+                    pass
+                fault_fh = None
+
+        startup_msg = (
             f"v{_current_version()} started | roots={self.config.allowed_roots} | "
             f"developer_dir={self.config.developer_dir} | hot_reload={self.config.hot_reload}"
         )
+        log_stderr(startup_msg)
+        log_server_event(startup_msg, log_path)
         try:
-            for raw_line in self.stdin:
+            while True:
+                raw_line = self.stdin.readline()
+                if not raw_line:
+                    log_server_event("stdin reached EOF; shutting down cleanly.", log_path)
+                    break
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -412,6 +447,31 @@ class MCPServer:
                 except json.JSONDecodeError as exc:
                     self.send_error(None, -32700, f"Parse error: {exc}")
                     continue
-                self.handle_message(msg, threaded=True)
+                if not isinstance(msg, dict):
+                    self.send_error(None, -32600, "Invalid Request: JSON-RPC message must be an object.")
+                    continue
+                try:
+                    self.handle_message(msg, threaded=True)
+                except Exception as exc:
+                    log_server_event(
+                        f"Unhandled error in handle_message(method={msg.get('method')!r}): {exc}\n{traceback.format_exc()}",
+                        log_path,
+                    )
+                    req_id = msg.get("id")
+                    if req_id is not None:
+                        self.send_error(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
+        except BaseException as exc:
+            if not isinstance(exc, SystemExit):
+                log_server_event(
+                    f"Fatal error in serve_forever loop: {type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                    log_path,
+                )
+            raise
         finally:
             self.shutdown()
+            if fault_fh is not None:
+                try:
+                    faulthandler.disable()
+                    fault_fh.close()
+                except Exception:
+                    pass

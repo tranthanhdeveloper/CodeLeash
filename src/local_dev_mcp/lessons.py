@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,10 @@ def _matches_file_anchor(rel_path: str, anchor: str) -> bool:
     return False
 
 
+_LESSONS_INIT_LOCK = threading.Lock()
+_INITIALIZED_LESSONS_DBS: set[str] = set()
+
+
 class LessonStore:
     """SQLite WAL store for verified, anchored, TTL-governed bug lessons."""
 
@@ -154,37 +159,51 @@ class LessonStore:
         self.db_path = base / "lessons.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
+        db_key = str(self.db_path.resolve())
+        need_init = db_key not in _INITIALIZED_LESSONS_DBS or not self.db_path.is_file()
+        if need_init:
+            with _LESSONS_INIT_LOCK:
+                if db_key not in _INITIALIZED_LESSONS_DBS or not self.db_path.is_file():
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                    init_conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+                    try:
+                        init_conn.execute("PRAGMA busy_timeout=10000")
+                        init_conn.execute("PRAGMA journal_mode=WAL")
+                        init_conn.execute("PRAGMA synchronous=NORMAL")
+                        init_conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS lessons (
+                                lesson_id TEXT PRIMARY KEY,
+                                project_dir TEXT NOT NULL,
+                                scope TEXT NOT NULL,
+                                title TEXT NOT NULL,
+                                symptom TEXT NOT NULL,
+                                error_signature TEXT NOT NULL,
+                                root_cause TEXT NOT NULL,
+                                instead_do TEXT NOT NULL,
+                                file_anchors_json TEXT NOT NULL,
+                                symbol_anchors_json TEXT NOT NULL,
+                                anti_pattern_regex TEXT NOT NULL,
+                                bad_example TEXT NOT NULL,
+                                good_example TEXT NOT NULL,
+                                severity TEXT NOT NULL,
+                                status TEXT NOT NULL,
+                                hit_count INTEGER NOT NULL DEFAULT 0,
+                                ttl_days INTEGER NOT NULL DEFAULT 60,
+                                expires_at REAL NOT NULL,
+                                created_at REAL NOT NULL,
+                                updated_at REAL NOT NULL
+                            )
+                            """
+                        )
+                        init_conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_proj_status ON lessons(project_dir, status)")
+                        init_conn.commit()
+                    finally:
+                        init_conn.close()
+                    _INITIALIZED_LESSONS_DBS.add(db_key)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS lessons (
-                lesson_id TEXT PRIMARY KEY,
-                project_dir TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                title TEXT NOT NULL,
-                symptom TEXT NOT NULL,
-                error_signature TEXT NOT NULL,
-                root_cause TEXT NOT NULL,
-                instead_do TEXT NOT NULL,
-                file_anchors_json TEXT NOT NULL,
-                symbol_anchors_json TEXT NOT NULL,
-                anti_pattern_regex TEXT NOT NULL,
-                bad_example TEXT NOT NULL,
-                good_example TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                status TEXT NOT NULL,
-                hit_count INTEGER NOT NULL DEFAULT 0,
-                ttl_days INTEGER NOT NULL DEFAULT 60,
-                expires_at REAL NOT NULL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_proj_status ON lessons(project_dir, status)")
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:

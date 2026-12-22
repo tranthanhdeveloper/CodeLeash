@@ -1,4 +1,4 @@
-# CodeLeash (`v4.2.0`)
+# CodeLeash (`v4.2.1`)
 
 **CodeLeash** is a zero-dependency, pure Python 3.9+ stdlib **Model Context Protocol (MCP)** server and macOS **LaunchAgent** harness that keeps AI coding agents (Claude Desktop, ChatGPT Desktop, Cursor, Gemini) fast, deterministic, and strictly bounded inside approved local repositories.
 
@@ -6,7 +6,7 @@ It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**,
 
 > **Compatibility note**: CodeLeash retains the internal Python package `local_dev_mcp`, CLI command `local-dev-mcp` (alongside the `codeleash-mcp` alias), config directory `~/.config/local-dev-mcp`, and LaunchAgent label `com.localdevmcp.agent` so existing MCP client setups continue working without breaking changes.
 
-## Key Capabilities (v4.2.0)
+## Key Capabilities (v4.2.1)
 
 - **Safe Git Workflow & Native MCP Image Reading (v4.2)**: `git_checkout`, `git_pull` (defaulting to `--ff-only`), and scoped `git_commit` route through the unsandboxed LaunchAgent so SSH keys, hooks, index hygiene, and the Stateful Quality Gate work seamlessly; `read_image` safely inspects `.png`/`.jpg`/`.jpeg`/`.webp` files inside `allowed_roots` (magic-byte + dimension validation, 5MB cap, optional zero-dep macOS `sips` resize) and returns native MCP `image` content blocks.
 - **Persistent Async Jobs & CLI Root Management (v4.1.2–v4.2)**: Long-running builds/tests persist via LaunchAgent `/jobs/*` endpoints and atomic disk state (`~/.local/state/local-dev-mcp/jobs/`), surviving MCP stdio process restarts; manage approved folders and live daemon verification from the CLI with `--add-root`, `--remove-root`, `--list-roots`, and `--smoke-test`.
@@ -66,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (89 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (92 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -84,7 +84,7 @@ CodeLeash/
 ### 1. Install Wrappers & LaunchAgent (Zero Dependencies)
 
 ```bash
-cd /Users/thanhtran/devs/CodeLeash
+cd /path/to/CodeLeash
 chmod +x scripts/install_mac.sh
 ./scripts/install_mac.sh
 ```
@@ -101,9 +101,9 @@ PYTHONPATH=src python3 scripts/benchmark.py
 Add, list, or remove approved project folders persistently from the CLI (atomic writes to `~/.config/local-dev-mcp/config.json`, rejecting overly broad paths like `/` or `$HOME`):
 
 ```bash
-~/.local/bin/local-dev-mcp --add-root /Users/thanhtran/devs/MyProject
+~/.local/bin/local-dev-mcp --add-root /path/to/MyProject
 ~/.local/bin/local-dev-mcp --list-roots
-~/.local/bin/local-dev-mcp --remove-root /Users/thanhtran/devs/OldProject
+~/.local/bin/local-dev-mcp --remove-root /path/to/OldProject
 ```
 
 Or edit `~/.config/local-dev-mcp/config.json` directly:
@@ -111,8 +111,8 @@ Or edit `~/.config/local-dev-mcp/config.json` directly:
 ```json
 {
   "allowed_roots": [
-    "/Users/thanhtran/devs/LumaWake",
-    "/Users/thanhtran/devs/CodeLeash"
+    "/path/to/MyProject",
+    "/path/to/CodeLeash"
   ],
   "developer_dir": "/Applications/Xcode.app/Contents/Developer",
   "allow_dotenv_read": false,
@@ -136,7 +136,7 @@ Recommended (using the installed wrapper):
 {
   "mcpServers": {
     "codeleash": {
-      "command": "/Users/thanhtran/.local/bin/local-dev-mcp"
+      "command": "/Users/<your-username>/.local/bin/local-dev-mcp"
     }
   }
 }
@@ -151,7 +151,7 @@ Or run directly from source:
       "command": "/usr/bin/python3",
       "args": ["-m", "local_dev_mcp"],
       "env": {
-        "PYTHONPATH": "/Users/thanhtran/devs/CodeLeash/src"
+        "PYTHONPATH": "/path/to/CodeLeash/src"
       }
     }
   }

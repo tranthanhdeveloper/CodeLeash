@@ -54,13 +54,16 @@ AGENT_ALLOWED_BINARIES = frozenset({
 # Binaries permitted to run with cwd == $HOME (for system probes like simctl list / docker ps)
 SYSTEM_CWD_BINARIES = frozenset({"xcrun", "docker", "gh"})
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MB
+# Bypass macOS _scproxy (CoreFoundation SystemConfiguration is not thread-safe in CPython).
+# Localhost 127.0.0.1 requests never need system proxy lookup.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def check_agent_health(config: ServerConfig, timeout_sec: float = 1.0) -> dict[str, Any]:
     """Probe the local LaunchAgent `/health` endpoint."""
     url = f"{config.agent_url}/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return {"reachable": True, **data}
     except Exception as exc:
@@ -88,7 +91,7 @@ def _call_agent_json(
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=max(5, int(timeout_sec))) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=max(5, int(timeout_sec))) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -201,6 +204,8 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
     state = _AgentState(config, resolved_token)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def log_message(self, fmt: str, *args: Any) -> None:
             log_stderr(f"[agent] {fmt % args}")
 
@@ -370,7 +375,11 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
 
             self._send_json(404, {"ok": False, "error": "Not found"})
 
-    server = ThreadingHTTPServer((config.agent_host, config.agent_port), Handler)
+    class _HardenedThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = _HardenedThreadingHTTPServer((config.agent_host, config.agent_port), Handler)
     server.agent_state = state  # type: ignore[attr-defined]
     return server
 
