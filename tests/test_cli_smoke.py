@@ -180,5 +180,70 @@ class TestCliSmokeTest(unittest.TestCase):
         self.assertEqual(parsed["job_id"], "job_1797900003_999aaa")
 
 
+class TestCliRootManagement(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.repo_a = self.root / "repo_a"
+        self.repo_b = self.root / "repo_b"
+        self.repo_a.mkdir()
+        self.repo_b.mkdir()
+        self.cfg_path = self.root / "config.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_add_list_and_remove_root_atomically(self) -> None:
+        # Add repo_a (creates config.json cleanly if absent)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--add-root", str(self.repo_a)])
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], [str(self.repo_a)])
+        self.assertEqual(res["allowed_roots"], [str(self.repo_a)])
+
+        # Add repo_a again (deduplicates) + repo_b
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(
+                ["--config", str(self.cfg_path), "--add-root", str(self.repo_a), "--add-root", str(self.repo_b)]
+            )
+        self.assertEqual(rc, 0)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["added"], [str(self.repo_b)])
+        self.assertEqual(res["already_present"], [str(self.repo_a)])
+        self.assertEqual(res["allowed_roots"], [str(self.repo_a), str(self.repo_b)])
+
+        # --list-roots reflects persisted config
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--list-roots"])
+        self.assertEqual(rc, 0)
+        listed = json.loads(out.getvalue())
+        self.assertEqual(listed["allowed_roots"], [str(self.repo_a), str(self.repo_b)])
+
+        # --remove-root removes repo_a and preserves repo_b + other keys
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--config", str(self.cfg_path), "--remove-root", str(self.repo_a)])
+        self.assertEqual(rc, 0)
+        removed = json.loads(out.getvalue())
+        self.assertEqual(removed["removed"], [str(self.repo_a)])
+        self.assertEqual(removed["allowed_roots"], [str(self.repo_b)])
+        saved = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["allowed_roots"], [str(self.repo_b)])
+        self.assertEqual(saved["agent_port"], 47821)
+
+    def test_add_root_rejects_missing_dir_and_broad_system_or_home_roots(self) -> None:
+        for bad_path in (str(self.root / "does_not_exist"), "/", os.path.expanduser("~")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = main(["--config", str(self.cfg_path), "--add-root", bad_path])
+            self.assertEqual(rc, 1, f"Expected failure for {bad_path}")
+            self.assertFalse(json.loads(err.getvalue())["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
