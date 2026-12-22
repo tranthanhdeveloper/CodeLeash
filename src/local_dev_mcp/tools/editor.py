@@ -59,31 +59,40 @@ def _validate_push_remote(raw_remote: str) -> str:
     return remote
 
 
-def _validate_push_branch(raw_branch: str) -> str:
-    branch = raw_branch.strip()
-    if not branch:
-        raise ValueError("Branch name cannot be empty.")
-    if branch.startswith("-"):
-        raise PermissionError(f"Invalid branch '{branch}': flags (--force, --no-verify, etc.) are blocked.")
-    if branch.startswith("+") or ":" in branch:
+def _validate_git_ref_name(raw_ref: str, *, allow_protected: bool = False, label: str = "branch") -> str:
+    ref = raw_ref.strip()
+    if not ref:
+        raise ValueError(f"{label.capitalize()} name cannot be empty.")
+    if ref.startswith("-"):
+        raise PermissionError(f"Invalid {label} '{ref}': flags (--force, --no-verify, etc.) are blocked.")
+    if ref.startswith("+") or ":" in ref:
         raise PermissionError(
-            f"Invalid branch '{branch}': force-push '+' prefixes and ':' refspecs are blocked."
+            f"Invalid {label} '{ref}': force-push '+' prefixes and ':' refspecs are blocked."
         )
-    if branch.startswith("refs/heads/"):
-        branch = branch[len("refs/heads/"):]
+    if ref.startswith("refs/heads/"):
+        ref = ref[len("refs/heads/"):]
     if (
-        not _SAFE_BRANCH_RE.match(branch)
-        or ".." in branch
-        or "@{" in branch
-        or "//" in branch
-        or branch.endswith(("/", ".", ".lock"))
+        not _SAFE_BRANCH_RE.match(ref)
+        or ".." in ref
+        or "@{" in ref
+        or "//" in ref
+        or ref.endswith(("/", ".", ".lock"))
     ):
-        raise ValueError(f"Invalid git branch name: '{raw_branch}'.")
-    if branch.lower() in PROTECTED_PUSH_BRANCHES:
+        raise ValueError(f"Invalid git {label} name: '{raw_ref}'.")
+    if not allow_protected and ref.lower() in PROTECTED_PUSH_BRANCHES:
         raise PermissionError(
-            f"Pushing to protected branch '{branch}' is blocked. Push a feature branch and open a PR instead."
+            f"Pushing to protected branch '{ref}' is blocked. Push a feature branch and open a PR instead."
         )
-    return branch
+    return ref
+
+
+def _validate_push_branch(raw_branch: str) -> str:
+    return _validate_git_ref_name(raw_branch, allow_protected=False, label="branch")
+
+
+_FORBIDDEN_COMMIT_KEYS = ("no_verify", "amend", "all", "force", "args", "extra_args")
+_FORBIDDEN_CHECKOUT_KEYS = ("force", "orphan", "detach", "args", "extra_args")
+_FORBIDDEN_PULL_KEYS = ("force", "allow_unrelated_histories", "args", "extra_args")
 
 
 def _checkpoints_dir(ctx: ToolContext) -> Path:
@@ -837,6 +846,310 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     }
 
 
+def _git_current_branch(project_dir: str, ctx: ToolContext) -> str:
+    head_res = ctx.runner.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if not head_res.get("ok"):
+        raise RuntimeError(head_res.get("stderr") or head_res.get("error") or "Not a git repository.")
+    return (head_res.get("stdout") or "").strip()
+
+
+def _git_porcelain_lines(project_dir: str, ctx: ToolContext) -> list[str]:
+    st = ctx.runner.run(["git", "status", "--porcelain"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    if not st.get("ok"):
+        raise RuntimeError(st.get("stderr") or st.get("error") or "Not a git repository.")
+    return [ln for ln in (st.get("stdout") or "").splitlines() if ln.strip()]
+
+
+def _handle_git_checkout(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_CHECKOUT_KEYS:
+        if args.get(fk):
+            raise PermissionError(f"Option '{fk}' is blocked in git_checkout.")
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    branch = _validate_git_ref_name(str(args.get("branch") or ""), allow_protected=True, label="branch")
+    create = bool(args.get("create", False))
+    allow_dirty = bool(args.get("allow_dirty", False))
+    raw_start = args.get("start_point")
+    start_point = (
+        _validate_git_ref_name(str(raw_start), allow_protected=True, label="start_point")
+        if raw_start is not None and str(raw_start).strip()
+        else None
+    )
+    if start_point and not create:
+        raise ValueError("'start_point' can only be used when create=true.")
+
+    prev_branch = _git_current_branch(project_dir, ctx)
+    dirty_lines = _git_porcelain_lines(project_dir, ctx)
+    # Creating a new branch from current HEAD safely carries local edits; switching branches or
+    # branching from another start_point requires a clean tree unless allow_dirty=true.
+    requires_clean = (not create) or (start_point is not None)
+    if dirty_lines and requires_clean and not allow_dirty:
+        return {
+            "ok": False,
+            "dirty_worktree": True,
+            "project_dir": project_dir,
+            "current_branch": prev_branch,
+            "dirty_files_count": len(dirty_lines),
+            "error": (
+                f"Refusing to checkout '{branch}': working tree has {len(dirty_lines)} uncommitted change(s). "
+                "Commit or stash them first, or pass allow_dirty=true."
+            ),
+        }
+
+    cmd = ["git", "checkout"]
+    if create:
+        cmd.extend(["-b", branch])
+        if start_point:
+            cmd.append(start_point)
+    else:
+        cmd.append(branch)
+
+    res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=30, req_id=ctx.req_id)
+    new_branch = _git_current_branch(project_dir, ctx) if res.get("ok") else prev_branch
+    return {
+        "ok": bool(res.get("ok")),
+        "project_dir": project_dir,
+        "previous_branch": prev_branch,
+        "branch": new_branch,
+        "created": create,
+        "start_point": start_point,
+        "exit_code": res.get("exit_code"),
+        "stdout": redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000)),
+        "stderr": redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000)),
+    }
+
+
+def _handle_git_pull(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_PULL_KEYS:
+        if args.get(fk):
+            raise PermissionError(f"Option '{fk}' is blocked in git_pull.")
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    remote = _validate_push_remote(str(args.get("remote") or "origin"))
+    ff_only = bool(args.get("ff_only", True))
+    timeout_sec = max(5, min(int(args.get("timeout_sec", 60)), 180))
+
+    raw_branch = args.get("branch")
+    branch = (
+        _validate_git_ref_name(str(raw_branch), allow_protected=True, label="branch")
+        if raw_branch is not None and str(raw_branch).strip()
+        else None
+    )
+
+    remotes_res = ctx.runner.run(["git", "remote"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    if not remotes_res.get("ok"):
+        return {"ok": False, "error": remotes_res.get("stderr") or remotes_res.get("error") or "Not a git repository."}
+    configured_remotes = [r.strip() for r in (remotes_res.get("stdout") or "").splitlines() if r.strip()]
+    if remote not in configured_remotes:
+        return {"ok": False, "error": f"Remote '{remote}' is not configured. Available remotes: {configured_remotes}"}
+
+    dirty_lines = _git_porcelain_lines(project_dir, ctx)
+    if dirty_lines:
+        return {
+            "ok": False,
+            "dirty_worktree": True,
+            "project_dir": project_dir,
+            "dirty_files_count": len(dirty_lines),
+            "error": f"Refusing to git_pull with {len(dirty_lines)} uncommitted change(s) in working tree.",
+        }
+
+    before_sha_res = ctx.runner.run(["git", "rev-parse", "--short", "HEAD"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    head_before = (before_sha_res.get("stdout") or "").strip() if before_sha_res.get("ok") else ""
+
+    cmd = ["git", "pull"]
+    if ff_only:
+        cmd.append("--ff-only")
+    else:
+        cmd.append("--no-edit")
+    cmd.append(remote)
+    if branch:
+        cmd.append(branch)
+
+    res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=timeout_sec, req_id=ctx.req_id)
+    after_sha_res = ctx.runner.run(["git", "rev-parse", "--short", "HEAD"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    head_after = (after_sha_res.get("stdout") or "").strip() if after_sha_res.get("ok") else head_before
+    return {
+        "ok": bool(res.get("ok")),
+        "project_dir": project_dir,
+        "remote": remote,
+        "branch": branch or _git_current_branch(project_dir, ctx),
+        "ff_only": ff_only,
+        "head_before": head_before,
+        "head_after": head_after,
+        "updated": bool(res.get("ok") and head_before and head_after and head_before != head_after),
+        "exit_code": res.get("exit_code"),
+        "stdout": redact_secrets(truncate_output(res.get("stdout") or "", limit=8_000)),
+        "stderr": redact_secrets(truncate_output(res.get("stderr") or "", limit=8_000)),
+    }
+
+
+def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_COMMIT_KEYS:
+        if args.get(fk):
+            raise PermissionError(
+                f"Option '{fk}' is blocked in git_commit (--no-verify, --amend, --all, and raw args are disallowed)."
+            )
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_files = args.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("'files' must be a non-empty array of explicit file paths (never git add -A).")
+
+    subject = str(args.get("subject") or "").strip()
+    if not subject:
+        raise ValueError("'subject' (commit title) cannot be empty.")
+    if "\n" in subject or "\r" in subject or "\x00" in subject:
+        raise ValueError("'subject' must be a single line without newlines.")
+    if len(subject) > 200:
+        raise ValueError("'subject' must be <= 200 characters.")
+
+    body = args.get("body")
+    if body is not None:
+        body = str(body).strip()
+        if "\x00" in body:
+            raise ValueError("'body' contains invalid null byte.")
+
+    raw_trailers = args.get("trailers")
+    trailers: list[str] = []
+    if raw_trailers is not None:
+        if not isinstance(raw_trailers, list) or not all(isinstance(t, str) and t.strip() for t in raw_trailers):
+            raise ValueError("'trailers' must be an array of non-empty 'Key: Value' strings.")
+        for t in raw_trailers:
+            t_clean = t.strip()
+            if "\n" in t_clean or ":" not in t_clean:
+                raise ValueError(f"Invalid trailer '{t_clean}': must be single-line 'Key: Value'.")
+            trailers.append(t_clean)
+
+    allow_protected = bool(args.get("allow_protected_branch", False))
+    skip_quality_gate = bool(args.get("skip_quality_gate", False))
+
+    # Validate every explicit file path (no wildcards, no '.', no .git, no .env/secrets)
+    rel_files: list[str] = []
+    seen: set[str] = set()
+    for raw_f in raw_files:
+        if not isinstance(raw_f, str) or not raw_f.strip():
+            raise ValueError("Each entry in 'files' must be a non-empty path string.")
+        f_str = raw_f.strip()
+        if f_str.startswith("-") or f_str in (".", "./", "*", "**") or any(ch in f_str for ch in ("*", "?", "\x00")):
+            raise PermissionError(f"Invalid path '{f_str}' in git_commit: globs, '.', and flags are blocked.")
+        full_path = ctx.guard.resolve_new_file(f_str, base_dir=project_dir)
+        _assert_safe_write_target(full_path, project_dir, ctx.config.allow_dotenv_read)
+        rel = os.path.relpath(full_path, project_dir).replace(os.sep, "/")
+        if rel == ".":
+            raise PermissionError("Staging entire repo '.' is blocked; list explicit file paths.")
+        if rel not in seen:
+            seen.add(rel)
+            rel_files.append(rel)
+
+    current_branch = _git_current_branch(project_dir, ctx)
+    if not current_branch or current_branch == "HEAD":
+        return {"ok": False, "error": "Detached HEAD: checkout a branch before committing."}
+    if not allow_protected and current_branch.lower() in PROTECTED_PUSH_BRANCHES:
+        raise PermissionError(
+            f"Direct commit to protected branch '{current_branch}' is blocked by default. "
+            "Create a feature branch with git_checkout(create=True) or pass allow_protected_branch=true."
+        )
+
+    # Index hygiene: refuse if unrelated files are already staged in the git index
+    staged_res = ctx.runner.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if staged_res.get("ok"):
+        already_staged = [ln.strip() for ln in (staged_res.get("stdout") or "").splitlines() if ln.strip()]
+        unrelated = [f for f in already_staged if f not in seen]
+        if unrelated:
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "already_staged_other_files": unrelated,
+                "error": (
+                    f"Index already has {len(unrelated)} unrelated staged file(s): {unrelated}. "
+                    "Include them in 'files' or unstage them before calling git_commit."
+                ),
+            }
+
+    # Stateful Quality Gate (matching git_push)
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    gate_status = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    if not skip_quality_gate and not gate_status["ready_to_push"]:
+        missing = gate_status["missing_checks"]
+        next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
+        return {
+            "ok": False,
+            "quality_gate_blocked": True,
+            "project_dir": project_dir,
+            "branch": current_branch,
+            "error": (
+                f"Stateful Quality Gate blocked git_commit: current workspace fingerprint ({fp['fingerprint']}) "
+                f"is missing verified check(s): {missing}. Run them first or pass skip_quality_gate=true to override."
+            ),
+            "quality_gate": gate_status,
+            "next_action": build_next_action(
+                action="call_tool",
+                tool=next_tool,
+                args={"project_dir": project_dir} if next_tool == "check_compliance" else None,
+                recommended_tools=["check_compliance", "run_verify", "job_start"],
+                ask_user=False,
+                reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_commit.",
+            ),
+        }
+
+    add_res = ctx.runner.run(["git", "add", "--", *rel_files], cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
+    if not add_res.get("ok"):
+        return {
+            "ok": False,
+            "project_dir": project_dir,
+            "stage": "git_add",
+            "error": redact_secrets(add_res.get("stderr") or add_res.get("error") or "git add failed."),
+        }
+
+    commit_cmd = ["git", "commit", "-m", subject]
+    body_blocks: list[str] = []
+    if body:
+        body_blocks.append(body)
+    if trailers:
+        body_blocks.append("\n".join(trailers))
+    if body_blocks:
+        commit_cmd.extend(["-m", "\n\n".join(body_blocks)])
+    commit_cmd.extend(["--", *rel_files])
+
+    commit_res = ctx.runner.run(commit_cmd, cwd=project_dir, timeout_sec=60, req_id=ctx.req_id)
+    if not commit_res.get("ok"):
+        return {
+            "ok": False,
+            "project_dir": project_dir,
+            "branch": current_branch,
+            "stage": "git_commit",
+            "exit_code": commit_res.get("exit_code"),
+            "stdout": redact_secrets(truncate_output(commit_res.get("stdout") or "", limit=6_000)),
+            "stderr": redact_secrets(truncate_output(commit_res.get("stderr") or "", limit=6_000)),
+        }
+
+    sha_res = ctx.runner.run(["git", "rev-parse", "HEAD"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    full_sha = (sha_res.get("stdout") or "").strip() if sha_res.get("ok") else ""
+    short_sha = full_sha[:7] if full_sha else ""
+    return {
+        "ok": True,
+        "project_dir": project_dir,
+        "branch": current_branch,
+        "sha": full_sha,
+        "short_sha": short_sha,
+        "files_committed": rel_files,
+        "quality_gate": gate_status,
+        "exit_code": 0,
+        "stdout": redact_secrets(truncate_output(commit_res.get("stdout") or "", limit=4_000)),
+        "stderr": redact_secrets(truncate_output(commit_res.get("stderr") or "", limit=4_000)),
+    }
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="apply_patch",
@@ -971,4 +1284,75 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         handler=_handle_git_push,
+    )
+    registry.register_tool(
+        name="git_checkout",
+        description=(
+            "Safely switch to an existing branch or create a new branch inside an approved git repository. "
+            "Blocks --force/--orphan/flag injection and refuses dirty worktrees when switching branches or branching from another start_point unless allow_dirty=true."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "branch": {"type": "string", "description": "Target branch name to switch to or create."},
+                "create": {"type": "boolean", "default": False, "description": "Create a new branch (-b)."},
+                "start_point": {"type": "string", "description": "Optional base ref/branch when create=true."},
+                "allow_dirty": {"type": "boolean", "default": False, "description": "Allow checkout even with uncommitted changes."},
+            },
+            "required": ["project_dir", "branch"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_git_checkout,
+    )
+    registry.register_tool(
+        name="git_pull",
+        description=(
+            "Safely pull from a configured git remote via LaunchAgent (supports ~/.ssh and ssh-agent). "
+            "Defaults to --ff-only, requires a clean working tree, and blocks raw URLs and destructive flags."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "remote": {"type": "string", "default": "origin", "description": "Configured git remote name (default: origin)."},
+                "branch": {"type": "string", "description": "Optional remote branch name to pull."},
+                "ff_only": {"type": "boolean", "default": True, "description": "Require fast-forward only (--ff-only, default true)."},
+                "timeout_sec": {"type": "integer", "default": 60, "description": "Timeout in seconds (5-180)."},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        handler=_handle_git_pull,
+    )
+    registry.register_tool(
+        name="git_commit",
+        description=(
+            "Stage only explicitly listed files (never git add -A) and create a git commit with repo pre-commit hooks "
+            "(never --no-verify or --amend). Blocks direct commits to main/master by default, prevents bundling unrelated "
+            "pre-staged files, and enforces the Stateful Quality Gate unless skip_quality_gate=true."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Explicit list of file paths inside project_dir to stage and commit.",
+                },
+                "subject": {"type": "string", "description": "Single-line commit subject (<= 200 chars)."},
+                "body": {"type": "string", "description": "Optional commit body."},
+                "trailers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of 'Key: Value' trailers (e.g. 'Co-authored-by: ...').",
+                },
+                "allow_protected_branch": {"type": "boolean", "default": False, "description": "Explicitly allow committing directly to main/master."},
+                "skip_quality_gate": {"type": "boolean", "default": False, "description": "Explicitly bypass Stateful Quality Gate check."},
+            },
+            "required": ["project_dir", "files", "subject"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_git_commit,
     )

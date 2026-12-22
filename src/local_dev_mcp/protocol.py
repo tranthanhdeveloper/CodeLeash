@@ -336,13 +336,22 @@ class MCPServer:
         try:
             payload = spec.handler(arguments, ctx)
             is_err = not bool(payload.get("ok", True))
+            extra_blocks: list[dict[str, Any]] = []
+            clean_payload = payload
+            if isinstance(payload, dict) and "_mcp_content" in payload:
+                clean_payload = {k: v for k, v in payload.items() if k != "_mcp_content"}
+                raw_blocks = payload.get("_mcp_content")
+                if isinstance(raw_blocks, list):
+                    extra_blocks = [b for b in raw_blocks if isinstance(b, dict)]
+            content_blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": json.dumps(clean_payload, indent=2, ensure_ascii=False)}
+            ]
+            content_blocks.extend(extra_blocks)
             self.send_result(
                 req_id,
                 {
-                    "content": [
-                        {"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)}
-                    ],
-                    "structuredContent": payload,
+                    "content": content_blocks,
+                    "structuredContent": clean_payload,
                     "isError": is_err,
                 },
             )

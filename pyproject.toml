@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codeleash-mcp"
-version = "4.1.2"
+version = "4.2.0"
 description = "CodeLeash — Zero-dependency local MCP server & macOS LaunchAgent to enforce code compliance, atomic multi-file patching, stateful quality gates, anti-rot bug memory, and native Xcode/Docker/Node control."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import itertools
 import json
 import os
 import re
 import shutil
+import struct
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -404,6 +408,147 @@ def _handle_read_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return result
 
 
+_ALLOWED_IMAGE_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+def _verify_image_magic_and_dimensions(data: bytes, ext: str) -> tuple[str, int | None, int | None]:
+    """Validate actual file header magic bytes and extract (mime_type, width, height) using stdlib only."""
+    if ext == ".png":
+        if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("File content is not a valid PNG image (magic header mismatch).")
+        w, h = struct.unpack(">II", data[16:24])
+        return "image/png", int(w), int(h)
+    if ext in (".jpg", ".jpeg"):
+        if len(data) < 4 or not data.startswith(b"\xff\xd8\xff"):
+            raise ValueError("File content is not a valid JPEG image (magic header mismatch).")
+        w_val: int | None = None
+        h_val: int | None = None
+        i = 2
+        n = len(data)
+        while i + 4 <= n:
+            if data[i] != 0xFF:
+                break
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3) and seg_len >= 7:
+                h_val, w_val = struct.unpack(">HH", data[i + 3 : i + 7])
+                break
+            i += seg_len
+        return "image/jpeg", w_val, h_val
+    if ext == ".webp":
+        if len(data) < 16 or data[0:4] != b"RIFF" or data[8:12] != b"WEBP":
+            raise ValueError("File content is not a valid WebP image (magic header mismatch).")
+        chunk = data[12:16]
+        w_val = None
+        h_val = None
+        if chunk == b"VP8X" and len(data) >= 30:
+            w_val = 1 + int.from_bytes(data[24:27], "little")
+            h_val = 1 + int.from_bytes(data[27:30], "little")
+        elif chunk == b"VP8 " and len(data) >= 30:
+            w_val = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h_val = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+        elif chunk == b"VP8L" and len(data) >= 25:
+            b0, b1, b2, b3 = data[21], data[22], data[23], data[24]
+            w_val = 1 + (((b1 & 0x3F) << 8) | b0)
+            h_val = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+        return "image/webp", w_val, h_val
+    raise ValueError(f"Unsupported image extension: '{ext}'. Allowed: {sorted(_ALLOWED_IMAGE_MIMES.keys())}")
+
+
+def _maybe_resize_image_with_sips(
+    file_path: str,
+    raw_bytes: bytes,
+    ext: str,
+    width: int | None,
+    height: int | None,
+    max_dimension: int,
+) -> tuple[bytes, int | None, int | None, bool]:
+    """Resize oversized images via macOS built-in /usr/bin/sips (zero dependencies). Falls back safely."""
+    if max_dimension <= 0:
+        return raw_bytes, width, height, False
+    if width is not None and height is not None and max(width, height) <= max_dimension:
+        return raw_bytes, width, height, False
+    sips_bin = shutil.which("sips") or ("/usr/bin/sips" if os.path.isfile("/usr/bin/sips") else None)
+    if not sips_bin:
+        return raw_bytes, width, height, False
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = os.path.join(tmp_dir, f"resized{ext}")
+            proc = subprocess.run(
+                [sips_bin, "-Z", str(max_dimension), file_path, "--out", out_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and os.path.isfile(out_path):
+                resized_bytes = Path(out_path).read_bytes()
+                if resized_bytes:
+                    _, rw, rh = _verify_image_magic_and_dimensions(resized_bytes, ext)
+                    return resized_bytes, rw, rh, True
+    except Exception:
+        pass
+    return raw_bytes, width, height, False
+
+
+def _handle_read_image(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    base_dir = ctx.guard.resolve_dir(args["project_dir"]) if args.get("project_dir") else None
+    file_path = ctx.guard.resolve_file(args.get("file_path", ""), base_dir=base_dir)
+    ext = Path(file_path).suffix.lower()
+    if ext not in _ALLOWED_IMAGE_MIMES:
+        raise ValueError(
+            f"Unsupported image format '{ext or '(none)'}'. Allowed: {sorted(_ALLOWED_IMAGE_MIMES.keys())}."
+        )
+
+    orig_size = os.path.getsize(file_path)
+    if orig_size <= 0:
+        raise ValueError("Image file is empty.")
+    if orig_size > MAX_READ_FILE_BYTES:
+        raise ValueError(f"Image too large to read ({orig_size} bytes > {MAX_READ_FILE_BYTES} bytes limit).")
+
+    raw_bytes = Path(file_path).read_bytes()
+    mime_type, orig_w, orig_h = _verify_image_magic_and_dimensions(raw_bytes, ext)
+
+    raw_max_dim = int(args.get("max_dimension", 1024))
+    max_dimension = 0 if raw_max_dim <= 0 else max(64, min(raw_max_dim, 2048))
+    out_bytes, out_w, out_h, resized = _maybe_resize_image_with_sips(
+        file_path, raw_bytes, ext, orig_w, orig_h, max_dimension
+    )
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    return {
+        "ok": True,
+        "file_path": file_path,
+        "mime_type": mime_type,
+        "width": out_w,
+        "height": out_h,
+        "original_width": orig_w,
+        "original_height": orig_h,
+        "original_size_bytes": orig_size,
+        "returned_size_bytes": len(out_bytes),
+        "resized": resized,
+        "_mcp_content": [
+            {"type": "image", "data": b64, "mimeType": mime_type},
+        ],
+    }
+
+
 def _handle_grep_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     query = args.get("query", "")
@@ -630,6 +775,29 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_read_file,
+    )
+    registry.register_tool(
+        name="read_image",
+        description=(
+            "Safely inspect an image file (.png, .jpg, .jpeg, .webp) inside an approved folder for UI mockup or "
+            "Simulator screenshot review. Verifies magic-byte headers, enforces size cap (5MB), optionally resizes "
+            "with macOS sips, and returns a standard MCP image content block."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string", "description": "Optional base approved folder for relative file_path."},
+                "file_path": {"type": "string", "description": "Path to a .png, .jpg, .jpeg, or .webp file."},
+                "max_dimension": {
+                    "type": "integer",
+                    "default": 1024,
+                    "description": "Max width/height in pixels for optional resize (64-2048, or 0 to disable).",
+                },
+            },
+            "required": ["file_path"],
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_read_image,
     )
     registry.register_tool(
         name="grep_code",
