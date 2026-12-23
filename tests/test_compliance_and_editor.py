@@ -257,6 +257,53 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.assertEqual(rb["action"], "deleted_created_file")
         self.assertFalse((self.project / "src" / "ui" / "dup_helper.py").exists())
 
+    def test_apply_patch_check_duplicates_false_and_repo_rules_fail_fast(self) -> None:
+        dup_code = (
+            "def my_money_formatter(x: float) -> str:\n"
+            "    rounded = int(round(x))\n"
+            "    formatted = f'{rounded:,}'.replace(',', '.')\n"
+            "    suffix = ' VND'\n"
+            "    result = formatted + suffix\n"
+            "    return result\n"
+        )
+        res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/fast_helper.py",
+                "create_content": dup_code,
+                "check_duplicates": False,
+            },
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["warnings"], [])
+
+        # Repo-local .agent/rules/run_checks.py fails fast inside check_compliance
+        rules_script = self.project / ".agent" / "rules" / "run_checks.py"
+        rules_script.parent.mkdir(parents=True, exist_ok=True)
+        rules_script.write_text("import sys\nprint('nesting depth 4 > max 3', file=sys.stderr)\nsys.exit(1)\n", encoding="utf-8")
+        comp_fail = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/fast_helper.py"], "check_duplicates": False},
+        )
+        self.assertFalse(comp_fail["ok"])
+        self.assertTrue(comp_fail["repo_rules"]["detected"])
+        self.assertFalse(comp_fail["repo_rules"]["passed"])
+        self.assertTrue(any(e["rule_id"] == "repo-rules-check" for e in comp_fail["errors"]))
+
+        # Passing run_repo_rules=False bypasses the repo script cleanly
+        comp_skip = self._call_tool(
+            "check_compliance",
+            {
+                "project_dir": str(self.project),
+                "files": ["src/ui/fast_helper.py"],
+                "check_duplicates": False,
+                "run_repo_rules": False,
+            },
+        )
+        self.assertTrue(comp_skip["ok"])
+        self.assertFalse(comp_skip["repo_rules"]["detected"])
+
 
 if __name__ == "__main__":
     unittest.main()

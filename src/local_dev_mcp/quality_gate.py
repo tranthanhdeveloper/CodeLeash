@@ -161,6 +161,33 @@ class QualityGateStore:
         finally:
             conn.close()
 
+    def carry_forward(
+        self,
+        *,
+        project_dir: str,
+        from_fingerprint: str,
+        to_fingerprint: str,
+    ) -> int:
+        """Carry forward passed stamps from a verified pre-commit tree to the post-commit tree."""
+        if not from_fingerprint or not to_fingerprint or from_fingerprint == to_fingerprint:
+            return 0
+        norm_dir = os.path.realpath(project_dir)
+        now = time.time()
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE stamps
+                SET fingerprint = ?, updated_at = ?
+                WHERE project_dir = ? AND fingerprint = ? AND passed = 1
+                """,
+                (to_fingerprint, now, norm_dir, from_fingerprint),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+
     def check(self, project_dir: str, current_fingerprint: str) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         conn = self._connect()

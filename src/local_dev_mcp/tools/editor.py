@@ -171,6 +171,7 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     create_content = args.get("create_content")
     overwrite = bool(args.get("overwrite", False))
     verify_compliance = bool(args.get("verify_compliance", True))
+    check_duplicates = bool(args.get("check_duplicates", True))
     allow_violations = bool(args.get("allow_violations", False))
 
     if edits is None and create_content is None:
@@ -283,7 +284,7 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             after_text,
             policy=pol,
             indexer=indexer,
-            run_duplicate_check=True,
+            run_duplicate_check=check_duplicates,
         )
         if not compliance_report["ok"] and not allow_violations:
             # Automatically roll back the file so working tree stays clean
@@ -369,6 +370,7 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     raw_files = args.get("files")
     verify_compliance = bool(args.get("verify_compliance", True))
+    check_duplicates = bool(args.get("check_duplicates", True))
     allow_violations = bool(args.get("allow_violations", False))
 
     if not isinstance(raw_files, list) or not raw_files:
@@ -523,7 +525,7 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
                 item["after_text"],
                 policy=pol,
                 indexer=indexer,
-                run_duplicate_check=True,
+                run_duplicate_check=check_duplicates,
                 skip_sync=True,
             )
             if rep["errors"]:
@@ -1265,6 +1267,17 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     sha_res = ctx.runner.run(["git", "rev-parse", "HEAD"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
     full_sha = (sha_res.get("stdout") or "").strip() if sha_res.get("ok") else ""
     short_sha = full_sha[:7] if full_sha else ""
+
+    # Carry forward verified Quality Gate stamps from pre-commit tree to post-commit tree
+    # so git_push and github_pr_create stay verified without requiring skip_quality_gate=true.
+    gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    post_fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    carried_stamps = gate_store.carry_forward(
+        project_dir=project_dir,
+        from_fingerprint=fp["fingerprint"],
+        to_fingerprint=post_fp["fingerprint"],
+    )
+    post_gate_status = gate_store.check(project_dir, post_fp["fingerprint"])
     return {
         "ok": True,
         "project_dir": project_dir,
@@ -1272,7 +1285,8 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "sha": full_sha,
         "short_sha": short_sha,
         "files_committed": rel_files,
-        "quality_gate": gate_status,
+        "quality_gate": post_gate_status,
+        "quality_gate_stamps_carried": carried_stamps,
         "exit_code": 0,
         "stdout": redact_secrets(truncate_output(commit_res.get("stdout") or "", limit=4_000)),
         "stderr": redact_secrets(truncate_output(commit_res.get("stderr") or "", limit=4_000)),
@@ -1308,6 +1322,11 @@ def register(registry: Registry) -> None:
                 "create_content": {"type": "string", "description": "Full content when creating a new file."},
                 "overwrite": {"type": "boolean", "default": False},
                 "verify_compliance": {"type": "boolean", "default": True},
+                "check_duplicates": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Set to false on large monorepos to skip duplicate-code scanning while keeping syntax/banned-call/boundary checks.",
+                },
                 "allow_violations": {"type": "boolean", "default": False},
             },
             "required": ["project_dir", "file_path"],
@@ -1352,6 +1371,11 @@ def register(registry: Registry) -> None:
                     },
                 },
                 "verify_compliance": {"type": "boolean", "default": True},
+                "check_duplicates": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Set to false on large monorepos to skip duplicate-code scanning while keeping syntax/banned-call/boundary checks.",
+                },
                 "allow_violations": {"type": "boolean", "default": False},
             },
             "required": ["project_dir", "files"],

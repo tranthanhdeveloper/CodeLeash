@@ -42,7 +42,7 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Run tests and lint checks",
             "recommended_tools": ["run_verify", "node_test", "xcode_test", "job_start"],
             "ask_user": False,
-            "instruction": "Run relevant tests/lint; use job_start + job_status(wait_sec=25) for commands >30s.",
+            "instruction": "Run relevant tests/lint; use job_start + job_status(wait_sec=12) for commands >30s.",
         },
         {
             "id": "compliance_audit",

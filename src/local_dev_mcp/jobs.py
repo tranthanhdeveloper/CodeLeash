@@ -20,7 +20,8 @@ from .config import ServerConfig, build_macos_path, redact_secrets
 from .runner import kill_process_group
 
 JOB_LOG_RING_SIZE = 500
-MAX_POLL_WAIT_SEC = 45  # Always stays safely under ~60s MCP client timeouts
+DEFAULT_POLL_WAIT_SEC = 12  # Safely under ~15-20s desktop MCP client RPC timeouts
+MAX_POLL_WAIT_SEC = 45  # Upper bound for clients with longer RPC timeouts
 MAX_JOB_TIMEOUT_SEC = 1800
 MAX_CONCURRENT_JOBS = 4
 
@@ -539,11 +540,11 @@ class JobManager:
         if st == "running":
             out["next_step"] = (
                 f"Still running ({out['duration_sec']}s elapsed). "
-                f"Call job_status(job_id='{meta['job_id']}', wait_sec=25) to continue waiting."
+                f"Call job_status(job_id='{meta['job_id']}', wait_sec={DEFAULT_POLL_WAIT_SEC}) to continue waiting."
             )
         return out
 
-    def status(self, job_id: str, *, wait_sec: int = 25, tail_lines: int = 80) -> dict[str, Any]:
+    def status(self, job_id: str, *, wait_sec: int = DEFAULT_POLL_WAIT_SEC, tail_lines: int = 80) -> dict[str, Any]:
         eff_wait = max(0, min(int(wait_sec), MAX_POLL_WAIT_SEC))
         with self._lock:
             job = self._jobs.get(job_id)
@@ -555,7 +556,7 @@ class JobManager:
             if res["status"] == "running":
                 res["next_step"] = (
                     f"Still running ({res['duration_sec']}s elapsed). "
-                    f"Call job_status(job_id='{job_id}', wait_sec=25) to continue waiting."
+                    f"Call job_status(job_id='{job_id}', wait_sec={DEFAULT_POLL_WAIT_SEC}) to continue waiting."
                 )
             return res
 
@@ -615,7 +616,10 @@ class JobManager:
                     kill_process_group(job.proc)
                     job.done_event.wait(timeout=5)
             self._persist_job(job)
-            return job.summary_dict(tail_lines=40)
+            res = job.summary_dict(tail_lines=40)
+            res["ok"] = True
+            res["cancelled"] = res.get("status") == "cancelled"
+            return res
 
         meta = self._read_meta_dict(job_id)
         if meta is not None:
@@ -625,6 +629,8 @@ class JobManager:
                 agent_res = call_agent_job_cancel(self.config, job_id)
                 if agent_res.get("job_id"):
                     agent_res["execution_backend"] = "launch_agent"
+                    agent_res["ok"] = True
+                    agent_res["cancelled"] = agent_res.get("status") == "cancelled"
                     meta["status"] = "cancelled"
                     meta["finished_at"] = time.time()
                     self._write_meta_dict(meta)
@@ -638,7 +644,10 @@ class JobManager:
             meta["status"] = "cancelled"
             meta["finished_at"] = time.time()
             self._write_meta_dict(meta)
-            return self._summary_from_meta(meta, tail_lines=40)
+            res = self._summary_from_meta(meta, tail_lines=40)
+            res["ok"] = True
+            res["cancelled"] = True
+            return res
 
         if self._agent_reachable():
             from .agent import call_agent_job_cancel
@@ -646,6 +655,8 @@ class JobManager:
             agent_res = call_agent_job_cancel(self.config, job_id)
             if agent_res.get("job_id"):
                 agent_res["execution_backend"] = "launch_agent"
+                agent_res["ok"] = True
+                agent_res["cancelled"] = agent_res.get("status") == "cancelled"
                 return agent_res
 
         raise ValueError(f"Unknown job_id: {job_id}")

@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from ..failure_parser import parse_test_failures
+from .. import jobs as _jobs_mod
 from ..jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
+
+DEFAULT_POLL_WAIT_SEC = int(getattr(_jobs_mod, "DEFAULT_POLL_WAIT_SEC", 12))
 from ..lessons import LessonStore
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
@@ -116,7 +119,7 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
             action="poll",
             ask_user=False,
             tool="job_status",
-            args={"job_id": res["job_id"], "wait_sec": 25},
+            args={"job_id": res["job_id"], "wait_sec": DEFAULT_POLL_WAIT_SEC},
             reason="Job is still running; continue polling job_status automatically until completion.",
         )
         return res
@@ -178,7 +181,7 @@ def _handle_job_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     job_id = str(args.get("job_id", "")).strip()
     if not job_id:
         raise ValueError("Missing required parameter: job_id.")
-    wait_sec = int(args.get("wait_sec", 25))
+    wait_sec = int(args.get("wait_sec", DEFAULT_POLL_WAIT_SEC))
     tail_lines = int(args.get("tail_lines", 80))
     res = _jobs_for(ctx).status(job_id, wait_sec=wait_sec, tail_lines=tail_lines)
     return _attach_job_postprocessing(res, ctx)
@@ -204,7 +207,7 @@ def register(registry: Registry) -> None:
         description=(
             "Start a long-running build, Docker image build, full test suite, or repo check script "
             "(e.g. 'docker build', 'pytest --cov', 'xcodebuild test', 'python3 .agent/rules/run_checks.py') "
-            "asynchronously so it NEVER hits the ~60s MCP client timeout. Poll with job_status(job_id, wait_sec=25)."
+            f"asynchronously so it NEVER hits MCP client timeouts. Poll with job_status(job_id, wait_sec={DEFAULT_POLL_WAIT_SEC})."
         ),
         input_schema={
             "type": "object",
@@ -225,14 +228,14 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="job_status",
         description=(
-            f"Wait up to {MAX_POLL_WAIT_SEC}s (default 25s, safely under ~60s MCP client timeout) for a background job "
+            f"Wait up to {MAX_POLL_WAIT_SEC}s (default {DEFAULT_POLL_WAIT_SEC}s, safely under desktop MCP client RPC timeouts) for a background job "
             "started with job_start, returning status, duration, error highlights, and tail logs."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
-                "wait_sec": {"type": "integer", "default": 25},
+                "wait_sec": {"type": "integer", "default": DEFAULT_POLL_WAIT_SEC},
                 "tail_lines": {"type": "integer", "default": 80},
             },
             "required": ["job_id"],

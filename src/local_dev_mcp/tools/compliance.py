@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..config import MAX_READ_FILE_BYTES, is_blocked_sensitive_path
+from ..config import MAX_READ_FILE_BYTES, is_blocked_sensitive_path, redact_secrets, truncate_output
 from ..indexer import CodeIndexer, detect_language
 from ..policy import (
     AVAILABLE_PRESETS,
@@ -103,10 +103,37 @@ def _handle_init_policy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     }
 
 
+def _run_repo_rules_check(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
+    """Auto-detect and run repo-local `.agent/rules/run_checks.py` for fail-fast compliance."""
+    rel_script = ".agent/rules/run_checks.py"
+    script_path = Path(project_dir) / rel_script
+    if not script_path.is_file():
+        return {"detected": False, "passed": True}
+    # Ensure script resolves inside approved project_dir (no symlink escape)
+    ctx.guard.resolve_file(rel_script, base_dir=project_dir)
+    res = ctx.runner.run(
+        ["python3", rel_script],
+        cwd=project_dir,
+        timeout_sec=20,
+        req_id=ctx.req_id,
+    )
+    out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
+    err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
+    return {
+        "detected": True,
+        "script": rel_script,
+        "passed": bool(res.get("ok")),
+        "exit_code": res.get("exit_code"),
+        "stdout": out_txt,
+        "stderr": err_txt,
+    }
+
+
 def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     raw_files = args.get("files")
     run_dup = bool(args.get("check_duplicates", True))
+    run_repo_rules = bool(args.get("run_repo_rules", True))
 
     target_rels: list[str] = []
     if isinstance(raw_files, list) and raw_files:
@@ -157,6 +184,22 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         all_errors.extend(res["errors"])
         all_warnings.extend(res["warnings"])
 
+    repo_rules_res: dict[str, Any] = {"detected": False, "passed": True}
+    if run_repo_rules:
+        repo_rules_res = _run_repo_rules_check(project_dir, ctx)
+        if repo_rules_res.get("detected") and not repo_rules_res.get("passed"):
+            detail = repo_rules_res.get("stderr") or repo_rules_res.get("stdout") or "Repo rules check failed."
+            all_errors.append(
+                {
+                    "rule_id": "repo-rules-check",
+                    "severity": "error",
+                    "file": repo_rules_res.get("script", ".agent/rules/run_checks.py"),
+                    "line": 1,
+                    "message": f"Repo rules script failed (exit={repo_rules_res.get('exit_code')}): {detail[:400]}",
+                    "replacement": "Fix the repo rule violation(s) reported by .agent/rules/run_checks.py before running builds or committing.",
+                }
+            )
+
     passed = len(all_errors) == 0
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
     QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
@@ -194,6 +237,7 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         "warning_count": len(all_warnings),
         "errors": all_errors,
         "warnings": all_warnings,
+        "repo_rules": repo_rules_res,
         "quality_gate_fingerprint": fp["fingerprint"],
         "next_action": next_action,
     }
@@ -216,6 +260,11 @@ def register(registry: Registry) -> None:
                     "description": "Optional list of file paths. Defaults to modified/untracked files from git status.",
                 },
                 "check_duplicates": {"type": "boolean", "default": True},
+                "run_repo_rules": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Auto-detect and run repo-local .agent/rules/run_checks.py (if present) for fail-fast compliance before builds/commits.",
+                },
             },
             "required": ["project_dir"],
         },

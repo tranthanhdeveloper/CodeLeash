@@ -100,7 +100,10 @@ class TestAsyncJobs(unittest.TestCase):
             },
         )
         self.assertEqual(started["status"], "running")
+        self.assertEqual(started["next_action"]["args"]["wait_sec"], 12)
         cancelled = self._call("job_cancel", {"job_id": started["job_id"]})
+        self.assertTrue(cancelled["ok"])
+        self.assertTrue(cancelled["cancelled"])
         self.assertEqual(cancelled["status"], "cancelled")
 
     def test_blocks_python_dash_c_injection(self) -> None:

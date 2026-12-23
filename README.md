@@ -66,7 +66,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (107 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (108 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)

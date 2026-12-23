@@ -230,6 +230,18 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.assertIn("feat: update greet to hi", msg)
         self.assertIn("Reviewed-by: CodeLeash", msg)
 
+        # Quality Gate stamps must be carried forward across git_commit so git_push works WITHOUT skip_quality_gate=True
+        self.assertTrue(committed["quality_gate"]["ready_to_push"])
+        self.assertGreaterEqual(committed["quality_gate_stamps_carried"], 2)
+        pushed = self._call("git_push", {"project_dir": str(self.repo), "set_upstream": True})
+        self.assertTrue(pushed["ok"], pushed)
+
+        # Editing a file AFTER commit must invalidate the carried-forward Quality Gate stamps again
+        (self.repo / "app.py").write_text("def greet():\n    return 'bye'\n", encoding="utf-8")
+        stale_push = self._call("git_push", {"project_dir": str(self.repo)})
+        self.assertFalse(stale_push["ok"])
+        self.assertTrue(stale_push.get("quality_gate_blocked"))
+
 
 if __name__ == "__main__":
     unittest.main()
