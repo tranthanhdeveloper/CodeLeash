@@ -258,9 +258,63 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertEqual(len(captured), 1)
 
     def test_poll_wait_default_is_12s_in_start_status_and_prompts(self) -> None:
-        from codeleash.jobs import DEFAULT_POLL_WAIT_SEC
+        from unittest import mock
+        from codeleash.jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_INITIAL_WAIT_SEC, MAX_POLL_WAIT_SEC
 
         self.assertEqual(DEFAULT_POLL_WAIT_SEC, 12)
+        self.assertEqual(MAX_INITIAL_WAIT_SEC, 12)
+        self.assertEqual(MAX_POLL_WAIT_SEC, 15)
+
+        # Verify oversized initial_wait_sec (e.g. 30s) and wait_sec (e.g. 45s) are hard-clamped
+        # before reaching LaunchAgent or blocking the MCP RPC connection.
+        captured_start_waits: list[int] = []
+        captured_poll_waits: list[int] = []
+
+        def _fake_start(_cfg, payload, **_kwargs):
+            captured_start_waits.append(int(payload.get("initial_wait_sec", -1)))
+            return {
+                "ok": True,
+                "job_id": "job_clamp_test_01",
+                "name": payload["name"],
+                "cmd": payload["cmd"],
+                "cwd": payload["cwd"],
+                "status": "running",
+                "pid": 12345,
+                "duration_sec": 0.1,
+                "tail_logs": [],
+                "execution_backend": "launch_agent",
+            }
+
+        def _fake_status(_cfg, job_id, wait_sec=12, **_kwargs):
+            captured_poll_waits.append(int(wait_sec))
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "status": "done",
+                "exit_code": 0,
+                "duration_sec": 0.2,
+                "tail_logs": [],
+                "execution_backend": "launch_agent",
+            }
+
+        agent_cfg = ServerConfig(
+            allowed_roots=[str(self.project)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="always",
+        )
+        jm = JobManager(agent_cfg)
+        with mock.patch("codeleash.agent.call_agent_job_start", side_effect=_fake_start):
+            jm.start(
+                name="clamp-test",
+                cmd=["docker", "build", "-t", "clamp:test", "."],
+                cwd=str(self.project),
+                initial_wait_sec=30,
+            )
+        with mock.patch("codeleash.agent.call_agent_job_status", side_effect=_fake_status):
+            jm.status("job_clamp_test_01", wait_sec=45)
+
+        self.assertEqual(captured_start_waits, [12])
+        self.assertEqual(captured_poll_waits, [15])
         started = self._call(
             "job_start",
             {

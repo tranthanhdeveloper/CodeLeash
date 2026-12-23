@@ -24,7 +24,7 @@ from .config import (
     get_or_create_agent_token,
     read_agent_token,
 )
-from .jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
+from .jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 from .runner import CommandRunner, log_stderr
 
 AGENT_ALLOWED_BINARIES = frozenset({
@@ -134,7 +134,7 @@ def call_agent_job_start(
     timeout_sec: int = 60,
 ) -> dict[str, Any]:
     """Start a persistent async background job inside the LaunchAgent daemon."""
-    wait_hint = int(payload.get("initial_wait_sec", 5))
+    wait_hint = max(0, min(int(payload.get("initial_wait_sec", 5)), MAX_INITIAL_WAIT_SEC))
     return _call_agent_json(
         config,
         "POST",
@@ -305,7 +305,7 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                         cwd=safe_cwd,
                         timeout_sec=min(int(body.get("timeout_sec", 900)), MAX_JOB_TIMEOUT_SEC),
                         use_xcode_env=bool(body.get("use_xcode_env", False)),
-                        initial_wait_sec=min(int(body.get("initial_wait_sec", 5)), MAX_POLL_WAIT_SEC),
+                        initial_wait_sec=max(0, min(int(body.get("initial_wait_sec", 5)), MAX_INITIAL_WAIT_SEC)),
                         tail_lines=int(body.get("tail_lines", 60)),
                     )
                     res["execution_backend"] = "launch_agent"
@@ -322,7 +322,7 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 try:
                     res = state.jobs.status(
                         job_id,
-                        wait_sec=min(int(body.get("wait_sec", 25)), MAX_POLL_WAIT_SEC),
+                        wait_sec=max(0, min(int(body.get("wait_sec", DEFAULT_POLL_WAIT_SEC)), MAX_POLL_WAIT_SEC)),
                         tail_lines=int(body.get("tail_lines", 80)),
                     )
                     res["execution_backend"] = "launch_agent"

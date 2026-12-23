@@ -10,7 +10,7 @@ from typing import Any
 
 from ..failure_parser import parse_test_failures
 from .. import jobs as _jobs_mod
-from ..jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
+from ..jobs import JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 
 DEFAULT_POLL_WAIT_SEC = int(getattr(_jobs_mod, "DEFAULT_POLL_WAIT_SEC", 12))
 from ..lessons import LessonStore
@@ -364,7 +364,14 @@ def register(registry: Registry) -> None:
                 "args": {"type": "array", "items": {"type": "string"}},
                 "name": {"type": "string", "description": "Optional human-readable label for the job."},
                 "timeout_sec": {"type": "integer", "default": 900, "description": f"Max runtime in seconds (up to {MAX_JOB_TIMEOUT_SEC})."},
-                "initial_wait_sec": {"type": "integer", "default": 5, "description": f"Seconds to wait before returning (capped at {MAX_POLL_WAIT_SEC})."},
+                "initial_wait_sec": {
+                    "type": "integer",
+                    "default": 5,
+                    "description": (
+                        f"Seconds to wait before returning (hard-capped at {MAX_INITIAL_WAIT_SEC}s so job_id "
+                        "is never lost to desktop MCP client RPC timeouts)."
+                    ),
+                },
                 "tail_lines": {"type": "integer", "default": 60},
             },
             "required": ["project_dir", "binary"],
@@ -375,14 +382,18 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="job_status",
         description=(
-            f"Wait up to {MAX_POLL_WAIT_SEC}s (default {DEFAULT_POLL_WAIT_SEC}s, safely under desktop MCP client RPC timeouts) for a background job "
+            f"Wait up to {MAX_POLL_WAIT_SEC}s (default {DEFAULT_POLL_WAIT_SEC}s, hard-capped under desktop MCP client RPC timeouts) for a background job "
             "started with job_start, returning status, duration, error highlights, and tail logs."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
-                "wait_sec": {"type": "integer", "default": DEFAULT_POLL_WAIT_SEC},
+                "wait_sec": {
+                    "type": "integer",
+                    "default": DEFAULT_POLL_WAIT_SEC,
+                    "description": f"Seconds to wait before returning (hard-capped at {MAX_POLL_WAIT_SEC}s).",
+                },
                 "tail_lines": {"type": "integer", "default": 80},
             },
             "required": ["job_id"],
@@ -452,7 +463,11 @@ def register(registry: Registry) -> None:
                 },
                 "list_only": {"type": "boolean", "default": False, "description": "List configured pipelines without running."},
                 "timeout_sec": {"type": "integer", "default": 1200},
-                "initial_wait_sec": {"type": "integer", "default": 5},
+                "initial_wait_sec": {
+                    "type": "integer",
+                    "default": 5,
+                    "description": f"Seconds to wait before returning (hard-capped at {MAX_INITIAL_WAIT_SEC}s).",
+                },
                 "tail_lines": {"type": "integer", "default": 80},
             },
             "required": ["project_dir"],

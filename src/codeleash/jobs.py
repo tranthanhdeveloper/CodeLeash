@@ -21,7 +21,8 @@ from .runner import kill_process_group
 
 JOB_LOG_RING_SIZE = 500
 DEFAULT_POLL_WAIT_SEC = 12  # Safely under ~15-20s desktop MCP client RPC timeouts
-MAX_POLL_WAIT_SEC = 45  # Upper bound for clients with longer RPC timeouts
+MAX_INITIAL_WAIT_SEC = 12  # Hard cap for job_start/verify_pipeline so job_id is never lost to CLIENT_TIMEOUT
+MAX_POLL_WAIT_SEC = 15  # Hard cap for job_status polling under desktop MCP client RPC timeouts
 MAX_JOB_TIMEOUT_SEC = 1800
 MAX_CONCURRENT_JOBS = 4
 
@@ -242,7 +243,7 @@ class JobManager:
         tail_lines: int = 60,
     ) -> dict[str, Any]:
         eff_timeout = max(10, min(int(timeout_sec), MAX_JOB_TIMEOUT_SEC))
-        eff_wait = max(0, min(int(initial_wait_sec), MAX_POLL_WAIT_SEC))
+        eff_wait = max(0, min(int(initial_wait_sec), MAX_INITIAL_WAIT_SEC))
 
         if self._should_use_agent(cmd):
             from .agent import call_agent_job_start
