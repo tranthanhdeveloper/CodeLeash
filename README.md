@@ -1,8 +1,25 @@
 # CodeLeash (`v4.3.0`)
 
-**CodeLeash** is a zero-dependency, pure Python 3.9+ stdlib **Model Context Protocol (MCP)** server and macOS **LaunchAgent** harness that keeps AI coding agents (Claude Desktop, ChatGPT Desktop, Cursor, Gemini) fast, deterministic, and strictly bounded inside approved local repositories.
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.9%2B%20stdlib)-brightgreen)](#quick-start-on-macos)
+[![Platform](https://img.shields.io/badge/platform-macOS%20LaunchAgent-blue)](#architecture)
+[![MCP Tools](https://img.shields.io/badge/MCP-82%20Tools%20%C2%B7%2011%20Resources%20%C2%B7%204%20Prompts-purple)](#tool-resource--prompt-reference-82-tools--11-resources--4-prompts)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](pyproject.toml)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/tranthanhdeveloper)
 
-It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**, **Stateful Quality Gates**, **Evidence-Based Anti-Rot Bug Memory**, **Incremental SQLite FTS5/Shingle Code Intelligence**, **Agentic Workflows**, and native **Xcode / Docker / Node.js** execution — with zero third-party dependencies and zero local LLM overhead.
+> **Turn Gemini Desktop (or Claude Desktop / any MCP client) into an Antigravity-grade Agentic Coding IDE — for $0 extra, zero dependencies, and a real safety leash.**
+
+You already have Gemini or Claude. **CodeLeash** turns it into an autonomous macOS engineering harness that plans and tracks tasks across sessions, applies transactional multi-file patches, runs native **Xcode / iOS Simulator / Docker / Node.js** pipelines without timeouts, and ships clean GitHub PRs — while **enforcing** architecture boundaries, test gates, and Git safety in code instead of begging the model in prompts. *CodeLeash literally builds, tests, and ships itself from inside Gemini.*
+
+### Why CodeLeash? (Prompts Beg. CodeLeash Enforces.)
+
+| Pain Point | Prompt-Only Rules (`CLAUDE.md` / `.cursorrules`) | **CodeLeash** |
+| :--- | :--- | :--- |
+| **Architecture & code rules** | AI forgets or bypasses rules on big edits | **Atomic Compliance Gate** validates syntax, banned APIs, boundaries, size limits & duplicates — auto-rolls back the entire batch on error |
+| **Unverified commits & PRs** | AI commits/pushes without running tests | **Stateful Quality Gate** fingerprints the working tree and blocks `git_commit`, `git_push`, and `github_pr_create` until checks & tests pass |
+| **Xcode / iOS / Docker timeouts** | Sandboxed MCP blocks Simulator/Keychain or times out at ~20–60s | **Persistent macOS LaunchAgent** runs outside Seatbelt sandbox, survives client restarts, and clamps poll waits so `job_id` is never lost |
+| **Visual UI iteration** | Blind text-only edits | **Native MCP Image Blocks** (`read_image` + `xcode_simulator_control` screenshots) let Gemini/Claude inspect real UI directly |
+| **Repeating the same bugs** | Fresh chat forgets past failures | **Anti-Rot Bug Memory** injects anchored warnings on `read_file` & CI failures, and promotes lessons into permanent compliance rules |
+| **Extra subscription cost** | $20–$200/mo for another agentic IDE | **$0** — MIT licensed, 100% Python 3.9+ stdlib, 1-command install (`./scripts/install_mac.sh`) |
 
 > **Compatibility note**: CodeLeash uses unified `codeleash` / `codeleash-mcp` commands, `~/.config/codeleash`, `~/.local/state/codeleash`, and LaunchAgent label `com.codeleash.agent`. Running `./scripts/install_mac.sh` automatically migrates existing legacy `local-dev-mcp` config/state/LaunchAgent and installs a compatibility symlink so existing MCP client entries keep working seamlessly.
 
@@ -53,11 +70,11 @@ CodeLeash/
 │   ├── services.py                 # Background dev-server manager with ring-buffer logs & healthcheck
 │   ├── resources.py                # 11 live MCP resources (dev://*, docker://*, xcode://*, github://*)
 │   ├── prompts.py                  # 4 built-in MCP workflow prompts
-│   └── tools/                      # 14 modular tool packs (81 tools total)
+│   └── tools/                      # 14 modular tool packs (82 tools total)
 │       ├── workspace.py            # Roots, stack detection, overview, find/read/read_image/grep, run_verify
 │       ├── code_intel.py           # Outline, find_reusable, get_symbol_impact
 │       ├── compliance.py           # check_compliance, list_policies, init_policy
-│       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect/checkout/pull/commit/push
+│       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect/checkout/pull/commit/mv/push
 │       ├── github.py               # 12 GitHub PR, Merge, Issue, Comment & CI tools via gh CLI
 │       ├── lessons.py              # record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
 │       ├── workflow.py             # workflow_*, conversation_*, task_* orchestration
@@ -68,7 +85,7 @@ CodeLeash/
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (119 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (120 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)
@@ -185,3 +202,11 @@ Or run directly from source:
 - **Background Services (4)**: `service_start`, `service_list`, `service_logs`, `service_stop`
 - **Live MCP Resources (10)**: `dev://roots`, `dev://services`, `dev://audit/recent`, `dev://feedback/open`, `dev://workflows/active`, `dev://quality/status`, `dev://lessons/active`, `docker://containers`, `xcode://simulators`, `github://prs/open`
 - **Built-in MCP Prompts (4)**: `implement_with_compliance`, `review_changes`, `fix_failing_tests`, `review_mcp_feedback`
+
+## Support CodeLeash
+
+CodeLeash is built and maintained as a zero-dependency open-source project because I wanted Gemini and Claude to code autonomously on real macOS/iOS/Docker repos without bypassing rules, breaking git history, or requiring another $20+/mo IDE subscription.
+
+If CodeLeash saves you time, stops a broken push, or replaces a paid agentic wrapper in your daily workflow:
+- ⭐ **Star the repository** so more macOS & MCP developers can discover it.
+- ❤️ **[Sponsor on GitHub](https://github.com/sponsors/tranthanhdeveloper)** to support ongoing maintenance, new presets, and macOS/Xcode/Docker compatibility updates.
