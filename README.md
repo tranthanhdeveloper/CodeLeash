@@ -1,4 +1,4 @@
-# CodeLeash (`v4.2.1`)
+# CodeLeash (`v4.3.0`)
 
 **CodeLeash** is a zero-dependency, pure Python 3.9+ stdlib **Model Context Protocol (MCP)** server and macOS **LaunchAgent** harness that keeps AI coding agents (Claude Desktop, ChatGPT Desktop, Cursor, Gemini) fast, deterministic, and strictly bounded inside approved local repositories.
 
@@ -6,7 +6,9 @@ It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**,
 
 > **Compatibility note**: CodeLeash retains the internal Python package `local_dev_mcp`, CLI command `local-dev-mcp` (alongside the `codeleash-mcp` alias), config directory `~/.config/local-dev-mcp`, and LaunchAgent label `com.localdevmcp.agent` so existing MCP client setups continue working without breaking changes.
 
-## Key Capabilities (v4.2.1)
+## Key Capabilities (v4.3.0)
+
+- **Deterministic Compliance, Boilerplate-Aware Deduplication & Multi-Stage Pipelines (v4.3)**: Adds declarative `size_limits` (`max_file_lines`, `max_function_lines`), `exclude_globs` on `banned_calls`/`architecture_boundaries`, language-agnostic SQLite IDF boilerplate filtering in `duplicate_check` (while preventing `check_duplicates=false` from bypassing Quality Gate), `reusable_hints` on new files in `apply_patch`, declarative `repo_checks` (plus `.swiftlint.yml` auto-detection and `swiftlint`/`golangci-lint`/`ktlint` allowlisting), fail-closed `github_pr_merge`, and declarative multi-stage `verify_pipeline` with guaranteed `finally` cleanup hooks.
 
 - **Safe Git Workflow & Native MCP Image Reading (v4.2)**: `git_checkout`, `git_pull` (defaulting to `--ff-only`), and scoped `git_commit` route through the unsandboxed LaunchAgent so SSH keys, hooks, index hygiene, and the Stateful Quality Gate work seamlessly; `read_image` safely inspects `.png`/`.jpg`/`.jpeg`/`.webp` files inside `allowed_roots` (magic-byte + dimension validation, 5MB cap, optional zero-dep macOS `sips` resize) and returns native MCP `image` content blocks.
 - **Persistent Async Jobs & CLI Root Management (v4.1.2–v4.2)**: Long-running builds/tests persist via LaunchAgent `/jobs/*` endpoints and atomic disk state (`~/.local/state/local-dev-mcp/jobs/`), surviving MCP stdio process restarts; manage approved folders and live daemon verification from the CLI with `--add-root`, `--remove-root`, `--list-roots`, and `--smoke-test`.
@@ -51,22 +53,22 @@ CodeLeash/
 │   ├── services.py                 # Background dev-server manager with ring-buffer logs & healthcheck
 │   ├── resources.py                # 11 live MCP resources (dev://*, docker://*, xcode://*, github://*)
 │   ├── prompts.py                  # 4 built-in MCP workflow prompts
-│   └── tools/                      # 14 modular tool packs (79 tools total)
+│   └── tools/                      # 14 modular tool packs (81 tools total)
 │       ├── workspace.py            # Roots, stack detection, overview, find/read/read_image/grep, run_verify
 │       ├── code_intel.py           # Outline, find_reusable, get_symbol_impact
 │       ├── compliance.py           # check_compliance, list_policies, init_policy
 │       ├── editor.py               # apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect/checkout/pull/commit/push
-│       ├── github.py               # 11 GitHub PR, Issue, Comment & CI tools via gh CLI
+│       ├── github.py               # 12 GitHub PR, Merge, Issue, Comment & CI tools via gh CLI
 │       ├── lessons.py              # record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
 │       ├── workflow.py             # workflow_*, conversation_*, task_* orchestration
-│       ├── jobs.py                 # job_start, job_status, job_cancel, job_list
+│       ├── jobs.py                 # job_start, job_status, job_cancel, job_list, verify_pipeline
 │       ├── feedback.py             # submit_tool_feedback, review_tool_feedback, update_feedback_status
 │       ├── reload.py               # reload_server
 │       ├── xcode.py                # Simulators, schemes, xcode_build, xcode_test, swift_test
 │       ├── docker.py               # Docker & Docker Compose lifecycle, logs, inspect, exec, build
 │       ├── node.py                 # Auto PM detection, scripts, test, lint/typecheck, install
 │       └── processes.py            # Background service_start, service_list, service_logs, service_stop
-└── tests/                          # Standard-library unittest suite (113 tests across 19 modules)
+└── tests/                          # Standard-library unittest suite (119 tests across 19 modules)
 ```
 
 ## Security Model (Fail-Closed)

@@ -91,12 +91,21 @@ def _handle_promote_lesson_to_policy(args: dict[str, Any], ctx: ToolContext) -> 
 
     banned = list(pol.get("banned_calls") or [])
     rule_entry: dict[str, Any] = {
+        "id": f"lesson-{lesson_id}",
         "pattern": pattern,
+        "is_regex": True,
         "message": f"[Lesson {lesson_id}] {lesson['title']} — Instead: {lesson['instead_do']}",
-        "severity": severity,
+        "replacement": lesson["instead_do"],
+        "severity": "warn" if severity == "warning" else severity,
     }
-    if lesson.get("file_anchors"):
-        rule_entry["files"] = lesson["file_anchors"]
+    raw_file_globs = args.get("file_globs")
+    if isinstance(raw_file_globs, list) and raw_file_globs:
+        rule_entry["file_globs"] = [str(g) for g in raw_file_globs if str(g).strip()]
+    elif lesson.get("file_anchors"):
+        rule_entry["file_globs"] = list(lesson["file_anchors"])
+    raw_exclude = args.get("exclude_globs")
+    if isinstance(raw_exclude, list) and raw_exclude:
+        rule_entry["exclude_globs"] = [str(g) for g in raw_exclude if str(g).strip()]
 
     if not any(isinstance(b, dict) and b.get("pattern") == pattern for b in banned):
         banned.append(rule_entry)
@@ -177,6 +186,16 @@ def register(registry: Registry) -> None:
                 "anti_pattern_regex": {"type": "string"},
                 "bad_example": {"type": "string"},
                 "good_example": {"type": "string"},
+                "file_globs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional file globs this promoted rule applies to (defaults to lesson file_anchors or all files).",
+                },
+                "exclude_globs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional file globs exempted from this rule (e.g. ['**/AudioSessionController.swift']).",
+                },
                 "severity": {"type": "string", "enum": ["error", "warning"], "default": "error"},
             },
             "required": ["project_dir", "lesson_id"],

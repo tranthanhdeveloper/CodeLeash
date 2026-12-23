@@ -27,6 +27,7 @@ class _FakeRunner:
         self.gh_authenticated: bool = True
         self.pr_diff_text: str = ""
         self.ci_failed_log: str = ""
+        self.pr_view_override: dict[str, Any] | None = None
 
     def run(
         self,
@@ -95,6 +96,8 @@ class _FakeRunner:
                     "stderr": "",
                 }
             if cmd[1:3] == ["pr", "view"]:
+                if self.pr_view_override is not None:
+                    return {"ok": True, "exit_code": 0, "stdout": json.dumps(self.pr_view_override), "stderr": ""}
                 return {
                     "ok": True,
                     "exit_code": 0,
@@ -109,6 +112,8 @@ class _FakeRunner:
                     ),
                     "stderr": "",
                 }
+            if cmd[1:3] == ["pr", "merge"]:
+                return {"ok": True, "exit_code": 0, "stdout": "✓ Squashed and merged pull request #42\n", "stderr": ""}
             if cmd[1:3] == ["pr", "diff"]:
                 return {"ok": True, "exit_code": 0, "stdout": self.pr_diff_text, "stderr": ""}
             if cmd[1:3] == ["pr", "create"]:
@@ -185,7 +190,7 @@ class TestGitHubToolset(unittest.TestCase):
         assert spec is not None
         return spec.handler(args, self.ctx)
 
-    def test_all_11_github_tools_and_resource_registered(self) -> None:
+    def test_all_12_github_tools_and_resource_registered(self) -> None:
         tool_names = {t["name"] for t in self.registry.list_tools()}
         expected = {
             "github_auth_status",
@@ -195,6 +200,7 @@ class TestGitHubToolset(unittest.TestCase):
             "github_pr_diff",
             "github_pr_create",
             "github_pr_comment",
+            "github_pr_merge",
             "github_ci_status",
             "github_issue_list",
             "github_issue_view",
@@ -311,6 +317,85 @@ class TestGitHubToolset(unittest.TestCase):
         snap = res_spec.handler(self.ctx)
         self.assertEqual(len(snap["repos"]), 1)
         self.assertEqual(snap["repos"][0]["count"], 1)
+
+    def test_pr_merge_fail_closed_gates_dry_run_and_merge(self) -> None:
+        # 1. Blocks draft PR
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "WIP",
+            "state": "OPEN",
+            "isDraft": True,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [],
+        }
+        draft = self._invoke("github_pr_merge", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(draft["ok"])
+        self.assertIn("draft", draft["error"].lower())
+
+        # 2. Blocks conflicting PR
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Conflict",
+            "state": "OPEN",
+            "isDraft": False,
+            "mergeable": "CONFLICTING",
+            "statusCheckRollup": [],
+        }
+        conflict = self._invoke("github_pr_merge", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(conflict["ok"])
+        self.assertIn("conflict", conflict["error"].lower())
+
+        # 3. Blocks failing / pending CI when require_green_ci=True
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Red CI",
+            "state": "OPEN",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"name": "pytest", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
+            ],
+        }
+        red_ci = self._invoke("github_pr_merge", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(red_ci["ok"])
+        self.assertTrue(red_ci["ci_blocked"])
+        self.assertEqual(len(red_ci["failing_checks"]), 1)
+        self.assertEqual(len(red_ci["pending_checks"]), 1)
+
+        # 4. Green CI -> dry_run succeeds without calling gh pr merge
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Ready PR",
+            "state": "OPEN",
+            "isDraft": False,
+            "mergeable": "MERGEABLE",
+            "headRefName": "feat/ready",
+            "baseRefName": "main",
+            "url": "https://github.com/owner/CodeLeash/pull/42",
+            "statusCheckRollup": [{"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        dry = self._invoke(
+            "github_pr_merge",
+            {"project_dir": str(self.repo), "pr_number": 42, "method": "squash", "dry_run": True},
+        )
+        self.assertTrue(dry["ok"])
+        self.assertTrue(dry["dry_run"])
+        self.assertTrue(dry["ready_to_merge"])
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.runner.calls))
+
+        # 5. Live merge calls gh pr merge --squash --delete-branch and never --admin
+        merged = self._invoke(
+            "github_pr_merge",
+            {"project_dir": str(self.repo), "pr_number": 42, "method": "squash", "delete_branch": True},
+        )
+        self.assertTrue(merged["ok"], merged)
+        self.assertTrue(merged["merged"])
+        last_cmd = self.runner.calls[-1]
+        self.assertEqual(last_cmd[:4], ["gh", "pr", "merge", "42"])
+        self.assertIn("--squash", last_cmd)
+        self.assertIn("--delete-branch", last_cmd)
+        self.assertNotIn("--admin", last_cmd)
 
 
 if __name__ == "__main__":

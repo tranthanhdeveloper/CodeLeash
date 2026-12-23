@@ -409,6 +409,116 @@ def _handle_github_pr_comment(args: dict[str, Any], ctx: ToolContext) -> dict[st
     }
 
 
+_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
+_FAILING_CHECK_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"})
+_PENDING_CHECK_STATES = frozenset({"PENDING", "IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED"})
+
+
+def _handle_github_pr_merge(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Safely merge an open GitHub PR after verifying mergeable state and green CI checks."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    pr_number = _validate_positive_int(args.get("pr_number"), "pr_number")
+    method = str(args.get("method") or "squash").strip().lower()
+    if method not in _MERGE_METHODS:
+        raise ValueError(f"Unsupported merge method '{method}'. Choose one of {sorted(_MERGE_METHODS)}.")
+    delete_branch = bool(args.get("delete_branch", True))
+    require_green_ci = bool(args.get("require_green_ci", True))
+    dry_run = bool(args.get("dry_run", False))
+    repo = _validate_repo_arg(args.get("repo"))
+
+    # Pre-flight inspection via gh pr view
+    view_fields = "number,title,state,isDraft,mergeable,mergeStateStatus,headRefName,baseRefName,url,statusCheckRollup"
+    view_cmd = ["gh", "pr", "view", str(pr_number), "--json", view_fields]
+    if repo:
+        view_cmd.extend(["--repo", repo])
+    view_res = ctx.runner.run(view_cmd, cwd=project_dir, timeout_sec=25, req_id=ctx.req_id)
+    if not view_res.get("ok"):
+        return _classify_gh_error(view_res)
+    try:
+        pr = json.loads(view_res.get("stdout") or "{}")
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"Failed to parse gh pr view JSON: {exc}"}
+
+    state = str(pr.get("state") or "").upper()
+    if state != "OPEN":
+        return {"ok": False, "pr_number": pr_number, "state": state, "error": f"PR #{pr_number} is '{state}', not OPEN."}
+    if pr.get("isDraft"):
+        return {"ok": False, "pr_number": pr_number, "is_draft": True, "error": f"PR #{pr_number} is still a Draft PR."}
+    mergeable = str(pr.get("mergeable") or "").upper()
+    if mergeable == "CONFLICTING":
+        return {
+            "ok": False,
+            "pr_number": pr_number,
+            "mergeable": mergeable,
+            "error": f"PR #{pr_number} has merge conflicts (mergeable=CONFLICTING). Resolve conflicts before merging.",
+        }
+
+    failing_checks: list[str] = []
+    pending_checks: list[str] = []
+    for chk in pr.get("statusCheckRollup") or []:
+        if not isinstance(chk, dict):
+            continue
+        cname = str(chk.get("name") or chk.get("context") or "check")
+        conclusion = str(chk.get("conclusion") or "").upper()
+        status = str(chk.get("status") or chk.get("state") or "").upper()
+        if conclusion in _FAILING_CHECK_STATES or status in _FAILING_CHECK_STATES:
+            failing_checks.append(f"{cname} ({conclusion or status})")
+        elif not conclusion and status in _PENDING_CHECK_STATES:
+            pending_checks.append(f"{cname} ({status})")
+
+    if require_green_ci and (failing_checks or pending_checks):
+        return {
+            "ok": False,
+            "ci_blocked": True,
+            "pr_number": pr_number,
+            "failing_checks": failing_checks,
+            "pending_checks": pending_checks,
+            "error": (
+                f"Blocked merge of PR #{pr_number}: CI is not green "
+                f"(failing={len(failing_checks)}, pending={len(pending_checks)}). "
+                "Wait for checks to pass or pass require_green_ci=false to override."
+            ),
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "ready_to_merge": True,
+            "pr_number": pr_number,
+            "title": pr.get("title"),
+            "head": pr.get("headRefName"),
+            "base": pr.get("baseRefName"),
+            "method": method,
+            "delete_branch": delete_branch,
+            "url": pr.get("url"),
+        }
+
+    merge_cmd = ["gh", "pr", "merge", str(pr_number), f"--{method}"]
+    if delete_branch:
+        merge_cmd.append("--delete-branch")
+    if repo:
+        merge_cmd.extend(["--repo", repo])
+
+    merge_res = ctx.runner.run(merge_cmd, cwd=project_dir, timeout_sec=45, req_id=ctx.req_id)
+    if not merge_res.get("ok"):
+        return _classify_gh_error(merge_res)
+
+    return {
+        "ok": True,
+        "merged": True,
+        "project_dir": project_dir,
+        "pr_number": pr_number,
+        "title": pr.get("title"),
+        "head": pr.get("headRefName"),
+        "base": pr.get("baseRefName"),
+        "method": method,
+        "delete_branch": delete_branch,
+        "url": pr.get("url"),
+        "output": redact_secrets(truncate_output((merge_res.get("stdout") or "").strip(), limit=2000)),
+    }
+
+
 def _handle_github_ci_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     repo = _validate_repo_arg(args.get("repo"))
@@ -695,6 +805,28 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         handler=_handle_github_pr_comment,
+    )
+    registry.register_tool(
+        name="github_pr_merge",
+        description=(
+            "Safely merge an open GitHub Pull Request (squash, merge, or rebase) after verifying non-draft, "
+            "mergeable state, and green CI status checks (fail-closed; never uses --admin)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "pr_number": {"type": "integer"},
+                "method": {"type": "string", "enum": ["squash", "merge", "rebase"], "default": "squash"},
+                "delete_branch": {"type": "boolean", "default": True},
+                "require_green_ci": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": False},
+                "repo": {"type": "string"},
+            },
+            "required": ["project_dir", "pr_number"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        handler=_handle_github_pr_merge,
     )
     registry.register_tool(
         name="github_ci_status",

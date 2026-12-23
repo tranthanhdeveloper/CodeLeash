@@ -337,6 +337,104 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertTrue(cancelled["cancelled"])
         self.assertEqual(cancelled["status"], "cancelled")
 
+    def test_verify_pipeline_list_only_pass_stamps_gate_and_finally_runs_on_failure(self) -> None:
+        import json
+        from local_dev_mcp.quality_gate import QualityGateStore, compute_workspace_fingerprint
+        from local_dev_mcp.runner import CommandRunner
+
+        marker = self.project / "finally_ran.txt"
+        helper_ok = self.project / "scripts" / "stage_ok.py"
+        helper_fail = self.project / "scripts" / "stage_fail.py"
+        helper_clean = self.project / "scripts" / "stage_cleanup.py"
+        helper_ok.parent.mkdir(parents=True, exist_ok=True)
+        helper_ok.write_text("print('STAGE_OK')\n", encoding="utf-8")
+        helper_fail.write_text("import sys\nprint('STAGE_BOOM', file=sys.stderr)\nsys.exit(2)\n", encoding="utf-8")
+        helper_clean.write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('cleaned', encoding='utf-8')\nprint('CLEANED')\n",
+            encoding="utf-8",
+        )
+
+        (self.project / ".mcp-policy.json").write_text(
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "pipelines": {
+                        "ship": {
+                            "stages": [
+                                {"name": "step1", "binary": "python3", "args": ["scripts/stage_ok.py"]},
+                                {"name": "step2", "binary": "python3", "args": ["scripts/stage_ok.py"]},
+                            ],
+                            "finally": [
+                                {"name": "cleanup", "binary": "python3", "args": ["scripts/stage_cleanup.py"]},
+                            ],
+                        },
+                        "failing": {
+                            "stages": [
+                                {"name": "ok_first", "binary": "python3", "args": ["scripts/stage_ok.py"]},
+                                {"name": "boom", "binary": "python3", "args": ["scripts/stage_fail.py"]},
+                                {"name": "never_reached", "binary": "python3", "args": ["scripts/stage_ok.py"]},
+                            ],
+                            "finally": [
+                                {"name": "cleanup", "binary": "python3", "args": ["scripts/stage_cleanup.py"]},
+                            ],
+                        },
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. list_only returns configured pipelines without starting a job
+        listed = self._call("verify_pipeline", {"project_dir": str(self.project), "list_only": True})
+        self.assertTrue(listed["ok"])
+        self.assertIn("ship", listed["pipelines"])
+        self.assertIn("failing", listed["pipelines"])
+
+        # 2. Passing pipeline runs all stages + finally and stamps Quality Gate
+        passed = self._call(
+            "verify_pipeline",
+            {"project_dir": str(self.project), "pipeline": "ship", "initial_wait_sec": 10},
+        )
+        self.assertTrue(passed["ok"], passed)
+        self.assertEqual(passed["status"], "done")
+        self.assertEqual(passed["exit_code"], 0)
+        summary = passed.get("pipeline_summary") or {}
+        self.assertTrue(summary.get("ok"))
+        self.assertEqual(len(summary.get("stages") or []), 2)
+        self.assertEqual(len(summary.get("finally") or []), 1)
+        self.assertTrue(marker.exists())
+        fp = compute_workspace_fingerprint(str(self.project), CommandRunner(self.cfg))["fingerprint"]
+        gate = QualityGateStore(state_dir=self.state_dir).check(str(self.project), fp)
+        self.assertTrue(gate["tests_verified"])
+
+        # 3. Failing stage stops subsequent stages but STILL executes finally cleanup
+        marker.unlink()
+        failed = self._call(
+            "verify_pipeline",
+            {"project_dir": str(self.project), "pipeline": "failing", "initial_wait_sec": 10},
+        )
+        self.assertEqual(failed["status"], "done")
+        self.assertEqual(failed["exit_code"], 1)
+        fail_summary = failed.get("pipeline_summary") or {}
+        self.assertFalse(fail_summary.get("ok"))
+        self.assertEqual(fail_summary.get("failed_stage"), "boom")
+        ran_names = [s["name"] for s in fail_summary.get("stages") or []]
+        self.assertEqual(ran_names, ["ok_first", "boom"])
+        self.assertTrue(marker.exists(), "finally cleanup stage must execute even when a stage fails")
+
+        # 4. Destructive docker compose down -v is rejected in finally_stages
+        blocked = self._call(
+            "verify_pipeline",
+            {
+                "project_dir": str(self.project),
+                "stages": [{"name": "ok", "binary": "python3", "args": ["scripts/stage_ok.py"]}],
+                "finally_stages": [{"name": "bad_clean", "binary": "docker", "args": ["compose", "down", "-v"]}],
+            },
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("blocked", blocked["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

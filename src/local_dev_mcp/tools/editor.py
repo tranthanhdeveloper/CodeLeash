@@ -312,8 +312,35 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     # Update incremental symbol index after successful write
     indexer.update_file(project_dir, rel_path)
 
+    reusable_hints: list[dict[str, Any]] = []
+    if not existed:
+        stem = Path(rel_path).stem
+        tokens = [t for t in re.split(r"[^A-Za-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", stem)) if len(t) >= 3]
+        if tokens:
+            try:
+                pol_hints = load_policy(project_dir, rel_path=rel_path)
+                found = indexer.find_reusable(
+                    project_dir,
+                    query=" ".join(tokens[:4]),
+                    reusable_paths=pol_hints.get("reusable_paths") or [],
+                    limit=5,
+                )
+                matches = found.get("matches") if isinstance(found, dict) else []
+                reusable_hints = [
+                    {
+                        "file": h.get("file"),
+                        "name": h.get("name"),
+                        "kind": h.get("kind"),
+                        "start_line": h.get("start_line"),
+                    }
+                    for h in matches
+                    if isinstance(h, dict) and h.get("file") != rel_path
+                ][:3]
+            except Exception:
+                reusable_hints = []
+
     test_integrity_warnings = check_test_regression_integrity(rel_path, before_text, after_text)
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "file": rel_path,
         "created": not existed,
@@ -330,6 +357,9 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             reason="Patch succeeded. Continue directly to the next edit or run tests/compliance verification without pausing to ask the user.",
         ),
     }
+    if reusable_hints:
+        result["reusable_hints"] = reusable_hints
+    return result
 
 
 def _save_batch_checkpoint(

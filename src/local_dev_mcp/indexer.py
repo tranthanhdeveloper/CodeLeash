@@ -1275,6 +1275,8 @@ class CodeIndexer:
         *,
         min_lines: int = 6,
         similarity_threshold: float = 0.75,
+        min_ratio_floor: float = 0.10,
+        filter_boilerplate: bool = True,
         reusable_paths: list[str] | tuple[str, ...] = DEFAULT_REUSABLE_PATHS,
         skip_sync: bool = False,
     ) -> list[dict[str, Any]]:
@@ -1299,11 +1301,34 @@ class CodeIndexer:
             if not skip_sync:
                 self._sync_with_conn(conn, root)
 
+            # Language-agnostic IDF boilerplate filtering: ignore shingles appearing across
+            # >= max(5, 25% of same-language files) so SwiftUI/React/Go/unittest boilerplate never drowns real duplicates.
+            total_lang_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM files WHERE language = ?",
+                (lang,),
+            ).fetchone()
+            total_lang_files = int(total_lang_row["c"]) if total_lang_row else 0
+            boilerplate_hashes: set[str] = set()
+            if filter_boilerplate and total_lang_files >= 5:
+                doc_freq_limit = max(5, int(total_lang_files * 0.25))
+                for start in range(0, len(hashes), 450):
+                    chunk = hashes[start : start + 450]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT hash FROM shingles WHERE language = ? AND hash IN ({placeholders}) "
+                        "GROUP BY hash HAVING COUNT(DISTINCT rel_path) >= ?",
+                        (lang, *chunk, doc_freq_limit),
+                    ).fetchall():
+                        boilerplate_hashes.add(row["hash"])
+            active_hashes = [h for h in hashes if h not in boilerplate_hashes] if boilerplate_hashes else hashes
+            if not active_hashes:
+                return []
+
             # Query inverted shingle index in chunks to stay well below SQLite's parameter limit
             hits_by_file: dict[str, list[tuple[str, int]]] = {}
             chunk_size = 450
-            for start in range(0, len(hashes), chunk_size):
-                chunk = hashes[start : start + chunk_size]
+            for start in range(0, len(active_hashes), chunk_size):
+                chunk = active_hashes[start : start + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"SELECT rel_path, hash, line FROM shingles "
@@ -1335,9 +1360,13 @@ class CodeIndexer:
             in_reusable = any(cand_rel == rp or cand_rel.startswith(rp + "/") for rp in norm_reusable)
             overlap_count = len(matched_pairs)
             cand_total = shingle_counts.get(cand_rel, overlap_count)
-            denom = min(len(target_map), cand_total)
+            denom = min(len(active_hashes), cand_total)
             ratio = overlap_count / max(denom, 1)
-            if ratio >= similarity_threshold or overlap_count >= min_blocks or (in_reusable and overlap_count >= 1):
+            if (
+                ratio >= similarity_threshold
+                or (overlap_count >= min_blocks and ratio >= min_ratio_floor)
+                or (in_reusable and overlap_count >= 1 and ratio >= min_ratio_floor)
+            ):
                 matched_pairs.sort(key=lambda item: target_map.get(item[0], 0))
                 first_hash, cand_line = matched_pairs[0]
                 findings.append(

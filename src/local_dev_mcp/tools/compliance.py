@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from ..indexer import CodeIndexer, detect_language
 from ..policy import (
     AVAILABLE_PRESETS,
     POLICY_FILENAME,
+    _matches_any_glob,
     evaluate_file_compliance,
     generate_starter_policy,
     get_scoped_rules_for_file,
@@ -103,30 +105,197 @@ def _handle_init_policy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     }
 
 
-def _run_repo_rules_check(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
-    """Auto-detect and run repo-local `.agent/rules/run_checks.py` for fail-fast compliance."""
+ALLOWED_REPO_CHECK_BINARIES: dict[str, list[str] | None] = {
+    "python3": None,  # Strictly validated: -m <allowed_mod> or repo-local .py script
+    "swiftlint": ["lint", "version"],
+    "ruff": ["check"],
+    "mypy": None,
+    "npx": ["eslint", "tsc", "biome", "prettier"],
+    "go": ["vet"],
+    "cargo": ["check", "clippy"],
+    "ktlint": None,
+    "golangci-lint": ["run"],
+}
+ALLOWED_REPO_CHECK_PY_MODS = frozenset({"unittest", "pytest", "py_compile", "mypy", "ruff"})
+
+
+def _validate_repo_check_cmd(binary: str, cmd_args: list[str], project_dir: str, ctx: ToolContext) -> list[str]:
+    if binary not in ALLOWED_REPO_CHECK_BINARIES:
+        raise PermissionError(
+            f"Binary '{binary}' is not allowlisted for repo_checks. Allowed: {sorted(ALLOWED_REPO_CHECK_BINARIES.keys())}"
+        )
+    if not isinstance(cmd_args, list) or not all(isinstance(a, str) for a in cmd_args):
+        raise ValueError("'args' in repo_checks must be an array of strings.")
+    allowed_subs = ALLOWED_REPO_CHECK_BINARIES[binary]
+    if allowed_subs is not None:
+        if not cmd_args or cmd_args[0] not in allowed_subs:
+            raise PermissionError(f"Subcommand for '{binary}' in repo_checks must be one of {allowed_subs}.")
+    if binary == "python3":
+        if not cmd_args:
+            raise PermissionError("python3 repo_check requires '-m <module>' or a repo-local .py script.")
+        if cmd_args[0] == "-m":
+            if len(cmd_args) < 2 or cmd_args[1] not in ALLOWED_REPO_CHECK_PY_MODS:
+                raise PermissionError(f"python3 -m module in repo_checks must be one of {sorted(ALLOWED_REPO_CHECK_PY_MODS)}.")
+        elif cmd_args[0].startswith("-"):
+            raise PermissionError("python3 flags like '-c' are blocked in repo_checks.")
+        else:
+            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=project_dir)
+            if not script_path.lower().endswith(".py"):
+                raise PermissionError("Only .py scripts inside project_dir may be executed via python3 repo_checks.")
+    safe_args = ctx.guard.validate_args(cmd_args, project_dir)
+    return [binary, *safe_args]
+
+
+def _run_repo_rules_check(
+    project_dir: str,
+    ctx: ToolContext,
+    *,
+    target_rels: list[str] | None = None,
+    policy: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run `.agent/rules/run_checks.py`, declarative `.mcp-policy.json` `repo_checks`, and auto-detected SwiftLint."""
+    checks_run: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    changed = target_rels or []
+    pol = policy if policy is not None else load_policy(project_dir)
+
+    # 1. Legacy/standard `.agent/rules/run_checks.py`
     rel_script = ".agent/rules/run_checks.py"
     script_path = Path(project_dir) / rel_script
-    if not script_path.is_file():
-        return {"detected": False, "passed": True}
-    # Ensure script resolves inside approved project_dir (no symlink escape)
-    ctx.guard.resolve_file(rel_script, base_dir=project_dir)
-    res = ctx.runner.run(
-        ["python3", rel_script],
-        cwd=project_dir,
-        timeout_sec=20,
-        req_id=ctx.req_id,
-    )
-    out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
-    err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
-    return {
+    legacy_meta: dict[str, Any] | None = None
+    if script_path.is_file():
+        ctx.guard.resolve_file(rel_script, base_dir=project_dir)
+        res = ctx.runner.run(["python3", rel_script], cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
+        out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
+        err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
+        passed = bool(res.get("ok"))
+        legacy_meta = {
+            "id": "agent-rules-run-checks",
+            "script": rel_script,
+            "passed": passed,
+            "exit_code": res.get("exit_code"),
+            "stdout": out_txt,
+            "stderr": err_txt,
+        }
+        checks_run.append(legacy_meta)
+        if not passed:
+            detail = err_txt or out_txt or "Repo rules check failed."
+            findings.append(
+                {
+                    "rule_id": "repo-rules-check",
+                    "severity": "error",
+                    "file": rel_script,
+                    "line": 1,
+                    "message": f"Repo rules script failed (exit={res.get('exit_code')}): {detail[:400]}",
+                    "replacement": "Fix the code violation(s) reported by .agent/rules/run_checks.py before running builds or committing.",
+                }
+            )
+
+    # 2. Declarative `repo_checks` in `.mcp-policy.json`
+    declared_binaries: set[str] = set()
+    for spec in pol.get("repo_checks") or []:
+        if not isinstance(spec, dict) or not spec.get("enabled", True):
+            continue
+        when_globs = spec.get("when_globs")
+        if isinstance(when_globs, list) and when_globs and changed:
+            if not any(_matches_any_glob(rel, when_globs) for rel in changed):
+                continue
+        cid = str(spec.get("id") or "repo-check").strip()
+        binary = str(spec.get("binary") or "").strip()
+        cmd_args = spec.get("args") or []
+        severity = "warn" if str(spec.get("severity") or "error").lower() in ("warn", "warning") else "error"
+        timeout_sec = max(5, min(int(spec.get("timeout_sec", 20)), 60))
+        declared_binaries.add(binary)
+        try:
+            cmd = _validate_repo_check_cmd(binary, cmd_args, project_dir, ctx)
+        except Exception as exc:
+            checks_run.append({"id": cid, "binary": binary, "passed": False, "error": str(exc)})
+            findings.append(
+                {
+                    "rule_id": "repo-rules-check",
+                    "severity": severity,
+                    "file": POLICY_FILENAME,
+                    "line": 1,
+                    "message": f"Invalid repo_check '{cid}': {exc}",
+                    "replacement": "Fix the repo_checks entry in .mcp-policy.json.",
+                }
+            )
+            continue
+        res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=timeout_sec, req_id=ctx.req_id)
+        out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
+        err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
+        passed = bool(res.get("ok"))
+        checks_run.append(
+            {
+                "id": cid,
+                "binary": binary,
+                "command": cmd,
+                "passed": passed,
+                "exit_code": res.get("exit_code"),
+                "stdout": out_txt,
+                "stderr": err_txt,
+            }
+        )
+        if not passed:
+            detail = err_txt or out_txt or f"repo_check '{cid}' failed."
+            findings.append(
+                {
+                    "rule_id": "repo-rules-check",
+                    "severity": severity,
+                    "file": POLICY_FILENAME,
+                    "line": 1,
+                    "message": f"Repo check '{cid}' failed (exit={res.get('exit_code')}): {detail[:400]}",
+                    "replacement": f"Fix the violation(s) reported by repo_check '{cid}' before building or committing.",
+                }
+            )
+
+    # 3. Auto-detect SwiftLint when `.swiftlint.yml` exists, Swift files changed, and swiftlint is installed
+    swift_files = [r for r in changed if r.lower().endswith(".swift")]
+    has_swiftlint_cfg = (Path(project_dir) / ".swiftlint.yml").is_file() or (Path(project_dir) / ".swiftlint.yaml").is_file()
+    if has_swiftlint_cfg and swift_files and "swiftlint" not in declared_binaries and shutil.which("swiftlint"):
+        cmd = ["swiftlint", "lint", "--quiet", *swift_files[:30]]
+        res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=25, req_id=ctx.req_id)
+        out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
+        err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
+        passed = bool(res.get("ok"))
+        checks_run.append(
+            {
+                "id": "auto-swiftlint",
+                "binary": "swiftlint",
+                "passed": passed,
+                "exit_code": res.get("exit_code"),
+                "stdout": out_txt,
+                "stderr": err_txt,
+            }
+        )
+        if not passed:
+            detail = out_txt or err_txt or "SwiftLint reported violations."
+            findings.append(
+                {
+                    "rule_id": "repo-rules-check",
+                    "severity": "error",
+                    "file": swift_files[0],
+                    "line": 1,
+                    "message": f"SwiftLint failed (exit={res.get('exit_code')}): {detail[:400]}",
+                    "replacement": "Fix the SwiftLint violations reported above and re-run check_compliance.",
+                }
+            )
+
+    if not checks_run:
+        return {"detected": False, "passed": True, "checks": []}, []
+
+    all_passed = all(c.get("passed", False) for c in checks_run)
+    summary: dict[str, Any] = {
         "detected": True,
-        "script": rel_script,
-        "passed": bool(res.get("ok")),
-        "exit_code": res.get("exit_code"),
-        "stdout": out_txt,
-        "stderr": err_txt,
+        "passed": all_passed,
+        "checks": checks_run,
     }
+    if legacy_meta is not None:
+        summary["script"] = legacy_meta["script"]
+        summary["exit_code"] = legacy_meta["exit_code"]
+        summary["stdout"] = legacy_meta["stdout"]
+        summary["stderr"] = legacy_meta["stderr"]
+    return summary, findings
 
 
 def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -184,31 +353,37 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         all_errors.extend(res["errors"])
         all_warnings.extend(res["warnings"])
 
-    repo_rules_res: dict[str, Any] = {"detected": False, "passed": True}
+    root_pol = load_policy(project_dir)
+    repo_rules_res: dict[str, Any] = {"detected": False, "passed": True, "checks": []}
     if run_repo_rules:
-        repo_rules_res = _run_repo_rules_check(project_dir, ctx)
-        if repo_rules_res.get("detected") and not repo_rules_res.get("passed"):
-            detail = repo_rules_res.get("stderr") or repo_rules_res.get("stdout") or "Repo rules check failed."
-            all_errors.append(
-                {
-                    "rule_id": "repo-rules-check",
-                    "severity": "error",
-                    "file": repo_rules_res.get("script", ".agent/rules/run_checks.py"),
-                    "line": 1,
-                    "message": f"Repo rules script failed (exit={repo_rules_res.get('exit_code')}): {detail[:400]}",
-                    "replacement": "Fix the repo rule violation(s) reported by .agent/rules/run_checks.py before running builds or committing.",
-                }
-            )
+        repo_rules_res, repo_findings = _run_repo_rules_check(
+            project_dir,
+            ctx,
+            target_rels=target_rels,
+            policy=root_pol,
+        )
+        for rf in repo_findings:
+            if rf.get("severity") == "error":
+                all_errors.append(rf)
+            else:
+                all_warnings.append(rf)
 
     passed = len(all_errors) == 0
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
-    QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
-        project_dir=project_dir,
-        kind="compliance",
-        fingerprint=fp["fingerprint"],
-        passed=passed,
-        detail=f"checked={len(checked)} errors={len(all_errors)} warnings={len(all_warnings)}",
-    )
+    dup_cfg = root_pol.get("duplicate_check") or {}
+    dup_required_for_gate = bool(dup_cfg.get("enabled", True)) and not bool(dup_cfg.get("allow_skip_in_gate", False))
+    gate_skipped_dup = (not run_dup) and dup_required_for_gate
+
+    quality_gate_stamped = False
+    if not gate_skipped_dup or not passed:
+        QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+            project_dir=project_dir,
+            kind="compliance",
+            fingerprint=fp["fingerprint"],
+            passed=passed and not gate_skipped_dup,
+            detail=f"checked={len(checked)} errors={len(all_errors)} warnings={len(all_warnings)}",
+        )
+        quality_gate_stamped = passed and not gate_skipped_dup
 
     if all_errors:
         first_err = all_errors[0]
@@ -240,7 +415,7 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
             reason="Compliance passed with 0 errors. Inspect git diff or advance the active workflow without asking the user.",
         )
 
-    return {
+    out_payload: dict[str, Any] = {
         "ok": passed,
         "project_dir": project_dir,
         "checked_files": len(checked),
@@ -251,8 +426,15 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         "warnings": all_warnings,
         "repo_rules": repo_rules_res,
         "quality_gate_fingerprint": fp["fingerprint"],
+        "quality_gate_stamped": quality_gate_stamped,
         "next_action": next_action,
     }
+    if gate_skipped_dup and passed:
+        out_payload["quality_gate_note"] = (
+            "check_duplicates=false skipped required duplicate_check; Quality Gate was NOT stamped. "
+            "Re-run check_compliance(check_duplicates=true) or set duplicate_check.allow_skip_in_gate=true in .mcp-policy.json."
+        )
+    return out_payload
 
 
 def register(registry: Registry) -> None:

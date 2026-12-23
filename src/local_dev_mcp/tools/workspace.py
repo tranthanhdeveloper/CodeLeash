@@ -43,6 +43,9 @@ ALLOWED_VERIFIERS: dict[str, list[str] | None] = {
     "go": ["test", "vet", "build"],
     "cargo": ["test", "check", "clippy", "build"],
     "ruff": ["check"],
+    "swiftlint": ["lint", "version"],
+    "golangci-lint": ["run", "version"],
+    "ktlint": None,
     "docker": ["ps", "images", "version", "info"],
 }
 

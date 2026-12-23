@@ -49,8 +49,19 @@ def default_policy() -> dict[str, Any]:
             "enabled": True,
             "min_lines": 6,
             "similarity_threshold": 0.75,
+            "min_ratio_floor": 0.10,
+            "filter_boilerplate": True,
             "severity": "warn",
+            "allow_skip_in_gate": False,
         },
+        "size_limits": {
+            "enabled": False,
+            "max_file_lines": {"warn": 350, "error": 550},
+            "max_function_lines": {"warn": 80, "error": 150},
+            "exclude_globs": ["**/Generated/**", "**/*.generated.*", "**/fixtures/**", "**/__mocks__/**"],
+        },
+        "repo_checks": [],
+        "pipelines": {},
     }
 
 
@@ -102,6 +113,12 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
         merged["scoped_rules"] = [*(parent.get("scoped_rules") or []), *child["scoped_rules"]]
     if "duplicate_check" in child and isinstance(child["duplicate_check"], dict):
         merged["duplicate_check"] = {**(parent.get("duplicate_check") or {}), **child["duplicate_check"]}
+    if "size_limits" in child and isinstance(child["size_limits"], dict):
+        merged["size_limits"] = {**(parent.get("size_limits") or {}), **child["size_limits"]}
+    if "repo_checks" in child and isinstance(child["repo_checks"], list):
+        merged["repo_checks"] = _merge_rules_by_id(parent.get("repo_checks") or [], child["repo_checks"])
+    if "pipelines" in child and isinstance(child["pipelines"], dict):
+        merged["pipelines"] = {**(parent.get("pipelines") or {}), **child["pipelines"]}
     return merged
 
 
@@ -180,6 +197,9 @@ def _scope_nested_policy(raw: dict[str, Any], prefix: str) -> dict[str, Any]:
                     nr["file_globs"] = [_prefix_glob(str(g), prefix) for g in globs]
                 else:
                     nr["file_globs"] = [f"{prefix}/**"]
+                ex_globs = nr.get("exclude_globs")
+                if isinstance(ex_globs, list) and ex_globs:
+                    nr["exclude_globs"] = [_prefix_glob(str(g), prefix) for g in ex_globs]
                 new_rules.append(nr)
             scoped[key] = new_rules
     if isinstance(raw.get("architecture_boundaries"), list):
@@ -192,6 +212,9 @@ def _scope_nested_policy(raw: dict[str, Any], prefix: str) -> dict[str, Any]:
                 nr["from_glob"] = _prefix_glob(str(nr["from_glob"]), prefix)
             else:
                 nr["from_glob"] = f"{prefix}/**"
+            ex_globs = nr.get("exclude_globs")
+            if isinstance(ex_globs, list) and ex_globs:
+                nr["exclude_globs"] = [_prefix_glob(str(g), prefix) for g in ex_globs]
             new_bounds.append(nr)
         scoped["architecture_boundaries"] = new_bounds
     if isinstance(raw.get("scoped_rules"), list):
@@ -302,7 +325,20 @@ def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir
                     "rules": ["Annotate UI-driving ViewModels with @MainActor and depend on protocols for testability."],
                 },
             ],
-            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+            "duplicate_check": {
+                "enabled": True,
+                "min_lines": 10,
+                "similarity_threshold": 0.75,
+                "min_ratio_floor": 0.12,
+                "filter_boilerplate": True,
+                "severity": "warn",
+            },
+            "size_limits": {
+                "enabled": True,
+                "max_file_lines": {"warn": 350, "error": 550},
+                "max_function_lines": {"warn": 80, "error": 150},
+                "exclude_globs": ["**/Generated/**", "**/*.generated.*", "**/*Tests.swift"],
+            },
         }
 
     if chosen == "microservices":
@@ -348,7 +384,20 @@ def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir
                     ],
                 }
             ],
-            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+            "duplicate_check": {
+                "enabled": True,
+                "min_lines": 6,
+                "similarity_threshold": 0.75,
+                "min_ratio_floor": 0.10,
+                "filter_boilerplate": True,
+                "severity": "warn",
+            },
+            "size_limits": {
+                "enabled": True,
+                "max_file_lines": {"warn": 350, "error": 550},
+                "max_function_lines": {"warn": 80, "error": 150},
+                "exclude_globs": ["**/Generated/**", "**/*.generated.*", "**/fixtures/**"],
+            },
         }
 
     if chosen == "frontend":
@@ -412,7 +461,20 @@ def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir
                     ],
                 }
             ],
-            "duplicate_check": {"enabled": True, "min_lines": 6, "similarity_threshold": 0.75, "severity": "warn"},
+            "duplicate_check": {
+                "enabled": True,
+                "min_lines": 6,
+                "similarity_threshold": 0.75,
+                "min_ratio_floor": 0.10,
+                "filter_boilerplate": True,
+                "severity": "warn",
+            },
+            "size_limits": {
+                "enabled": True,
+                "max_file_lines": {"warn": 350, "error": 550},
+                "max_function_lines": {"warn": 80, "error": 150},
+                "exclude_globs": ["**/Generated/**", "**/*.generated.*", "**/fixtures/**"],
+            },
         }
 
     # python-backend
@@ -551,6 +613,8 @@ def _check_banned_calls(
             continue
         if not _matches_any_glob(rel_path, rule.get("file_globs")):
             continue
+        if rule.get("exclude_globs") and _matches_any_glob(rel_path, rule.get("exclude_globs")):
+            continue
         rule_id = str(rule.get("id", "banned-call"))
         pattern = str(rule.get("pattern", "")).strip()
         if not pattern:
@@ -629,6 +693,8 @@ def _check_imports_and_boundaries(
             continue
         if not _matches_any_glob(rel_path, rule.get("file_globs")):
             continue
+        if rule.get("exclude_globs") and _matches_any_glob(rel_path, rule.get("exclude_globs")):
+            continue
         mod = str(rule.get("module", "")).strip()
         if not mod:
             continue
@@ -652,6 +718,8 @@ def _check_imports_and_boundaries(
             continue
         from_glob = rule.get("from_glob")
         if not from_glob or not _matches_any_glob(rel_path, [str(from_glob)]):
+            continue
+        if rule.get("exclude_globs") and _matches_any_glob(rel_path, rule.get("exclude_globs")):
             continue
 
         rule_id = str(rule.get("id", "arch-boundary"))
@@ -711,6 +779,94 @@ def _check_imports_and_boundaries(
     return violations
 
 
+def _parse_size_thresholds(raw: Any) -> tuple[int | None, int | None]:
+    """Parse scalar (error limit) or {warn, error} dict into (warn_limit, error_limit)."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = int(raw)
+        return (None, val if val > 0 else None)
+    if isinstance(raw, dict):
+        w = raw.get("warn")
+        e = raw.get("error")
+        warn_lim = int(w) if isinstance(w, (int, float)) and not isinstance(w, bool) and int(w) > 0 else None
+        err_lim = int(e) if isinstance(e, (int, float)) and not isinstance(e, bool) and int(e) > 0 else None
+        return (warn_lim, err_lim)
+    return (None, None)
+
+
+def _check_size_limits(
+    rel_path: str,
+    raw_lines: list[str],
+    symbols: list[Any],
+    size_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Enforce language-agnostic max_file_lines and max_function_lines limits."""
+    if not isinstance(size_cfg, dict) or not size_cfg.get("enabled", False):
+        return []
+    exclude_globs = size_cfg.get("exclude_globs")
+    if isinstance(exclude_globs, list) and exclude_globs and _matches_any_glob(rel_path, exclude_globs):
+        return []
+
+    violations: list[dict[str, Any]] = []
+    line_count = len(raw_lines)
+    file_warn, file_err = _parse_size_thresholds(size_cfg.get("max_file_lines"))
+    if file_err is not None and line_count > file_err:
+        violations.append(
+            {
+                "rule_id": "max-file-lines",
+                "severity": "error",
+                "file": rel_path,
+                "line": line_count,
+                "message": f"File has {line_count} lines (exceeds max_file_lines error limit of {file_err}).",
+                "replacement": "Split cohesive responsibilities into smaller focused modules or view/service files.",
+            }
+        )
+    elif file_warn is not None and line_count > file_warn:
+        violations.append(
+            {
+                "rule_id": "max-file-lines",
+                "severity": "warn",
+                "file": rel_path,
+                "line": line_count,
+                "message": f"File has {line_count} lines (exceeds max_file_lines warning threshold of {file_warn}).",
+                "replacement": "Consider extracting cohesive helpers or subviews before this file grows further.",
+            }
+        )
+
+    fn_warn, fn_err = _parse_size_thresholds(size_cfg.get("max_function_lines"))
+    if fn_warn is not None or fn_err is not None:
+        for sym in symbols:
+            kind = getattr(sym, "kind", "")
+            if kind not in ("function", "method"):
+                continue
+            start_ln = int(getattr(sym, "start_line", 1) or 1)
+            end_ln = int(getattr(sym, "end_line", start_ln) or start_ln)
+            span = max(1, end_ln - start_ln + 1)
+            name = getattr(sym, "name", "function")
+            if fn_err is not None and span > fn_err:
+                violations.append(
+                    {
+                        "rule_id": "max-function-lines",
+                        "severity": "error",
+                        "file": rel_path,
+                        "line": start_ln,
+                        "message": f"{kind.capitalize()} '{name}' spans {span} lines (exceeds max_function_lines error limit of {fn_err}).",
+                        "replacement": "Extract cohesive helper functions so each unit stays concise and testable.",
+                    }
+                )
+            elif fn_warn is not None and span > fn_warn:
+                violations.append(
+                    {
+                        "rule_id": "max-function-lines",
+                        "severity": "warn",
+                        "file": rel_path,
+                        "line": start_ln,
+                        "message": f"{kind.capitalize()} '{name}' spans {span} lines (exceeds max_function_lines warning threshold of {fn_warn}).",
+                        "replacement": "Consider decomposing this function into smaller cohesive helpers.",
+                    }
+                )
+    return violations
+
+
 def evaluate_file_compliance(
     project_dir: str,
     rel_path: str,
@@ -759,9 +915,11 @@ def evaluate_file_compliance(
                 }
             )
 
-    _lang, _symbols, import_records = extract_file_intel_detailed(norm_rel, source, py_tree=py_tree)
+    _lang, symbols, import_records = extract_file_intel_detailed(norm_rel, source, py_tree=py_tree)
     raw_lines = source.splitlines()
     sanitized_lines = strip_comments_and_strings(source, lang).splitlines()
+
+    findings.extend(_check_size_limits(norm_rel, raw_lines, symbols, pol.get("size_limits") or {}))
 
     findings.extend(
         _check_banned_calls(
@@ -792,15 +950,20 @@ def evaluate_file_compliance(
             source,
             min_lines=int(dup_cfg.get("min_lines", 6)),
             similarity_threshold=float(dup_cfg.get("similarity_threshold", 0.75)),
+            min_ratio_floor=float(dup_cfg.get("min_ratio_floor", 0.10)),
+            filter_boilerplate=bool(dup_cfg.get("filter_boilerplate", True)),
             reusable_paths=pol.get("reusable_paths") or list(DEFAULT_REUSABLE_PATHS),
             skip_sync=skip_sync,
         )
         dup_sev = str(dup_cfg.get("severity", "warn")).lower()
+        err_thresh = dup_cfg.get("error_overlap_threshold")
+        err_thresh_f = float(err_thresh) if isinstance(err_thresh, (int, float)) and not isinstance(err_thresh, bool) else None
         for d in dups:
+            sev = "error" if (err_thresh_f is not None and d["similarity"] >= err_thresh_f) else dup_sev
             findings.append(
                 {
                     "rule_id": "code-reuse-duplicate",
-                    "severity": dup_sev,
+                    "severity": sev,
                     "file": norm_rel,
                     "line": d["target_line"],
                     "message": (

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,7 @@ from ..jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 
 DEFAULT_POLL_WAIT_SEC = int(getattr(_jobs_mod, "DEFAULT_POLL_WAIT_SEC", 12))
 from ..lessons import LessonStore
+from ..policy import load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..workflow import build_next_action
@@ -36,6 +40,9 @@ ALLOWED_JOB_BINARIES: dict[str, list[str] | None] = {
     "npx": ["vitest", "jest", "tsc", "eslint", "biome", "playwright", "next", "vite"],
     "go": ["test", "vet", "build"],
     "cargo": ["test", "check", "clippy", "build"],
+    "swiftlint": ["lint", "version"],
+    "golangci-lint": ["run", "version"],
+    "ktlint": None,
     "make": None,
 }
 
@@ -125,6 +132,16 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
         return res
 
     cwd = res.get("cwd")
+    # Attach structured pipeline_summary when this job was launched by verify_pipeline
+    cmd_list = res.get("command") or []
+    if len(cmd_list) >= 3 and str(cmd_list[1]).endswith("pipeline_runner.py"):
+        spec_p = Path(str(cmd_list[2]))
+        res_p = spec_p.with_suffix(".result.json")
+        if res_p.is_file():
+            try:
+                res["pipeline_summary"] = json.loads(res_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
     if status == "done" and res.get("exit_code") == 0 and cwd:
         fp = compute_workspace_fingerprint(cwd, ctx.runner)
         QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
@@ -201,6 +218,136 @@ def _handle_job_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     return {"ok": True, "count": len(items), "jobs": items}
 
 
+def _validate_pipeline_stage(
+    spec: dict[str, Any],
+    project_dir: str,
+    ctx: ToolContext,
+    *,
+    is_finally: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(spec, dict):
+        raise ValueError("Each pipeline stage must be an object with 'binary' and optional 'args'.")
+    binary = str(spec.get("binary") or "").strip()
+    cmd_args = spec.get("args") or []
+    name = str(spec.get("name") or f"{binary} {' '.join(cmd_args[:2])}".strip())
+    stage_cwd = ctx.guard.resolve_dir(str(spec["cwd"]), base_dir=project_dir) if spec.get("cwd") else project_dir
+    timeout_sec = max(10, min(int(spec.get("timeout_sec", 600)), MAX_JOB_TIMEOUT_SEC))
+
+    # Allow safe `docker compose down` (without -v/--volumes) ONLY in `finally` cleanup stages
+    if is_finally and binary == "docker" and len(cmd_args) >= 2 and cmd_args[0] == "compose" and cmd_args[1] == "down":
+        for a in cmd_args[2:]:
+            if a in ("-v", "--volumes", "--rmi"):
+                raise PermissionError(f"Destructive flag '{a}' is blocked in pipeline finally cleanup.")
+        safe_args = ctx.guard.validate_args(cmd_args, stage_cwd)
+        cmd = [binary, *safe_args]
+    else:
+        cmd = _validate_job_command(binary, cmd_args, stage_cwd, ctx)
+
+    return {"name": name, "cmd": cmd, "cwd": stage_cwd, "timeout_sec": timeout_sec}
+
+
+def _handle_verify_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Run a declarative multi-stage verification pipeline (from .mcp-policy.json or ad-hoc stages) in 1 async job."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    pol = load_policy(project_dir)
+    pipelines = pol.get("pipelines") if isinstance(pol.get("pipelines"), dict) else {}
+
+    if bool(args.get("list_only", False)):
+        return {
+            "ok": True,
+            "project_dir": project_dir,
+            "pipelines": {
+                k: {
+                    "description": v.get("description", "") if isinstance(v, dict) else "",
+                    "stages_count": len(v.get("stages") or []) if isinstance(v, dict) else 0,
+                    "finally_count": len(v.get("finally") or []) if isinstance(v, dict) else 0,
+                }
+                for k, v in pipelines.items()
+            },
+        }
+
+    raw_stages = args.get("stages")
+    raw_finally = args.get("finally_stages")
+    pipeline_name = str(args.get("pipeline") or "").strip()
+
+    if isinstance(raw_stages, list) and raw_stages:
+        pipeline_name = pipeline_name or "adhoc"
+        stage_specs = raw_stages
+        finally_specs = raw_finally if isinstance(raw_finally, list) else []
+        default_timeout = 1200
+    else:
+        if not pipelines:
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "error": (
+                    "No 'pipelines' configured in .mcp-policy.json and no ad-hoc 'stages' provided. "
+                    "Define 'pipelines' in .mcp-policy.json or pass 'stages' explicitly."
+                ),
+            }
+        chosen_name = pipeline_name or ("default" if "default" in pipelines else next(iter(pipelines.keys())))
+        pdef = pipelines.get(chosen_name)
+        if not isinstance(pdef, dict) or not isinstance(pdef.get("stages"), list) or not pdef["stages"]:
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "available_pipelines": sorted(pipelines.keys()),
+                "error": f"Pipeline '{chosen_name}' not found or has no stages. Available: {sorted(pipelines.keys())}",
+            }
+        pipeline_name = chosen_name
+        stage_specs = pdef["stages"]
+        finally_specs = pdef.get("finally") if isinstance(pdef.get("finally"), list) else []
+        default_timeout = int(pdef.get("timeout_sec", 1200))
+
+    validated_stages = [_validate_pipeline_stage(s, project_dir, ctx, is_finally=False) for s in stage_specs]
+    validated_finally = [_validate_pipeline_stage(s, project_dir, ctx, is_finally=True) for s in finally_specs]
+
+    timeout_sec = max(10, min(int(args.get("timeout_sec", default_timeout)), MAX_JOB_TIMEOUT_SEC))
+    initial_wait_sec = int(args.get("initial_wait_sec", 5))
+    tail_lines = int(args.get("tail_lines", 80))
+
+    jobs_dir = ctx.config.audit_log_path.parent / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    run_id = f"pipeline_{int(time.time())}_{secrets.token_hex(3)}"
+    spec_path = jobs_dir / f"{run_id}.json"
+    result_path = jobs_dir / f"{run_id}.result.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "pipeline": pipeline_name,
+                "project_dir": project_dir,
+                "stages": validated_stages,
+                "finally": validated_finally,
+                "result_path": str(result_path),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    runner_script = Path(__file__).resolve().parent.parent / "pipeline_runner.py"
+    cmd = ["python3", str(runner_script), str(spec_path)]
+    res = _jobs_for(ctx).start(
+        name=f"pipeline:{pipeline_name}",
+        cmd=cmd,
+        cwd=project_dir,
+        timeout_sec=timeout_sec,
+        use_xcode_env=any(s["cmd"][0] in {"xcodebuild", "swift"} for s in validated_stages),
+        initial_wait_sec=initial_wait_sec,
+        tail_lines=tail_lines,
+    )
+    ctx.runner.write_audit(
+        {
+            "event": "verify_pipeline",
+            "pipeline": pipeline_name,
+            "job_id": res["job_id"],
+            "stages": [s["name"] for s in validated_stages],
+            "cwd": project_dir,
+        }
+    )
+    return _attach_job_postprocessing(res, ctx)
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="job_start",
@@ -260,4 +407,56 @@ def register(registry: Registry) -> None:
         input_schema={"type": "object", "properties": {}},
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_job_list,
+    )
+    registry.register_tool(
+        name="verify_pipeline",
+        description=(
+            "Execute a declarative multi-stage verification pipeline (from .mcp-policy.json 'pipelines' or explicit 'stages') "
+            "with guaranteed 'finally' cleanup hooks inside a single managed background job, returning per-stage pass/fail summaries "
+            "and automatically stamping the Stateful Quality Gate when all stages pass."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "pipeline": {"type": "string", "description": "Named pipeline in .mcp-policy.json 'pipelines' (defaults to 'default' or first defined)."},
+                "stages": {
+                    "type": "array",
+                    "description": "Optional ad-hoc stages overriding .mcp-policy.json.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
+                            "args": {"type": "array", "items": {"type": "string"}},
+                            "cwd": {"type": "string"},
+                            "timeout_sec": {"type": "integer"},
+                        },
+                        "required": ["binary"],
+                    },
+                },
+                "finally_stages": {
+                    "type": "array",
+                    "description": "Optional cleanup stages always executed even on failure (e.g. docker compose down).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
+                            "args": {"type": "array", "items": {"type": "string"}},
+                            "cwd": {"type": "string"},
+                            "timeout_sec": {"type": "integer"},
+                        },
+                        "required": ["binary"],
+                    },
+                },
+                "list_only": {"type": "boolean", "default": False, "description": "List configured pipelines without running."},
+                "timeout_sec": {"type": "integer", "default": 1200},
+                "initial_wait_sec": {"type": "integer", "default": 5},
+                "tail_lines": {"type": "integer", "default": 80},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_verify_pipeline,
     )

@@ -369,11 +369,11 @@ class TestComplianceAndEditor(unittest.TestCase):
         gate = QualityGateStore(state_dir=self.state_dir).check(str(self.project), fail_res["quality_gate_fingerprint"])
         self.assertFalse(gate["compliance_verified"])
 
-        # 2. Passing repo rules script records compliance stamp as verified
+        # 2. Passing repo rules script records compliance stamp as verified (with full duplicate check)
         rules_script.write_text("print('ALL RULES PASSED')\n", encoding="utf-8")
         pass_res = self._call_tool(
             "check_compliance",
-            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": False},
+            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": True},
         )
         self.assertTrue(pass_res["ok"], pass_res)
         self.assertTrue(pass_res["repo_rules"]["detected"])
@@ -381,6 +381,220 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.assertIn("ALL RULES PASSED", pass_res["repo_rules"]["stdout"])
         gate_ok = QualityGateStore(state_dir=self.state_dir).check(str(self.project), pass_res["quality_gate_fingerprint"])
         self.assertTrue(gate_ok["compliance_verified"])
+
+    def test_size_limits_file_and_function_warn_error_and_exclude_globs(self) -> None:
+        policy_path = self.project / ".mcp-policy.json"
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        pol["size_limits"] = {
+            "enabled": True,
+            "max_file_lines": {"warn": 15, "error": 25},
+            "max_function_lines": {"warn": 8, "error": 14},
+            "exclude_globs": ["**/generated/**"],
+        }
+        policy_path.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+
+        # 1. File over warn (18 lines) with a 10-line function -> warnings only, ok=True
+        warn_lines = ["def medium_fn(x: int) -> int:"] + [f"    x += {i}" for i in range(1, 10)] + ["    return x"]
+        warn_lines += [f"CONST_{i} = {i}" for i in range(1, 8)]
+        warn_res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/medium_view.py",
+                "create_content": "\n".join(warn_lines) + "\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertTrue(warn_res["ok"], warn_res)
+        warn_ids = {w["rule_id"] for w in warn_res["warnings"]}
+        self.assertIn("max-file-lines", warn_ids)
+        self.assertIn("max-function-lines", warn_ids)
+
+        # 2. File over error (30 lines) with 16-line function -> blocked & rolled back
+        err_lines = ["def huge_fn(x: int) -> int:"] + [f"    x += {i}" for i in range(1, 16)] + ["    return x"]
+        err_lines += [f"C_{i} = {i}" for i in range(1, 15)]
+        err_res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/huge_view.py",
+                "create_content": "\n".join(err_lines) + "\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertFalse(err_res["ok"])
+        self.assertTrue(err_res["rolled_back"])
+        err_ids = {e["rule_id"] for e in err_res["errors"]}
+        self.assertIn("max-file-lines", err_ids)
+        self.assertIn("max-function-lines", err_ids)
+
+        # 3. Excluded path bypasses size_limits cleanly
+        (self.project / "src" / "generated").mkdir(parents=True, exist_ok=True)
+        excl_res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/generated/big_gen.py",
+                "create_content": "\n".join(err_lines) + "\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertTrue(excl_res["ok"], excl_res)
+
+    def test_idf_boilerplate_filtering_and_check_duplicates_false_gate_guard(self) -> None:
+        from local_dev_mcp.quality_gate import QualityGateStore
+
+        # Create 6 files sharing identical boilerplate header block so IDF suppresses it (>= max(5, 25%))
+        boilerplate = (
+            "def common_setup_frame(ctx):\n"
+            "    ctx.begin_layout()\n"
+            "    ctx.apply_padding(12)\n"
+            "    ctx.apply_theme('dark')\n"
+            "    ctx.commit_layout()\n"
+            "    return ctx\n"
+        )
+        for idx in range(6):
+            (self.project / "src" / "ui" / f"screen_{idx}.py").write_text(
+                f"{boilerplate}\ndef unique_screen_{idx}(v: int) -> int:\n    return v + {idx}\n",
+                encoding="utf-8",
+            )
+        new_screen = f"{boilerplate}\ndef unique_screen_99(v: int) -> int:\n    return v * 99\n"
+        res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/screen_new.py",
+                "create_content": new_screen,
+            },
+        )
+        self.assertTrue(res["ok"], res)
+        dup_warns = [w for w in res["warnings"] if w["rule_id"] == "code-reuse-duplicate"]
+        self.assertEqual(dup_warns, [], f"IDF should suppress ubiquitous boilerplate, got: {dup_warns}")
+
+        # check_duplicates=False must NOT stamp Quality Gate by default when duplicate_check.enabled=True
+        skipped = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/screen_new.py"], "check_duplicates": False},
+        )
+        self.assertTrue(skipped["ok"])
+        self.assertFalse(skipped["quality_gate_stamped"])
+        self.assertTrue(skipped.get("quality_gate_note"))
+        gate = QualityGateStore(state_dir=self.state_dir).check(str(self.project), skipped["quality_gate_fingerprint"])
+        self.assertFalse(gate["compliance_verified"])
+
+        # Enabling allow_skip_in_gate=True in policy permits stamping with check_duplicates=False
+        policy_path = self.project / ".mcp-policy.json"
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        pol.setdefault("duplicate_check", {})["allow_skip_in_gate"] = True
+        policy_path.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+        allowed = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/screen_new.py"], "check_duplicates": False},
+        )
+        self.assertTrue(allowed["ok"])
+        gate2 = QualityGateStore(state_dir=self.state_dir).check(str(self.project), allowed["quality_gate_fingerprint"])
+        self.assertTrue(gate2["compliance_verified"])
+
+    def test_exclude_globs_promote_lesson_and_reusable_hints_on_new_file(self) -> None:
+        # 1. Record a bug lesson and promote it with exclude_globs
+        rec = self._call_tool(
+            "record_bug_lesson",
+            {
+                "project_dir": str(self.project),
+                "title": "Avoid print debug calls in UI",
+                "symptom": "Debug print leaks to stdout",
+                "root_cause": "Forgot to replace print() with structured logger",
+                "instead_do": "Use logger.info() instead of print()",
+                "file_anchors": ["src/ui/view.py"],
+            },
+        )
+        self.assertTrue(rec["ok"], rec)
+        promo = self._call_tool(
+            "promote_lesson_to_policy",
+            {
+                "project_dir": str(self.project),
+                "lesson_id": rec["lesson"]["lesson_id"],
+                "anti_pattern_regex": r"\bdebug_leak\s*\(",
+                "bad_example": "debug_leak('hi')",
+                "good_example": "logger.info('hi')",
+                "file_globs": ["src/ui/**/*.py"],
+                "exclude_globs": ["src/ui/legacy_*.py"],
+                "severity": "error",
+            },
+        )
+        self.assertTrue(promo["ok"], promo)
+        self.assertEqual(promo["added_rule"]["exclude_globs"], ["src/ui/legacy_*.py"])
+
+        # Blocked in normal UI file, allowed in excluded legacy file
+        blocked = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/normal.py",
+                "create_content": "def f():\n    debug_leak('x')\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertFalse(blocked["ok"])
+        allowed = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/legacy_compat.py",
+                "create_content": "def f():\n    debug_leak('x')\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertTrue(allowed["ok"], allowed)
+
+        # 2. Creating a new file whose name matches an existing reusable helper surfaces reusable_hints
+        hint_res = self._call_tool(
+            "apply_patch",
+            {
+                "project_dir": str(self.project),
+                "file_path": "src/ui/MoneyFormatter.py",
+                "create_content": "def render_label(v: str) -> str:\n    return v.strip()\n",
+                "check_duplicates": False,
+            },
+        )
+        self.assertTrue(hint_res["ok"], hint_res)
+        hint_files = [h["file"] for h in hint_res.get("reusable_hints") or []]
+        self.assertIn("src/utils/money.py", hint_files)
+
+    def test_declarative_repo_checks_with_when_globs(self) -> None:
+        checker = self.project / "scripts" / "check_ui.py"
+        checker.parent.mkdir(parents=True, exist_ok=True)
+        checker.write_text("import sys\nprint('UI CHECK FAILED', file=sys.stderr)\nsys.exit(1)\n", encoding="utf-8")
+
+        policy_path = self.project / ".mcp-policy.json"
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        pol["repo_checks"] = [
+            {
+                "id": "ui-custom-check",
+                "command": ["python3", "scripts/check_ui.py"],
+                "when_globs": ["src/ui/**/*.py"],
+                "severity": "error",
+            }
+        ]
+        policy_path.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+
+        # Non-matching file does not trigger ui-custom-check
+        res_skip = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/utils/money.py"]},
+        )
+        self.assertTrue(res_skip["ok"], res_skip)
+        self.assertEqual(res_skip["repo_rules"]["checks"], [])
+
+        # Matching UI file triggers ui-custom-check and fails compliance
+        res_fail = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/view.py"]},
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(len(res_fail["repo_rules"]["checks"]), 1)
+        self.assertEqual(res_fail["repo_rules"]["checks"][0]["id"], "ui-custom-check")
+        self.assertFalse(res_fail["repo_rules"]["checks"][0]["passed"])
 
 
 if __name__ == "__main__":
