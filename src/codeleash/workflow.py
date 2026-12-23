@@ -781,7 +781,14 @@ class WorkflowStore:
             # Locate target step
             if mode == "dag":
                 ready_steps = compute_ready_ids(steps, id_key="id")
-                target_id = step_id.strip() if step_id and step_id.strip() else (ready_steps[0] if ready_steps else "")
+                if step_id and step_id.strip():
+                    target_id = step_id.strip()
+                elif clean_outcome == "reset":
+                    blocked_step = next((s["id"] for s in steps if s.get("status") == "blocked"), None)
+                    retrying_step = next((s["id"] for s in steps if s.get("status") == "retrying"), None)
+                    target_id = blocked_step or retrying_step or (ready_steps[0] if ready_steps else "")
+                else:
+                    target_id = ready_steps[0] if ready_steps else ""
                 target_idx = next((i for i, s in enumerate(steps) if s["id"] == target_id), None)
                 if target_idx is None:
                     return {
@@ -905,9 +912,12 @@ class WorkflowStore:
                 cur["skip_reason"] = ""
                 if clean_note:
                     cur["note"] = clean_note
-                status = "active"
                 if mode == "dag":
+                    has_other_blocked = any(s.get("status") == "blocked" for s in steps)
+                    status = "blocked" if has_other_blocked else "active"
                     idx = target_idx
+                else:
+                    status = "active"
             else:
                 cur["attempts"] = int(cur.get("attempts", 0)) + 1
                 cur["last_error"] = clean_err or clean_note or "Step failed."
@@ -1270,26 +1280,11 @@ class WorkflowStore:
                             f"Task '{clean_tid}' belongs to project '{existing['project_dir']}', not '{norm_dir}'."
                         )
 
-            # Ensure parent conversation exists and matches project_dir
-            conv_row = conn.execute(
-                "SELECT conversation_id, project_dir FROM conversations WHERE conversation_id = ?",
-                (cid,),
-            ).fetchone()
-            if conv_row is None:
-                auto_title = redact_secrets((title or "").strip())[:120] or cid
-                auto_branch = redact_secrets((git_branch or "").strip())[:255]
-                auto_meta = _sanitize_metadata({"client": client_name}) if client_name else {}
-                conn.execute(
-                    """
-                    INSERT INTO conversations (conversation_id, project_dir, git_branch, title, summary, status, metadata_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, '', 'active', ?, ?, ?)
-                    """,
-                    (cid, norm_dir, auto_branch, auto_title, json.dumps(auto_meta), now, now),
-                )
-            elif str(conv_row["project_dir"]) != norm_dir:
-                raise ValueError(
-                    f"Conversation '{cid}' belongs to project '{conv_row['project_dir']}', not '{norm_dir}'."
-                )
+            # Validate new task title early before any guards or auto-conversation insert
+            if existing is None:
+                clean_title = redact_secrets((title or "").strip())[:200]
+                if not clean_title:
+                    raise ValueError("Missing required parameter: title (for new task).")
 
             # Resolve effective DAG & Gate attributes
             existing_keys = set(existing.keys()) if existing is not None else set()
@@ -1298,6 +1293,40 @@ class WorkflowStore:
             existing_skip = str(existing["skip_reason"]) if ("skip_reason" in existing_keys and existing["skip_reason"]) else ""
             existing_done_when = _parse_json_str_list(existing["done_when_json"]) if ("done_when_json" in existing_keys) else []
             existing_targets = _parse_json_str_list(existing["target_files_json"]) if ("target_files_json" in existing_keys) else []
+
+            # Guard 0: Prevent silent downgrade of existing hard_gate or removal of done_when Stop-Gate predicates
+            if existing is not None and not user_override:
+                if existing_gate == "hard_gate" and clean_gate == "soft":
+                    return {
+                        "ok": False,
+                        "gate_blocked": True,
+                        "error": (
+                            f"Cannot downgrade hard_gate task '{existing['task_id']}' to 'soft' without user_override=true."
+                        ),
+                        "next_action": build_next_action(
+                            action="execute_step",
+                            ask_user=False,
+                            step_id=str(existing["task_id"]),
+                            reason=f"Keep hard_gate intact on task '{existing['task_id']}' or obtain explicit user_override=true.",
+                        ),
+                    }
+                if clean_done_when is not None and existing_done_when:
+                    removed_checks = [c for c in existing_done_when if c not in clean_done_when]
+                    if removed_checks:
+                        return {
+                            "ok": False,
+                            "stop_gate_blocked": True,
+                            "error": (
+                                f"Cannot remove done_when Stop-Gate check(s) {removed_checks} from task "
+                                f"'{existing['task_id']}' without user_override=true."
+                            ),
+                            "next_action": build_next_action(
+                                action="verify_changes",
+                                ask_user=False,
+                                step_id=str(existing["task_id"]),
+                                reason=f"Satisfy done_when check(s) {removed_checks} instead of removing them.",
+                            ),
+                        }
 
             eff_deps = clean_depends_on if clean_depends_on is not None else existing_deps
             eff_gate = (clean_gate or existing_gate) if existing is not None else (clean_gate or "soft")
@@ -1332,20 +1361,20 @@ class WorkflowStore:
                     if unk.get("reason") == "self_dependency":
                         raise ValueError(f"Task '{tid}' cannot depend on itself.")
 
-            # Guard 1: Hard-gate skip protection
-            if eff_status == "skipped" and eff_gate == "hard_gate" and not user_override:
+            # Guard 1: Hard-gate skip/cancel protection
+            if eff_status in {"skipped", "cancelled"} and eff_gate == "hard_gate" and not user_override:
                 return {
                     "ok": False,
                     "gate_blocked": True,
                     "error": (
-                        f"Task '{tid}' is a hard_gate and cannot be skipped autonomously. "
+                        f"Task '{tid}' is a hard_gate and cannot be {eff_status} autonomously. "
                         f"Complete it or pass user_override=true."
                     ),
                     "next_action": build_next_action(
                         action="execute_step",
                         ask_user=False,
                         step_id=tid,
-                        reason=f"Complete mandatory hard_gate task '{tid}' before skipping.",
+                        reason=f"Complete mandatory hard_gate task '{tid}' instead of marking it {eff_status}.",
                     ),
                 }
 
@@ -1384,10 +1413,28 @@ class WorkflowStore:
                         ),
                     }
 
+            # Ensure parent conversation exists and matches project_dir (only after all guards pass)
+            conv_row = conn.execute(
+                "SELECT conversation_id, project_dir FROM conversations WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            if conv_row is None:
+                auto_title = redact_secrets((title or "").strip())[:120] or cid
+                auto_branch = redact_secrets((git_branch or "").strip())[:255]
+                auto_meta = _sanitize_metadata({"client": client_name}) if client_name else {}
+                conn.execute(
+                    """
+                    INSERT INTO conversations (conversation_id, project_dir, git_branch, title, summary, status, metadata_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, '', 'active', ?, ?, ?)
+                    """,
+                    (cid, norm_dir, auto_branch, auto_title, json.dumps(auto_meta), now, now),
+                )
+            elif str(conv_row["project_dir"]) != norm_dir:
+                raise ValueError(
+                    f"Conversation '{cid}' belongs to project '{conv_row['project_dir']}', not '{norm_dir}'."
+                )
+
             if existing is None:
-                clean_title = redact_secrets((title or "").strip())[:200]
-                if not clean_title:
-                    raise ValueError("Missing required parameter: title (for new task).")
                 clean_desc = redact_secrets((description or "").strip())[:1500]
                 clean_blocked = redact_secrets((blocked_reason or "").strip())[:500]
                 if order_index is None:
@@ -1541,14 +1588,28 @@ class WorkflowStore:
         finally:
             conn.close()
         tasks = [self._format_task(r) for r in rows]
-        out: dict[str, Any] = {
+        return {
             "ok": True,
             "count": len(tasks),
             "task_summary": _summarize_task_counts([t["status"] for t in tasks]),
             "tasks": tasks,
+            **(
+                {"ready_task_ids": compute_ready_ids(tasks, id_key="task_id", runnable_statuses=("pending", "in_progress"))}
+                if conversation_id and conversation_id.strip()
+                else {}
+            ),
         }
-        if conversation_id and conversation_id.strip():
-            out["ready_task_ids"] = compute_ready_ids(
-                tasks, id_key="task_id", runnable_statuses=("pending", "in_progress")
-            )
-        return out
+
+    def task_has_done_when(self, *, task_id: str) -> bool:
+        """Fast check whether an existing task has non-empty done_when Stop-Gate predicates."""
+        tid = (task_id or "").strip()
+        if not tid:
+            return False
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT done_when_json FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return False
+        return bool(_parse_json_str_list(row["done_when_json"]))

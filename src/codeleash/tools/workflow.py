@@ -100,7 +100,15 @@ def _handle_workflow_advance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         cur_status = store.status(workflow_id=wf_id)
         wf_meta = cur_status.get("workflow") if cur_status.get("ok") else None
         if wf_meta and wf_meta.get("enforce_gates") and wf_meta.get("project_dir"):
-            gate_status = _current_gate_status(str(wf_meta["project_dir"]), ctx)
+            req_step_id = str(args.get("step_id") or "").strip()
+            steps_list = wf_meta.get("steps") or []
+            target_step = (
+                next((s for s in steps_list if s.get("id") == req_step_id), None)
+                if req_step_id
+                else wf_meta.get("current_step")
+            )
+            if target_step and target_step.get("done_when"):
+                gate_status = _current_gate_status(str(wf_meta["project_dir"]), ctx)
 
     res = store.advance(
         workflow_id=wf_id,
@@ -191,11 +199,17 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     raw_status = args.get("status")
     user_override = bool(args.get("user_override", False))
 
+    store = _store(ctx)
+    raw_done_when = args.get("done_when") if isinstance(args.get("done_when"), list) else None
     gate_status: dict[str, Any] | None = None
     if isinstance(raw_status, str) and raw_status.strip().lower() == "done" and not user_override:
-        gate_status = _current_gate_status(project_dir, ctx)
+        needs_gate = bool(raw_done_when) or (
+            bool(args.get("task_id")) and store.task_has_done_when(task_id=str(args.get("task_id")))
+        )
+        if needs_gate:
+            gate_status = _current_gate_status(project_dir, ctx)
 
-    return _store(ctx).upsert_task(
+    return store.upsert_task(
         project_dir=project_dir,
         conversation_id=cid,
         task_id=args.get("task_id"),
@@ -234,10 +248,13 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         if not isinstance(raw, dict):
             raise ValueError(f"Task #{idx} must be an object.")
         tid = str(raw.get("id") or f"task_{idx + 1}").strip()
-        deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
+        raw_deps = raw.get("depends_on") if isinstance(raw.get("depends_on"), list) else []
+        raw_done_when = raw.get("done_when") if isinstance(raw.get("done_when"), list) else []
+        raw_targets = raw.get("target_files") if isinstance(raw.get("target_files"), list) else []
+        deps = [str(d).strip() for d in raw_deps if str(d).strip()]
         gate_level = str(raw.get("gate_level") or "soft").strip().lower()
-        done_when = [str(c).strip().lower() for c in (raw.get("done_when") or []) if str(c).strip()]
-        targets = [str(f).strip() for f in (raw.get("target_files") or []) if str(f).strip()]
+        done_when = [str(c).strip().lower() for c in raw_done_when if str(c).strip()]
+        targets = [str(f).strip() for f in raw_targets if str(f).strip()]
         if gate_level == "hard_gate" or done_when:
             has_verification_gate = True
         normalized.append(
@@ -252,7 +269,9 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
             }
         )
         for tf in targets:
-            norm_tf = tf.replace("\\", "/").lstrip("./")
+            norm_tf = tf.replace("\\", "/")
+            while norm_tf.startswith("./"):
+                norm_tf = norm_tf[2:]
             if norm_tf and norm_tf not in seen_targets:
                 seen_targets.add(norm_tf)
                 all_target_files.append(norm_tf)
@@ -300,6 +319,7 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
                 )
 
     existing_rel_files: list[str] = []
+    resolved_target_set: set[str] = set()
     scoped_policy_rules: dict[str, list[str]] = {}
     relevant_lessons: list[dict[str, Any]] = []
     seen_lesson_ids: set[str] = set()
@@ -309,6 +329,7 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         try:
             abs_path = ctx.guard.resolve_file(rel, base_dir=project_dir)
             rel_norm = os.path.relpath(abs_path, project_dir).replace(os.sep, "/")
+            resolved_target_set.add(rel_norm)
         except Exception as exc:
             issues.append({"severity": "error", "kind": "invalid_path", "file": rel, "message": str(exc)})
             continue
@@ -354,7 +375,7 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
                 impact = indexer.get_symbol_impact(project_dir, rel_norm, limit=15)
                 for imp in impact.get("imported_by") or []:
                     imp_file = str(imp.get("file") or "").replace("\\", "/")
-                    if imp_file and imp_file not in seen_targets and imp_file not in seen_impact:
+                    if imp_file and imp_file not in resolved_target_set and imp_file not in seen_impact:
                         seen_impact.add(imp_file)
                         missing_impact_files.append(
                             {

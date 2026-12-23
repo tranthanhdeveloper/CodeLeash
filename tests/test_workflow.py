@@ -785,6 +785,153 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         self.assertFalse(invalid["valid_dag"])
         self.assertTrue(any(i["kind"] == "dependency_cycle" for i in invalid["issues"]))
 
+    def test_task_upsert_blocks_silent_gate_downgrade_done_when_removal_and_cancel(self) -> None:
+        # New task with invalid/blocked state must NOT create a ghost conversation
+        bad_new = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_no_ghost",
+                "task_id": "t_bad",
+                "title": "Blocked new gate",
+                "gate_level": "hard_gate",
+                "status": "cancelled",
+            },
+        )
+        self.assertFalse(bad_new["ok"])
+        self.assertTrue(bad_new["gate_blocked"])
+        ghost = self._call("conversation_get", {"conversation_id": "conv_no_ghost"})
+        self.assertFalse(ghost["ok"])
+
+        # Create valid hard_gate task with done_when
+        created = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_gate_guard",
+                "task_id": "t_sec",
+                "title": "Security & compliance gate",
+                "gate_level": "hard_gate",
+                "done_when": ["compliance_pass", "tests_pass"],
+            },
+        )
+        self.assertTrue(created["ok"])
+
+        # Silent downgrade hard_gate -> soft without user_override must be blocked
+        downgrade = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_gate_guard",
+                "task_id": "t_sec",
+                "gate_level": "soft",
+            },
+        )
+        self.assertFalse(downgrade["ok"])
+        self.assertTrue(downgrade["gate_blocked"])
+
+        # Silent removal of done_when predicates without user_override must be blocked
+        strip_checks = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_gate_guard",
+                "task_id": "t_sec",
+                "done_when": ["compliance_pass"],
+            },
+        )
+        self.assertFalse(strip_checks["ok"])
+        self.assertTrue(strip_checks["stop_gate_blocked"])
+
+        # Cancelling hard_gate without user_override must be blocked
+        cancel_blk = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_gate_guard",
+                "task_id": "t_sec",
+                "status": "cancelled",
+            },
+        )
+        self.assertFalse(cancel_blk["ok"])
+        self.assertTrue(cancel_blk["gate_blocked"])
+
+        # With explicit user_override=True, downgrade/cancel succeeds
+        cancel_ok = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_gate_guard",
+                "task_id": "t_sec",
+                "status": "cancelled",
+                "user_override": True,
+            },
+        )
+        self.assertTrue(cancel_ok["ok"])
+        self.assertEqual(cancel_ok["task"]["status"], "cancelled")
+
+    def test_dag_reset_without_step_id_unblocks_circuit_breaker(self) -> None:
+        started = self._call(
+            "workflow_start",
+            {
+                "project_dir": str(self.root),
+                "goal": "DAG circuit breaker reset",
+                "template": "implement",
+                "mode": "dag",
+                "max_retries": 2,
+            },
+        )
+        wf_id = started["workflow"]["workflow_id"]
+        self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "discover", "outcome": "failed", "error": "E1"})
+        blocked = self._call(
+            "workflow_advance", {"workflow_id": wf_id, "step_id": "discover", "outcome": "failed", "error": "E2"}
+        )
+        self.assertEqual(blocked["workflow"]["status"], "blocked")
+        self.assertEqual(blocked["workflow"]["ready_steps"], [])
+
+        # Reset WITHOUT step_id must target the blocked step and restore active status
+        reset = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "reset"})
+        self.assertTrue(reset["ok"])
+        self.assertEqual(reset["workflow"]["status"], "active")
+        self.assertEqual(reset["workflow"]["ready_steps"], ["discover"])
+
+    def test_plan_validate_preserves_dotfiles_and_handles_abs_paths_and_nonlist_fields(self) -> None:
+        wf_dir = self.root / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+        (self.root / "core.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+        (self.root / "consumer.py").write_text("from core import helper\nx = helper()\n", encoding="utf-8")
+
+        res = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.root),
+                "tasks": [
+                    {
+                        "id": "edit_files",
+                        "title": "Update CI and core",
+                        "target_files": [
+                            "./.github/workflows/ci.yml",
+                            str(self.root / "core.py"),
+                            str(self.root / "consumer.py"),
+                        ],
+                    },
+                    {
+                        "id": "nonlist_safe",
+                        "title": "Non-list fields should not crash",
+                        "depends_on": "edit_files",
+                        "done_when": "compliance_pass",
+                        "target_files": "core.py",
+                    },
+                ],
+            },
+        )
+        self.assertTrue(res["ok"])
+        # Dotfile must be recognized as existing, not mangled into github/workflows/ci.yml
+        self.assertFalse(any(i.get("kind") == "new_file" and "ci.yml" in str(i.get("file", "")) for i in res["issues"]))
+        # consumer.py was included via absolute path, so no false-positive missing_impact_files
+        self.assertEqual(res["missing_impact_files"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
