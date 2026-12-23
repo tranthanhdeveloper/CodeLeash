@@ -345,7 +345,7 @@ class JobManager:
         res = job.summary_dict(tail_lines=tail_lines)
         if res["status"] == "running":
             res["next_step"] = (
-                f"Job is still running. Call job_status(job_id='{job_id}', wait_sec=25) "
+                f"Job is still running. Call job_status(job_id='{job_id}', wait_sec={DEFAULT_POLL_WAIT_SEC}) "
                 "repeatedly until status != 'running'."
             )
         return res
@@ -389,7 +389,7 @@ class JobManager:
         res = job.summary_dict(tail_lines=tail_lines)
         if res["status"] == "running":
             res["next_step"] = (
-                f"Job is still running. Call job_status(job_id='{job_id}', wait_sec=25) "
+                f"Job is still running. Call job_status(job_id='{job_id}', wait_sec={DEFAULT_POLL_WAIT_SEC}) "
                 "repeatedly until status != 'running'."
             )
         return res
@@ -623,6 +623,7 @@ class JobManager:
 
         meta = self._read_meta_dict(job_id)
         if meta is not None:
+            was_running = meta.get("status") == "running"
             if meta.get("execution_backend") == "launch_agent" and self._agent_reachable():
                 from .agent import call_agent_job_cancel
 
@@ -630,11 +631,18 @@ class JobManager:
                 if agent_res.get("job_id"):
                     agent_res["execution_backend"] = "launch_agent"
                     agent_res["ok"] = True
-                    agent_res["cancelled"] = agent_res.get("status") == "cancelled"
-                    meta["status"] = "cancelled"
-                    meta["finished_at"] = time.time()
+                    agent_status = str(agent_res.get("status") or meta.get("status") or "cancelled")
+                    agent_res["cancelled"] = agent_status == "cancelled"
+                    meta["status"] = agent_status
+                    if agent_status != "running":
+                        meta["finished_at"] = meta.get("finished_at") or time.time()
                     self._write_meta_dict(meta)
                     return agent_res
+            if not was_running:
+                res = self._summary_from_meta(meta, tail_lines=40)
+                res["ok"] = True
+                res["cancelled"] = res.get("status") == "cancelled"
+                return res
             pid = meta.get("pid")
             if _is_pid_alive(pid):
                 try:

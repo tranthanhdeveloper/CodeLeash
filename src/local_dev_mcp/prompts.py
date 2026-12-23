@@ -23,7 +23,7 @@ def _prompt_implement_with_compliance(args: dict[str, Any]) -> list[dict[str, An
         "4. Before editing shared symbols, call `get_symbol_impact` to check blast radius.\n"
         "5. Apply changes with `apply_patch` (keep `verify_compliance: true`). If the Atomic Gate rejects a patch, fix every reported violation using the suggested replacement.\n"
         "6. Run relevant tests/lint (`run_verify`, `node_test`, `node_lint_typecheck`, or `xcode_test`) and finish with `check_compliance`. "
-        "For long-running commands (>30s, such as `docker build` with full test suites or `xcodebuild test`), use `job_start` + `job_status(wait_sec=25)` to avoid ~60s MCP client timeouts.\n"
+        "For long-running commands (>30s, such as `docker build` with full test suites or `xcodebuild test`), use `job_start` + `job_status(wait_sec=12)` to avoid desktop MCP client RPC timeouts.\n"
         "7. Advance steps with `workflow_advance`. If any MCP tool schema, error message, output verbosity, or input validation caused friction or retries, call `submit_tool_feedback` briefly at the end."
     )
     return [{"role": "user", "content": {"type": "text", "text": text}}]

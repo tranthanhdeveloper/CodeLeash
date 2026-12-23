@@ -110,6 +110,7 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.cfg = ServerConfig(
             allowed_roots=[str(self.project)],
             audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="off",
         )
         self.registry = build_registry()
         self.out = io.StringIO()
@@ -289,6 +290,8 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.assertFalse(comp_fail["ok"])
         self.assertTrue(comp_fail["repo_rules"]["detected"])
         self.assertFalse(comp_fail["repo_rules"]["passed"])
+        self.assertEqual(comp_fail["repo_rules"]["exit_code"], 1)
+        self.assertIn("nesting depth 4 > max 3", comp_fail["repo_rules"]["stderr"])
         self.assertTrue(any(e["rule_id"] == "repo-rules-check" for e in comp_fail["errors"]))
 
         # Passing run_repo_rules=False bypasses the repo script cleanly
@@ -303,6 +306,81 @@ class TestComplianceAndEditor(unittest.TestCase):
         )
         self.assertTrue(comp_skip["ok"])
         self.assertFalse(comp_skip["repo_rules"]["detected"])
+
+    def test_apply_batch_patch_check_duplicates_false_still_enforces_errors(self) -> None:
+        dup_code = (
+            "def batch_money_formatter(x: float) -> str:\n"
+            "    rounded = int(round(x))\n"
+            "    formatted = f'{rounded:,}'.replace(',', '.')\n"
+            "    suffix = ' VND'\n"
+            "    result = formatted + suffix\n"
+            "    return result\n"
+        )
+        # 1. check_duplicates=False skips duplicate warnings across batch files
+        ok_batch = self._call_tool(
+            "apply_batch_patch",
+            {
+                "project_dir": str(self.project),
+                "check_duplicates": False,
+                "files": [
+                    {"file_path": "src/ui/batch_helper.py", "create_content": dup_code},
+                ],
+            },
+        )
+        self.assertTrue(ok_batch["ok"], ok_batch)
+        self.assertEqual(ok_batch["warnings_by_file"], {})
+
+        # 2. check_duplicates=False STILL rejects banned calls and rolls back ALL files atomically
+        bad_batch = self._call_tool(
+            "apply_batch_patch",
+            {
+                "project_dir": str(self.project),
+                "check_duplicates": False,
+                "files": [
+                    {"file_path": "src/ui/clean_sibling.py", "create_content": "def ok_fn() -> int:\n    return 1\n"},
+                    {"file_path": "src/ui/bad_sibling.py", "create_content": "x = eval('1 + 1')\n"},
+                ],
+            },
+        )
+        self.assertFalse(bad_batch["ok"])
+        self.assertTrue(bad_batch["rolled_back"])
+        self.assertIn("src/ui/bad_sibling.py", bad_batch["errors_by_file"])
+        self.assertFalse((self.project / "src" / "ui" / "clean_sibling.py").exists())
+        self.assertFalse((self.project / "src" / "ui" / "bad_sibling.py").exists())
+
+    def test_repo_rules_check_pass_and_fail_safe_next_action(self) -> None:
+        from local_dev_mcp.quality_gate import QualityGateStore
+
+        rules_script = self.project / ".agent" / "rules" / "run_checks.py"
+        rules_script.parent.mkdir(parents=True, exist_ok=True)
+        (self.project / "src" / "ui" / "simple.py").write_text("def ok() -> int:\n    return 42\n", encoding="utf-8")
+
+        # 1. Failing repo rules script must NOT direct apply_patch at .agent/rules/run_checks.py
+        rules_script.write_text("import sys\nprint('rule failed', file=sys.stderr)\nsys.exit(1)\n", encoding="utf-8")
+        fail_res = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": False},
+        )
+        self.assertFalse(fail_res["ok"])
+        self.assertTrue(fail_res["repo_rules"]["detected"])
+        self.assertFalse(fail_res["repo_rules"]["passed"])
+        next_args = (fail_res.get("next_action") or {}).get("args") or {}
+        self.assertNotEqual(next_args.get("file_path"), ".agent/rules/run_checks.py")
+        gate = QualityGateStore(state_dir=self.state_dir).check(str(self.project), fail_res["quality_gate_fingerprint"])
+        self.assertFalse(gate["compliance_verified"])
+
+        # 2. Passing repo rules script records compliance stamp as verified
+        rules_script.write_text("print('ALL RULES PASSED')\n", encoding="utf-8")
+        pass_res = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": False},
+        )
+        self.assertTrue(pass_res["ok"], pass_res)
+        self.assertTrue(pass_res["repo_rules"]["detected"])
+        self.assertTrue(pass_res["repo_rules"]["passed"])
+        self.assertIn("ALL RULES PASSED", pass_res["repo_rules"]["stdout"])
+        gate_ok = QualityGateStore(state_dir=self.state_dir).check(str(self.project), pass_res["quality_gate_fingerprint"])
+        self.assertTrue(gate_ok["compliance_verified"])
 
 
 if __name__ == "__main__":

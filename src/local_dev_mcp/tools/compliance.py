@@ -211,14 +211,26 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
     )
 
     if all_errors:
-        first_file = all_errors[0].get("file") or (checked[0] if checked else None)
-        next_action = build_next_action(
-            action="fix_and_retry",
-            tool="apply_patch",
-            args={"project_dir": project_dir, "file_path": first_file} if first_file else {"project_dir": project_dir},
-            ask_user=False,
-            reason="Fix the reported compliance error(s) with apply_patch and re-run check_compliance until error_count is 0.",
-        )
+        first_err = all_errors[0]
+        if first_err.get("rule_id") == "repo-rules-check":
+            next_action = build_next_action(
+                action="fix_and_retry",
+                recommended_tools=["read_file", "apply_patch", "check_compliance"],
+                ask_user=False,
+                reason=(
+                    "Fix the code violation(s) reported by .agent/rules/run_checks.py "
+                    "(do not modify or weaken the rules script), then re-run check_compliance."
+                ),
+            )
+        else:
+            first_file = first_err.get("file") or (checked[0] if checked else None)
+            next_action = build_next_action(
+                action="fix_and_retry",
+                tool="apply_patch",
+                args={"project_dir": project_dir, "file_path": first_file} if first_file else {"project_dir": project_dir},
+                ask_user=False,
+                reason="Fix the reported compliance error(s) with apply_patch and re-run check_compliance until error_count is 0.",
+            )
     else:
         next_action = build_next_action(
             action="call_tool",

@@ -257,6 +257,86 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertTrue(any("legacy123" in ln for ln in res["tail_logs"]))
         self.assertEqual(len(captured), 1)
 
+    def test_poll_wait_default_is_12s_in_start_status_and_prompts(self) -> None:
+        from local_dev_mcp.jobs import DEFAULT_POLL_WAIT_SEC
+
+        self.assertEqual(DEFAULT_POLL_WAIT_SEC, 12)
+        started = self._call(
+            "job_start",
+            {
+                "project_dir": str(self.project),
+                "binary": "python3",
+                "args": [".agent/rules/run_checks.py", "sleep"],
+                "initial_wait_sec": 0,
+            },
+        )
+        try:
+            self.assertEqual(started["status"], "running")
+            self.assertIn("wait_sec=12", started.get("next_step", ""))
+            self.assertNotIn("wait_sec=25", started.get("next_step", ""))
+            self.assertEqual(started["next_action"]["args"]["wait_sec"], 12)
+
+            polled = self._call("job_status", {"job_id": started["job_id"], "wait_sec": 0})
+            self.assertEqual(polled["status"], "running")
+            self.assertIn("wait_sec=12", polled.get("next_step", ""))
+            self.assertEqual(polled["next_action"]["args"]["wait_sec"], 12)
+        finally:
+            self._call("job_cancel", {"job_id": started["job_id"]})
+
+    def test_job_cancel_preserves_terminal_status_and_handles_launch_agent(self) -> None:
+        from unittest import mock
+        from local_dev_mcp.jobs import JobManager
+
+        # 1. Cancelling an already-finished in-memory job returns ok=True, cancelled=False, status='done'
+        fast = self._call(
+            "job_start",
+            {
+                "project_dir": str(self.project),
+                "binary": "python3",
+                "args": [".agent/rules/run_checks.py", "fast"],
+                "initial_wait_sec": 5,
+            },
+        )
+        self.assertEqual(fast["status"], "done")
+        cancel_done = self._call("job_cancel", {"job_id": fast["job_id"]})
+        self.assertTrue(cancel_done["ok"])
+        self.assertFalse(cancel_done["cancelled"])
+        self.assertEqual(cancel_done["status"], "done")
+
+        # 2. Cancelling an already-finished disk-restored job preserves status='done' (does not overwrite to 'cancelled')
+        jm_disk = JobManager(self.cfg)
+        cancel_disk_done = jm_disk.cancel(fast["job_id"])
+        self.assertTrue(cancel_disk_done["ok"])
+        self.assertFalse(cancel_disk_done["cancelled"])
+        self.assertEqual(cancel_disk_done["status"], "done")
+
+        # 3. Cancelling a LaunchAgent job returns ok=True and preserves agent's reported status
+        cfg = ServerConfig(
+            allowed_roots=[str(self.project)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="always",
+        )
+        jm_agent = JobManager(cfg)
+        jm_agent._write_meta_dict(
+            {
+                "job_id": "job_agent_cancel_1",
+                "name": "docker build",
+                "cmd": ["docker", "build", "."],
+                "cwd": str(self.project),
+                "status": "running",
+                "execution_backend": "launch_agent",
+                "started_at": 100.0,
+            }
+        )
+        with mock.patch(
+            "local_dev_mcp.agent.call_agent_job_cancel",
+            return_value={"ok": False, "job_id": "job_agent_cancel_1", "status": "cancelled"},
+        ):
+            cancelled = jm_agent.cancel("job_agent_cancel_1")
+        self.assertTrue(cancelled["ok"])
+        self.assertTrue(cancelled["cancelled"])
+        self.assertEqual(cancelled["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

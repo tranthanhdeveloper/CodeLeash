@@ -24,7 +24,7 @@ from .config import (
     get_or_create_agent_token,
     read_agent_token,
 )
-from .jobs import JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
+from .jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 from .runner import CommandRunner, log_stderr
 
 AGENT_ALLOWED_BINARIES = frozenset({
@@ -148,7 +148,7 @@ def call_agent_job_status(
     config: ServerConfig,
     job_id: str,
     *,
-    wait_sec: int = 25,
+    wait_sec: int = DEFAULT_POLL_WAIT_SEC,
     tail_lines: int = 80,
 ) -> dict[str, Any]:
     """Poll status of an async background job managed by the LaunchAgent daemon."""

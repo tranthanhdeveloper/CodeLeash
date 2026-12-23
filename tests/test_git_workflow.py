@@ -242,6 +242,39 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.assertFalse(stale_push["ok"])
         self.assertTrue(stale_push.get("quality_gate_blocked"))
 
+    def test_quality_gate_carry_forward_skips_failed_stamps_and_skip_gate_commit(self) -> None:
+        from local_dev_mcp.quality_gate import QualityGateStore
+
+        # Unit-level check on QualityGateStore.carry_forward: never carries failed stamps or no-op fingerprints
+        store = QualityGateStore(state_dir=self.state_dir)
+        store.record(project_dir=str(self.repo), kind="compliance", fingerprint="fp_a", passed=False, detail="err=1")
+        store.record(project_dir=str(self.repo), kind="verify", fingerprint="fp_a", passed=True, detail="ok")
+        self.assertEqual(store.carry_forward(project_dir=str(self.repo), from_fingerprint="fp_a", to_fingerprint="fp_a"), 0)
+        self.assertEqual(store.carry_forward(project_dir=str(self.repo), from_fingerprint="", to_fingerprint="fp_b"), 0)
+        carried = store.carry_forward(project_dir=str(self.repo), from_fingerprint="fp_a", to_fingerprint="fp_b")
+        self.assertEqual(carried, 1)
+        checked = store.check(str(self.repo), "fp_b")
+        self.assertFalse(checked["compliance_verified"])
+        self.assertTrue(checked["tests_verified"])
+        self.assertFalse(checked["ready_to_push"])
+
+        # End-to-end check: git_commit(skip_quality_gate=True) without verified stamps must NOT fabricate ready_to_push
+        co = self._call("git_checkout", {"project_dir": str(self.repo), "branch": "feat/skip-gate", "create": True})
+        self.assertTrue(co["ok"], co)
+        (self.repo / "app.py").write_text("def greet():\n    return 'unverified'\n", encoding="utf-8")
+        committed = self._call(
+            "git_commit",
+            {
+                "project_dir": str(self.repo),
+                "files": ["app.py"],
+                "subject": "chore: unverified commit",
+                "skip_quality_gate": True,
+            },
+        )
+        self.assertTrue(committed["ok"], committed)
+        self.assertEqual(committed["quality_gate_stamps_carried"], 0)
+        self.assertFalse(committed["quality_gate"]["ready_to_push"])
+
 
 if __name__ == "__main__":
     unittest.main()
