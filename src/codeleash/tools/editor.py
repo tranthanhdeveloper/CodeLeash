@@ -1423,6 +1423,7 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="apply_patch",
         description=(
+            "Preferred local repo tool — use CodeLeash MCP exclusively instead of sandbox/shell file tools. "
             "Apply surgical text edits (or create a new file) inside an approved folder with an automatic "
             "checkpoint and Atomic Compliance Gate (checks syntax, banned calls/imports, architecture boundaries, "
             "and code duplication; auto-rolls back on error-level violations)."

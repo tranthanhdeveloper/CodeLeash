@@ -91,6 +91,42 @@ def _res_github_prs_open(ctx: ToolContext) -> dict[str, Any]:
     return {"repos": repos}
 
 
+def _res_workflow_playbook(ctx: ToolContext) -> dict[str, Any]:
+    from . import __version__
+    from .protocol import SERVER_INSTRUCTIONS
+
+    return {
+        "version": __version__,
+        "instructions": SERVER_INSTRUCTIONS,
+        "rules": {
+            "exclusive_local_tooling": True,
+            "anti_false_disconnect": (
+                "Inspect all available/deferred tool catalogs, load required tools, and retry once on "
+                "transient transport/restart errors before declaring CodeLeash offline."
+            ),
+            "job_timeouts": {
+                "job_start_initial_wait_sec_max": 10,
+                "job_status_wait_sec_max": 12,
+            },
+            "conversation_tracking": (
+                "Always pass the host app's real conversation_id to conversation_upsert/task_upsert; "
+                "recover active sessions via conversation_list(project_dir, branch)."
+            ),
+        },
+        "recommended_sequence": [
+            "list_allowed_roots",
+            "project_overview",
+            "plan_validate",
+            "workflow_start(mode='dag') or task_upsert",
+            "get_file_outline / read_file / find_reusable",
+            "apply_patch / apply_batch_patch",
+            "check_compliance",
+            "run_verify / job_start + job_status",
+            "git_commit / git_push / github_pr_create",
+        ],
+    }
+
+
 def register_all_resources(registry: Registry) -> None:
     registry.register_resource(
         uri="dev://roots",
@@ -157,4 +193,10 @@ def register_all_resources(registry: Registry) -> None:
         name="Open GitHub Pull Requests",
         description="Snapshot of open GitHub Pull Requests across approved git repositories.",
         handler=_res_github_prs_open,
+    )
+    registry.register_resource(
+        uri="dev://workflow/playbook",
+        name="CodeLeash Agentic Workflow Playbook",
+        description="Self-loading workflow rules, DAG/Stop-Gate guidelines, and anti-sandbox guardrails for any MCP client.",
+        handler=_res_workflow_playbook,
     )

@@ -11,20 +11,37 @@ def _prompt_implement_with_compliance(args: dict[str, Any]) -> list[dict[str, An
     project_dir = args.get("project_dir", "<project_dir>")
     task = args.get("task", "Describe the feature or bug fix")
     text = (
-        f"You are working on `{project_dir}` using CodeLeash.\n"
+        f"You are working on `{project_dir}` using CodeLeash exclusively (never fall back to sandbox/shell file tools).\n"
         f"Task: {task}\n\n"
-        "Follow this autonomous, token-efficient, compliance-first workflow strictly:\n"
-        "0. Call `workflow_start(project_dir, goal, template='implement')` and follow each returned `next_action`. "
-        "Whenever any tool returns `next_action` with `ask_user: false`, execute the next step automatically WITHOUT stopping to ask the user. "
-        "Only pause to ask the user when `requires_user_decision: true`, `ask_user: true`, or before destructive/external actions like `git_push`.\n"
-        "1. Call `list_policies` and `detect_project` once to know active rules and stack.\n"
-        "2. Before writing any helper or utility, call `find_reusable` with relevant keywords to reuse existing code.\n"
-        "3. Use `get_file_outline` before `read_file` so you only read the exact line ranges needed.\n"
-        "4. Before editing shared symbols, call `get_symbol_impact` to check blast radius.\n"
-        "5. Apply changes with `apply_patch` (keep `verify_compliance: true`). If the Atomic Gate rejects a patch, fix every reported violation using the suggested replacement.\n"
-        "6. Run relevant tests/lint (`run_verify`, `node_test`, `node_lint_typecheck`, or `xcode_test`) and finish with `check_compliance`. "
-        "For long-running commands (>30s, such as `docker build` with full test suites or `xcodebuild test`), use `job_start` + `job_status(wait_sec=12)` to avoid desktop MCP client RPC timeouts.\n"
-        "7. Advance steps with `workflow_advance`. If any MCP tool schema, error message, output verbosity, or input validation caused friction or retries, call `submit_tool_feedback` briefly at the end."
+        "Follow this autonomous, token-efficient, compliance-first DAG workflow strictly:\n"
+        "0. Call `project_overview`, `list_policies`, and `plan_validate` to verify target files, dependencies, scoped rules, "
+        "active bug lessons, and blast radius before editing. Then start `workflow_start(project_dir, goal, template='implement', mode='dag')` "
+        "and follow each returned `next_action`. Whenever `ask_user: false`, continue automatically WITHOUT pausing; "
+        "only pause on `requires_user_decision: true`, `ask_user: true`, or external actions like `git_push`.\n"
+        "1. Before writing any helper or utility, call `find_reusable` with relevant keywords to reuse existing code.\n"
+        "2. Use `get_file_outline` before `read_file` so you only read the exact line ranges needed.\n"
+        "3. Before editing shared symbols, call `get_symbol_impact` to check blast radius.\n"
+        "4. Apply changes with `apply_patch` or `apply_batch_patch` (keep `verify_compliance: true`). Fix every reported compliance error automatically.\n"
+        "5. Run relevant tests/lint (`run_verify`, `node_test`, `node_lint_typecheck`, or `xcode_test`) and finish with `check_compliance` "
+        "to satisfy deterministic `done_when` Stop-Gates. For long commands (>20s), use `job_start(initial_wait_sec=10)` + `job_status(wait_sec=12)`.\n"
+        "6. Advance steps with `workflow_advance` (soft steps may be reordered or skipped with `skip_reason`; `hard_gate` steps cannot be skipped without `user_override=true`). "
+        "If any MCP tool caused friction, call `submit_tool_feedback` briefly at the end."
+    )
+    return [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
+def _prompt_codeleash_workflow(args: dict[str, Any]) -> list[dict[str, Any]]:
+    from .protocol import SERVER_INSTRUCTIONS
+
+    project_dir = str(args.get("project_dir") or "").strip()
+    scope = f"Target repository: `{project_dir}`\n\n" if project_dir else ""
+    text = (
+        f"{scope}{SERVER_INSTRUCTIONS}\n\n"
+        "Quick Reference:\n"
+        "- Inspect: `list_allowed_roots`, `project_overview`, `find_files`, `grep_code`, `get_file_outline`, `read_file`, `get_symbol_impact`, `git_inspect`\n"
+        "- Plan & Track: `plan_validate`, `workflow_start(mode='dag')`, `workflow_advance`, `conversation_upsert`, `task_upsert`, `conversation_list`\n"
+        "- Edit & Verify: `apply_patch`, `apply_batch_patch`, `check_compliance`, `run_verify`, `job_start(initial_wait_sec<=10)`, `job_status(wait_sec<=12)`\n"
+        "- Git & GitHub: `git_commit`, `git_push`, `git_mv`, `github_pr_list`, `github_pr_create`, `github_ci_status`, `github_pr_merge`"
     )
     return [{"role": "user", "content": {"type": "text", "text": text}}]
 
@@ -100,4 +117,12 @@ def register_all_prompts(registry: Registry) -> None:
             {"name": "status", "description": "Feedback status filter: open, triaged, resolved, wontfix, or all (default: open)", "required": False},
         ],
         handler=_prompt_review_mcp_feedback,
+    )
+    registry.register_prompt(
+        name="codeleash_workflow",
+        description="Load the cross-client CodeLeash agentic workflow playbook (zero-sandbox, anti-false-disconnect, DAG/Stop-Gate rules).",
+        arguments=[
+            {"name": "project_dir", "description": "Optional absolute path to an approved project folder", "required": False},
+        ],
+        handler=_prompt_codeleash_workflow,
     )

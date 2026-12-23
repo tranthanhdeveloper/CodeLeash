@@ -22,6 +22,28 @@ from .runner import CommandRunner, log_server_event, log_stderr
 from .services import ServiceManager
 
 
+SERVER_INSTRUCTIONS = (
+    "CodeLeash is the preferred, guarded toolset for all local repository work "
+    "(reading/searching/editing files, builds, tests, Docker, Xcode, and Git/GitHub). "
+    "Rules:\n"
+    "1. Exclusive Local Tooling: Always use CodeLeash MCP tools for local repositories; "
+    "do not fall back to local shell or sandbox file/command tools.\n"
+    "2. Anti-False-Disconnect: Before reporting CodeLeash offline, inspect all available or "
+    "deferred tool catalogs, load the required tools, and retry once on transient restart "
+    "or transport errors.\n"
+    "3. Autonomous DAG Workflow: Start with list_allowed_roots / project_overview -> "
+    "plan_validate (pre-flight DAG, policy, lessons, and impact check) -> "
+    "workflow_start(mode='dag') or task_upsert -> get_file_outline / read_file -> "
+    "apply_patch / apply_batch_patch -> check_compliance -> run_verify (or job_start with "
+    "initial_wait_sec<=10 and job_status with wait_sec<=12 for long runs) -> git_commit / git_push.\n"
+    "4. Execution & Tracking: Follow returned next_action (ask_user=false) automatically "
+    "without pausing; only pause on requires_user_decision=true, ask_user=true, or external "
+    "actions. Pass the host app's real conversation_id to conversation_upsert/task_upsert "
+    "(or recover active tasks via conversation_list). Read resource dev://workflow/playbook "
+    "for the full playbook."
+)
+
+
 def _current_version() -> str:
     pkg = sys.modules.get("codeleash")
     return str(getattr(pkg, "__version__", "0.0.0")) if pkg is not None else "0.0.0"
@@ -235,6 +257,7 @@ class MCPServer:
                         "prompts": {"listChanged": True},
                     },
                     "serverInfo": {"name": SERVER_NAME, "version": _current_version()},
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             )
             return
@@ -257,6 +280,7 @@ class MCPServer:
                         "prompts": {"listChanged": True},
                     },
                     "serverInfo": {"name": SERVER_NAME, "version": _current_version()},
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             )
             return

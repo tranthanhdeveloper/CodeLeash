@@ -250,6 +250,72 @@ class TestMCPProtocol(unittest.TestCase):
         self.assertIn("2025-11-25", result["supportedProtocolVersions"])
         self.assertEqual(result["serverInfo"]["name"], "codeleash")
         self.assertIn("tools", result["capabilities"])
+        self.assertIsInstance(result.get("instructions"), str)
+        self.assertIn("CodeLeash", result["instructions"])
+
+    def test_self_loading_workflow_instructions_guardrails_resource_and_prompt(self) -> None:
+        # 1. initialize returns concise, client-agnostic MCP instructions
+        init_resp = self._call({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        })
+        instructions = init_resp["result"].get("instructions", "")
+        self.assertIsInstance(instructions, str)
+        self.assertGreater(len(instructions), 100)
+        for keyword in ("CodeLeash", "plan_validate", "check_compliance", "dev://workflow/playbook"):
+            self.assertIn(keyword, instructions)
+
+        # 2. Entry-point tool descriptions start with the preferred local repo guardrail
+        tools_resp = self._call({"jsonrpc": "2.0", "id": 102, "method": "tools/list"})
+        by_name = {t["name"]: t["description"] for t in tools_resp["result"]["tools"]}
+        for entry_tool in ("list_allowed_roots", "project_overview", "read_file", "apply_patch"):
+            self.assertTrue(
+                by_name[entry_tool].startswith("Preferred local repo tool"),
+                f"{entry_tool} missing guardrail prefix: {by_name[entry_tool]}",
+            )
+
+        # 3. dev://workflow/playbook resource is registered and readable
+        res_list = self._call({"jsonrpc": "2.0", "id": 103, "method": "resources/list"})
+        uris = {r["uri"] for r in res_list["result"]["resources"]}
+        self.assertIn("dev://workflow/playbook", uris)
+        res_read = self._call({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "resources/read",
+            "params": {"uri": "dev://workflow/playbook"},
+        })
+        playbook = json.loads(res_read["result"]["contents"][0]["text"])
+        self.assertEqual(playbook["instructions"], instructions)
+        self.assertTrue(playbook["rules"]["exclusive_local_tooling"])
+
+        # 4. codeleash_workflow prompt is registered and renderable
+        prompts_list = self._call({"jsonrpc": "2.0", "id": 105, "method": "prompts/list"})
+        prompt_names = {p["name"] for p in prompts_list["result"]["prompts"]}
+        self.assertIn("codeleash_workflow", prompt_names)
+        prompt_get = self._call({
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "prompts/get",
+            "params": {"name": "codeleash_workflow", "arguments": {"project_dir": str(self.tmp.name)}},
+        })
+        prompt_text = prompt_get["result"]["messages"][0]["content"]["text"]
+        self.assertIn("CodeLeash", prompt_text)
+        self.assertIn(str(self.tmp.name), prompt_text)
+
+        # 5. Hot reload preserves instructions, resource, and prompt
+        reload_res = self.server.hot_reload(reload_code=True, reload_config=False, notify_client=False)
+        self.assertTrue(reload_res["ok"])
+        self.assertIn("dev://workflow/playbook", {r["uri"] for r in self.server.registry.list_resources()})
+        self.assertIn("codeleash_workflow", {p["name"] for p in self.server.registry.list_prompts()})
+        init_after = self._call({
+            "jsonrpc": "2.0",
+            "id": 107,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        })
+        self.assertIn("dev://workflow/playbook", init_after["result"].get("instructions", ""))
 
 
 if __name__ == "__main__":

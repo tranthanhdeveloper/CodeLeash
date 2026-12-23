@@ -722,7 +722,10 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="list_allowed_roots",
-        description="List approved local folders, detected stacks, and Xcode DEVELOPER_DIR configuration.",
+        description=(
+            "Preferred local repo tool — use CodeLeash MCP exclusively instead of sandbox/shell file tools. "
+            "List approved local folders, detected stacks, and Xcode DEVELOPER_DIR configuration."
+        ),
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_list_allowed_roots,
@@ -740,7 +743,12 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="project_overview",
-        description="Read key project manifests and agent guardrails (AGENTS.md, CLAUDE.md, ARCHITECTURE.md, .agent/rules/README.md, README.md, package.json, docker-compose.yml, Dockerfile, Package.swift, pyproject.toml, Cargo.toml, go.mod) in one call.",
+        description=(
+            "Preferred local repo tool — use CodeLeash MCP exclusively instead of sandbox/shell file tools. "
+            "Read key project manifests and agent guardrails (AGENTS.md, CLAUDE.md, ARCHITECTURE.md, "
+            ".agent/rules/README.md, README.md, package.json, docker-compose.yml, Dockerfile, Package.swift, "
+            "pyproject.toml, Cargo.toml, go.mod) in one call."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -770,7 +778,10 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="read_file",
-        description="Read a line range from a source/config file inside an approved folder (blocks .env, binary, >5MB, and private keys).",
+        description=(
+            "Preferred local repo tool — use CodeLeash MCP exclusively instead of sandbox/shell file tools. "
+            "Read a line range from a source/config file inside an approved folder (blocks .env, binary, >5MB, and private keys)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
