@@ -27,7 +27,7 @@ else
   PYTHON_BIN="/usr/bin/python3"
 fi
 
-VERSION="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" -c 'from local_dev_mcp import __version__; print(__version__)')"
+VERSION="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" -c 'from codeleash import __version__; print(__version__)')"
 echo "==> Installing CodeLeash v${VERSION} + LaunchAgent (zero-dependency, offline-safe)"
 echo "    Python: ${PYTHON_BIN} ($(${PYTHON_BIN} --version))"
 
@@ -55,7 +55,7 @@ fi
 cat > "${WRAPPER_BIN}" <<EOF
 #!/usr/bin/env bash
 export PYTHONPATH="${PROJECT_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
-exec "${PYTHON_BIN}" -m local_dev_mcp "\$@"
+exec "${PYTHON_BIN}" -m codeleash "\$@"
 EOF
 chmod +x "${WRAPPER_BIN}"
 ln -sf "${WRAPPER_BIN}" "${CLI_ALIAS_BIN}"
@@ -64,7 +64,7 @@ ln -sf "${WRAPPER_BIN}" "${LEGACY_WRAPPER_BIN}"
 cat > "${AGENT_BIN}" <<EOF
 #!/usr/bin/env bash
 export PYTHONPATH="${PROJECT_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
-exec "${PYTHON_BIN}" -m local_dev_mcp --agent "\$@"
+exec "${PYTHON_BIN}" -m codeleash --agent "\$@"
 EOF
 chmod +x "${AGENT_BIN}"
 

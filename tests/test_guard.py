@@ -7,13 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.config import RootGuard, ServerConfig, assert_safe_value, redact_secrets
-from local_dev_mcp.registry import ToolContext
-from local_dev_mcp.runner import CommandRunner
-from local_dev_mcp.services import ServiceManager
-from local_dev_mcp.tools.docker import _require_compose_dir
-from local_dev_mcp.tools.workspace import ALLOWED_VERIFIERS, _handle_read_file
-from local_dev_mcp.tools.xcode import _runtime_version_key
+from codeleash.config import RootGuard, ServerConfig, assert_safe_value, redact_secrets
+from codeleash.registry import ToolContext
+from codeleash.runner import CommandRunner
+from codeleash.services import ServiceManager
+from codeleash.tools.docker import _require_compose_dir
+from codeleash.tools.workspace import ALLOWED_VERIFIERS, _handle_read_file
+from codeleash.tools.xcode import _runtime_version_key
 
 
 class TestRootGuard(unittest.TestCase):

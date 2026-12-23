@@ -25,15 +25,15 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from local_dev_mcp import __version__
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.failure_parser import parse_test_failures
-from local_dev_mcp.indexer import CodeIndexer
-from local_dev_mcp.policy import evaluate_file_compliance, load_policy
-from local_dev_mcp.quality_gate import QualityGateStore, compute_workspace_fingerprint
-from local_dev_mcp.reloader import reload_code_modules
-from local_dev_mcp.runner import CommandRunner
-from local_dev_mcp.workflow import WorkflowStore
+from codeleash import __version__
+from codeleash.config import ServerConfig
+from codeleash.failure_parser import parse_test_failures
+from codeleash.indexer import CodeIndexer
+from codeleash.policy import evaluate_file_compliance, load_policy
+from codeleash.quality_gate import QualityGateStore, compute_workspace_fingerprint
+from codeleash.reloader import reload_code_modules
+from codeleash.runner import CommandRunner
+from codeleash.workflow import WorkflowStore
 
 
 def _time_ms(fn: Callable[[], Any], iterations: int = 5) -> dict[str, Any]:
@@ -96,7 +96,7 @@ def benchmark_repo(repo_path: Path, iterations: int = 5) -> dict[str, Any]:
 
         sample_file, sample_symbol = _pick_sample_file_and_symbol(repo_path, indexer)
         if repo_path.resolve() == ROOT_DIR.resolve():
-            sample_file = "src/local_dev_mcp/tools/editor.py"
+            sample_file = "src/codeleash/tools/editor.py"
             sample_symbol = "load_policy"
 
         # 3. FTS5 find_reusable

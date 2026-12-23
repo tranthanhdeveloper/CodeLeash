@@ -455,7 +455,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--init-config", action="store_true", help="Generate default config.json and exit")
     parser.add_argument("--list-tools", action="store_true", help="List all registered MCP tools and exit")
     parser.add_argument("--feedback-report", action="store_true", help="Print prioritized open AI tool feedback report and exit")
-    parser.add_argument("--watch", action="store_true", help="Auto hot-reload when local_dev_mcp .py files or config.json change")
+    parser.add_argument("--watch", action="store_true", help="Auto hot-reload when codeleash .py files or config.json change")
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args = parser.parse_args(argv)
 

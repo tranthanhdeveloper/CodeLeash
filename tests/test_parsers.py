@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-from local_dev_mcp.tools.docker import parse_json_lines
-from local_dev_mcp.tools.xcode import extract_xcode_diagnostics
+from codeleash.tools.docker import parse_json_lines
+from codeleash.tools.xcode import extract_xcode_diagnostics
 
 
 class TestParsers(unittest.TestCase):

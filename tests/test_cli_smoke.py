@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from local_dev_mcp.cli import main, run_smoke_test
-from local_dev_mcp.config import ServerConfig
+from codeleash.cli import main, run_smoke_test
+from codeleash.config import ServerConfig
 
 
 class TestCliSmokeTest(unittest.TestCase):
@@ -59,9 +59,9 @@ class TestCliSmokeTest(unittest.TestCase):
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch("local_dev_mcp.cli.check_agent_health", return_value={"reachable": True, "ok": True}), mock.patch(
-            "local_dev_mcp.cli.call_agent_job_start", side_effect=_fake_start
-        ), mock.patch("local_dev_mcp.agent.call_agent_job_status", side_effect=_fake_status), contextlib.redirect_stdout(
+        with mock.patch("codeleash.cli.check_agent_health", return_value={"reachable": True, "ok": True}), mock.patch(
+            "codeleash.cli.call_agent_job_start", side_effect=_fake_start
+        ), mock.patch("codeleash.agent.call_agent_job_status", side_effect=_fake_status), contextlib.redirect_stdout(
             stdout_buf
         ), contextlib.redirect_stderr(
             stderr_buf
@@ -80,7 +80,7 @@ class TestCliSmokeTest(unittest.TestCase):
     def test_smoke_test_fails_when_agent_unreachable(self) -> None:
         stderr_buf = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health", return_value={"reachable": False, "error": "refused"}
+            "codeleash.cli.check_agent_health", return_value={"reachable": False, "error": "refused"}
         ), contextlib.redirect_stderr(stderr_buf):
             rc = run_smoke_test(self.cfg, cwd_hint=str(self.allowed_repo))
 
@@ -97,7 +97,7 @@ class TestCliSmokeTest(unittest.TestCase):
         )
         stderr_buf = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health", return_value={"reachable": True, "ok": True}
+            "codeleash.cli.check_agent_health", return_value={"reachable": True, "ok": True}
         ), contextlib.redirect_stderr(stderr_buf):
             rc = run_smoke_test(empty_cfg, cwd_hint=str(self.outside_dir))
 
@@ -109,9 +109,9 @@ class TestCliSmokeTest(unittest.TestCase):
     def test_smoke_test_fails_when_job_start_fails(self) -> None:
         stderr_buf = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health", return_value={"reachable": True, "ok": True}
+            "codeleash.cli.check_agent_health", return_value={"reachable": True, "ok": True}
         ), mock.patch(
-            "local_dev_mcp.cli.call_agent_job_start", return_value={"ok": False, "http_status": 403, "error": "denied"}
+            "codeleash.cli.call_agent_job_start", return_value={"ok": False, "http_status": 403, "error": "denied"}
         ), contextlib.redirect_stderr(stderr_buf):
             rc = run_smoke_test(self.cfg, cwd_hint=str(self.allowed_repo))
 
@@ -123,12 +123,12 @@ class TestCliSmokeTest(unittest.TestCase):
     def test_smoke_test_fails_when_job_exit_code_nonzero(self) -> None:
         stderr_buf = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health", return_value={"reachable": True, "ok": True}
+            "codeleash.cli.check_agent_health", return_value={"reachable": True, "ok": True}
         ), mock.patch(
-            "local_dev_mcp.cli.call_agent_job_start",
+            "codeleash.cli.call_agent_job_start",
             return_value={"ok": True, "job_id": "job_1797900002_def456", "status": "running"},
         ), mock.patch(
-            "local_dev_mcp.agent.call_agent_job_status",
+            "codeleash.agent.call_agent_job_status",
             return_value={
                 "ok": False,
                 "job_id": "job_1797900002_def456",
@@ -158,12 +158,12 @@ class TestCliSmokeTest(unittest.TestCase):
         )
         stdout_buf = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health", return_value={"reachable": True, "ok": True}
+            "codeleash.cli.check_agent_health", return_value={"reachable": True, "ok": True}
         ), mock.patch(
-            "local_dev_mcp.cli.call_agent_job_start",
+            "codeleash.cli.call_agent_job_start",
             return_value={"ok": True, "job_id": "job_1797900003_999aaa", "status": "running"},
         ), mock.patch(
-            "local_dev_mcp.agent.call_agent_job_status",
+            "codeleash.agent.call_agent_job_status",
             return_value={
                 "ok": True,
                 "job_id": "job_1797900003_999aaa",
@@ -267,7 +267,7 @@ class TestCliDiagnose(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_diagnose_classifies_clean_client_eof_as_client_bridge(self) -> None:
-        from local_dev_mcp import __version__
+        from codeleash import __version__
 
         (self.state_dir / "server.log").write_text(
             "[2026-12-22T10:00:00Z] [pid=100] v4.2.1 started | roots=[]\n"
@@ -276,7 +276,7 @@ class TestCliDiagnose(unittest.TestCase):
         )
         out = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health",
+            "codeleash.cli.check_agent_health",
             return_value={"reachable": True, "ok": True, "version": __version__},
         ), contextlib.redirect_stdout(out):
             rc = main(["--config", str(self.cfg_path), "--diagnose", "--tail", "10"])
@@ -288,7 +288,7 @@ class TestCliDiagnose(unittest.TestCase):
         self.assertEqual(res["counts"]["clean_eofs"], 1)
 
     def test_diagnose_classifies_crash_log_as_server_crash(self) -> None:
-        from local_dev_mcp import __version__
+        from codeleash import __version__
 
         (self.state_dir / "crash.log").write_text(
             "Fatal Python error: Segmentation fault\nCurrent thread 0x0001:\n",
@@ -296,7 +296,7 @@ class TestCliDiagnose(unittest.TestCase):
         )
         out = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health",
+            "codeleash.cli.check_agent_health",
             return_value={"reachable": True, "ok": True, "version": __version__},
         ), contextlib.redirect_stdout(out):
             rc = main(["--config", str(self.cfg_path), "--diagnose"])
@@ -310,7 +310,7 @@ class TestCliDiagnose(unittest.TestCase):
     def test_diagnose_flags_unreachable_launch_agent_and_version_mismatch(self) -> None:
         out = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health",
+            "codeleash.cli.check_agent_health",
             return_value={"reachable": False, "error": "Connection refused"},
         ), contextlib.redirect_stdout(out):
             rc = main(["--config", str(self.cfg_path), "--diagnose"])
@@ -319,7 +319,7 @@ class TestCliDiagnose(unittest.TestCase):
 
         out2 = io.StringIO()
         with mock.patch(
-            "local_dev_mcp.cli.check_agent_health",
+            "codeleash.cli.check_agent_health",
             return_value={"reachable": True, "ok": True, "version": "4.1.0"},
         ), contextlib.redirect_stdout(out2):
             rc2 = main(["--config", str(self.cfg_path), "--diagnose"])

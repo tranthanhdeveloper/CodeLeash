@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.protocol import MCPServer
 
 
 class TestAsyncJobs(unittest.TestCase):
@@ -120,7 +120,7 @@ class TestAsyncJobs(unittest.TestCase):
 
     def test_docker_job_delegates_to_launch_agent_and_survives_restart(self) -> None:
         from unittest import mock
-        from local_dev_mcp.jobs import JobManager
+        from codeleash.jobs import JobManager
 
         cfg = ServerConfig(
             allowed_roots=[str(self.project)],
@@ -170,7 +170,7 @@ class TestAsyncJobs(unittest.TestCase):
                 "tail_logs": ["Step 1/2 : FROM python:3.12", "Successfully built abc123"],
             }
 
-        with mock.patch("local_dev_mcp.agent.call_agent_job_start", side_effect=_fake_agent_job_start):
+        with mock.patch("codeleash.agent.call_agent_job_start", side_effect=_fake_agent_job_start):
             started = jm1.start(
                 name="docker build",
                 cmd=["docker", "build", "-t", "demo:latest", "."],
@@ -186,7 +186,7 @@ class TestAsyncJobs(unittest.TestCase):
 
         # Simulate MCP server restart / process recycling: poll from a brand-new JobManager instance!
         jm2 = JobManager(cfg)
-        with mock.patch("local_dev_mcp.agent.call_agent_job_status", side_effect=_fake_agent_job_status):
+        with mock.patch("codeleash.agent.call_agent_job_status", side_effect=_fake_agent_job_status):
             done = jm2.status("job_1797856417_a751b8", wait_sec=5)
         self.assertTrue(done["ok"])
         self.assertEqual(done["execution_backend"], "launch_agent")
@@ -196,7 +196,7 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertEqual(captured_status, ["job_1797856417_a751b8"])
 
     def test_job_status_survives_job_manager_restart_from_disk(self) -> None:
-        from local_dev_mcp.jobs import JobManager
+        from codeleash.jobs import JobManager
 
         jm1 = JobManager(self.cfg)
         started = jm1.start(
@@ -219,7 +219,7 @@ class TestAsyncJobs(unittest.TestCase):
 
     def test_launch_agent_404_falls_back_to_legacy_run(self) -> None:
         from unittest import mock
-        from local_dev_mcp.jobs import JobManager
+        from codeleash.jobs import JobManager
 
         cfg = ServerConfig(
             allowed_roots=[str(self.project)],
@@ -241,8 +241,8 @@ class TestAsyncJobs(unittest.TestCase):
                 "stderr": "",
             }
 
-        with mock.patch("local_dev_mcp.agent.call_agent_job_start", side_effect=_fake_404), mock.patch(
-            "local_dev_mcp.agent.call_agent_run", side_effect=_fake_agent_run
+        with mock.patch("codeleash.agent.call_agent_job_start", side_effect=_fake_404), mock.patch(
+            "codeleash.agent.call_agent_run", side_effect=_fake_agent_run
         ):
             res = jm.start(
                 name="docker build legacy",
@@ -258,7 +258,7 @@ class TestAsyncJobs(unittest.TestCase):
         self.assertEqual(len(captured), 1)
 
     def test_poll_wait_default_is_12s_in_start_status_and_prompts(self) -> None:
-        from local_dev_mcp.jobs import DEFAULT_POLL_WAIT_SEC
+        from codeleash.jobs import DEFAULT_POLL_WAIT_SEC
 
         self.assertEqual(DEFAULT_POLL_WAIT_SEC, 12)
         started = self._call(
@@ -285,7 +285,7 @@ class TestAsyncJobs(unittest.TestCase):
 
     def test_job_cancel_preserves_terminal_status_and_handles_launch_agent(self) -> None:
         from unittest import mock
-        from local_dev_mcp.jobs import JobManager
+        from codeleash.jobs import JobManager
 
         # 1. Cancelling an already-finished in-memory job returns ok=True, cancelled=False, status='done'
         fast = self._call(
@@ -329,7 +329,7 @@ class TestAsyncJobs(unittest.TestCase):
             }
         )
         with mock.patch(
-            "local_dev_mcp.agent.call_agent_job_cancel",
+            "codeleash.agent.call_agent_job_cancel",
             return_value={"ok": False, "job_id": "job_agent_cancel_1", "status": "cancelled"},
         ):
             cancelled = jm_agent.cancel("job_agent_cancel_1")
@@ -339,8 +339,8 @@ class TestAsyncJobs(unittest.TestCase):
 
     def test_verify_pipeline_list_only_pass_stamps_gate_and_finally_runs_on_failure(self) -> None:
         import json
-        from local_dev_mcp.quality_gate import QualityGateStore, compute_workspace_fingerprint
-        from local_dev_mcp.runner import CommandRunner
+        from codeleash.quality_gate import QualityGateStore, compute_workspace_fingerprint
+        from codeleash.runner import CommandRunner
 
         marker = self.project / "finally_ran.txt"
         helper_ok = self.project / "scripts" / "stage_ok.py"

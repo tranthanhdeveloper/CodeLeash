@@ -9,12 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.indexer import CodeIndexer, extract_file_intel_detailed
-from local_dev_mcp.lexer import split_identifier_tokens, strip_comments_and_strings
-from local_dev_mcp.policy import evaluate_file_compliance
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.indexer import CodeIndexer, extract_file_intel_detailed
+from codeleash.lexer import split_identifier_tokens, strip_comments_and_strings
+from codeleash.policy import evaluate_file_compliance
+from codeleash.protocol import MCPServer
 
 
 class TestPerfAndAccuracy(unittest.TestCase):

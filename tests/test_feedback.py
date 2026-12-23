@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.protocol import MCPServer
 
 
 class TestToolFeedback(unittest.TestCase):

@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.protocol import MCPServer
 
 
 class TestComplianceAndEditor(unittest.TestCase):
@@ -349,7 +349,7 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.assertFalse((self.project / "src" / "ui" / "bad_sibling.py").exists())
 
     def test_repo_rules_check_pass_and_fail_safe_next_action(self) -> None:
-        from local_dev_mcp.quality_gate import QualityGateStore
+        from codeleash.quality_gate import QualityGateStore
 
         rules_script = self.project / ".agent" / "rules" / "run_checks.py"
         rules_script.parent.mkdir(parents=True, exist_ok=True)
@@ -442,7 +442,7 @@ class TestComplianceAndEditor(unittest.TestCase):
         self.assertTrue(excl_res["ok"], excl_res)
 
     def test_idf_boilerplate_filtering_and_check_duplicates_false_gate_guard(self) -> None:
-        from local_dev_mcp.quality_gate import QualityGateStore
+        from codeleash.quality_gate import QualityGateStore
 
         # Create 6 files sharing identical boilerplate header block so IDF suppresses it (>= max(5, 25%))
         boilerplate = (

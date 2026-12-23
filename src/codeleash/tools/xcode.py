@@ -220,7 +220,7 @@ def _handle_xcode_test(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     enable_coverage = bool(args.get("enable_coverage", False))
     container = _detect_xcode_container(ctx, project_dir, args.get("workspace"), args.get("project"))
 
-    tmp_dir = tempfile.mkdtemp(prefix="local_dev_mcp_xcresult_")
+    tmp_dir = tempfile.mkdtemp(prefix="codeleash_xcresult_")
     result_bundle = os.path.join(tmp_dir, "TestResults.xcresult")
 
     cmd = [

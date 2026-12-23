@@ -1,4 +1,4 @@
-"""Allow running via `python3 -m local_dev_mcp`."""
+"""Allow running via `python3 -m codeleash`."""
 
 from .cli import main
 

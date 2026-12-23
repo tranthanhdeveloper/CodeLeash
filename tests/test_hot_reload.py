@@ -11,10 +11,10 @@ import time
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig, load_config
-from local_dev_mcp.protocol import MCPServer
-from local_dev_mcp.reloader import HotReloadWatcher, preflight_syntax_check
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig, load_config
+from codeleash.protocol import MCPServer
+from codeleash.reloader import HotReloadWatcher, preflight_syntax_check
 
 
 class TestHotReload(unittest.TestCase):

@@ -15,31 +15,31 @@ from .registry import Registry
 # Stateful transport / runtime manager modules MUST NOT be reloaded in place so
 # active stdio locks, running background services, and active async jobs stay intact.
 _STATEFUL_SKIP_MODULES = frozenset({
-    "local_dev_mcp.protocol",
-    "local_dev_mcp.registry",
-    "local_dev_mcp.runner",
-    "local_dev_mcp.services",
-    "local_dev_mcp.jobs",
-    "local_dev_mcp.reloader",
-    "local_dev_mcp.agent",
-    "local_dev_mcp.cli",
-    "local_dev_mcp.__main__",
+    "codeleash.protocol",
+    "codeleash.registry",
+    "codeleash.runner",
+    "codeleash.services",
+    "codeleash.jobs",
+    "codeleash.reloader",
+    "codeleash.agent",
+    "codeleash.cli",
+    "codeleash.__main__",
 })
 
 # Explicit dependency-first reload order for core non-stateful modules
 _ORDERED_CORE_MODULES = (
-    "local_dev_mcp",
-    "local_dev_mcp.lexer",
-    "local_dev_mcp.config",
-    "local_dev_mcp.failure_parser",
-    "local_dev_mcp.quality_gate",
-    "local_dev_mcp.lessons",
-    "local_dev_mcp.feedback",
-    "local_dev_mcp.workflow",
-    "local_dev_mcp.indexer",
-    "local_dev_mcp.policy",
-    "local_dev_mcp.prompts",
-    "local_dev_mcp.resources",
+    "codeleash",
+    "codeleash.lexer",
+    "codeleash.config",
+    "codeleash.failure_parser",
+    "codeleash.quality_gate",
+    "codeleash.lessons",
+    "codeleash.feedback",
+    "codeleash.workflow",
+    "codeleash.indexer",
+    "codeleash.policy",
+    "codeleash.prompts",
+    "codeleash.resources",
 )
 
 
@@ -48,7 +48,7 @@ def package_root_dir() -> Path:
 
 
 def preflight_syntax_check(pkg_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Compile every .py file under local_dev_mcp before touching sys.modules."""
+    """Compile every .py file under codeleash before touching sys.modules."""
     root = pkg_dir or package_root_dir()
     errors: list[dict[str, Any]] = []
     for path in sorted(root.rglob("*.py")):
@@ -78,12 +78,12 @@ def _discover_tool_submodules(pkg_dir: Path) -> list[str]:
     for path in sorted(tools_dir.glob("*.py")):
         if path.name == "__init__.py" or path.name.startswith("_"):
             continue
-        names.append(f"local_dev_mcp.tools.{path.stem}")
+        names.append(f"codeleash.tools.{path.stem}")
     return names
 
 
 def reload_code_modules(pkg_dir: Path | None = None) -> tuple[list[str], Registry]:
-    """Reload stateless local_dev_mcp modules in dependency order and build a fresh Registry."""
+    """Reload stateless codeleash modules in dependency order and build a fresh Registry."""
     root = pkg_dir or package_root_dir()
     syntax_errors = preflight_syntax_check(root)
     if syntax_errors:
@@ -97,7 +97,7 @@ def reload_code_modules(pkg_dir: Path | None = None) -> tuple[list[str], Registr
 
     ordered_targets: list[str] = list(_ORDERED_CORE_MODULES)
     ordered_targets.extend(_discover_tool_submodules(root))
-    ordered_targets.append("local_dev_mcp.tools")
+    ordered_targets.append("codeleash.tools")
 
     seen: set[str] = set()
     for mod_name in ordered_targets:
@@ -112,9 +112,9 @@ def reload_code_modules(pkg_dir: Path | None = None) -> tuple[list[str], Registr
             importlib.import_module(mod_name)
             reloaded.append(mod_name)
 
-    tools_mod = importlib.import_module("local_dev_mcp.tools")
-    resources_mod = importlib.import_module("local_dev_mcp.resources")
-    prompts_mod = importlib.import_module("local_dev_mcp.prompts")
+    tools_mod = importlib.import_module("codeleash.tools")
+    resources_mod = importlib.import_module("codeleash.resources")
+    prompts_mod = importlib.import_module("codeleash.prompts")
 
     new_registry = Registry()
     tools_mod.register_all_tools(new_registry)

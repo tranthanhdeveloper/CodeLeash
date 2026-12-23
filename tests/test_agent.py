@@ -11,9 +11,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from local_dev_mcp.agent import check_agent_health, create_agent_server
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.runner import CommandRunner
+from codeleash.agent import check_agent_health, create_agent_server
+from codeleash.config import ServerConfig
+from codeleash.runner import CommandRunner
 
 
 class TestLaunchAgent(unittest.TestCase):
@@ -80,8 +80,8 @@ class TestLaunchAgent(unittest.TestCase):
         self.assertIn("agent-ok", res["stdout"])
 
     def test_persistent_agent_jobs_survive_client_restart(self) -> None:
-        from local_dev_mcp.agent import call_agent_job_list, call_agent_job_start, call_agent_job_status
-        from local_dev_mcp.jobs import JobManager
+        from codeleash.agent import call_agent_job_list, call_agent_job_start, call_agent_job_status
+        from codeleash.jobs import JobManager
 
         started = call_agent_job_start(
             self.cfg,
@@ -126,7 +126,7 @@ class TestLaunchAgent(unittest.TestCase):
         self.assertEqual(recovered["exit_code"], 0)
 
     def test_cli_smoke_test_against_live_agent(self) -> None:
-        from local_dev_mcp.cli import run_smoke_test
+        from codeleash.cli import run_smoke_test
 
         client_cfg = ServerConfig(
             allowed_roots=[self.root],

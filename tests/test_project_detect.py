@@ -7,8 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.tools.node import build_script_cmd, detect_package_manager
-from local_dev_mcp.tools.workspace import detect_project_stacks
+from codeleash.tools.node import build_script_cmd, detect_package_manager
+from codeleash.tools.workspace import detect_project_stacks
 
 
 class TestProjectDetection(unittest.TestCase):
@@ -44,11 +44,11 @@ class TestProjectDetection(unittest.TestCase):
             )
 
     def test_monorepo_subprojects_and_overview_manifests(self) -> None:
-        from local_dev_mcp.config import RootGuard, ServerConfig
-        from local_dev_mcp.registry import ToolContext
-        from local_dev_mcp.runner import CommandRunner
-        from local_dev_mcp.services import ServiceManager
-        from local_dev_mcp.tools.workspace import _handle_project_overview
+        from codeleash.config import RootGuard, ServerConfig
+        from codeleash.registry import ToolContext
+        from codeleash.runner import CommandRunner
+        from codeleash.services import ServiceManager
+        from codeleash.tools.workspace import _handle_project_overview
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

@@ -13,8 +13,8 @@ authors = [{ name = "CodeLeash" }]
 keywords = ["mcp", "codeleash", "compliance", "xcode", "docker", "nodejs", "macos", "developer-tools", "launchagent"]
 
 [project.scripts]
-codeleash = "local_dev_mcp.cli:main"
-codeleash-mcp = "local_dev_mcp.cli:main"
+codeleash = "codeleash.cli:main"
+codeleash-mcp = "codeleash.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

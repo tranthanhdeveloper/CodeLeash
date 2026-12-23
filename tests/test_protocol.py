@@ -13,12 +13,12 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from local_dev_mcp.agent import _NO_PROXY_OPENER
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.lessons import LessonStore
-from local_dev_mcp.protocol import MCPServer
-from local_dev_mcp.runner import CommandRunner
+from codeleash.agent import _NO_PROXY_OPENER
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.lessons import LessonStore
+from codeleash.protocol import MCPServer
+from codeleash.runner import CommandRunner
 
 
 class TestMCPProtocol(unittest.TestCase):
@@ -193,7 +193,7 @@ class TestMCPProtocol(unittest.TestCase):
         cfg = ServerConfig(allowed_roots=[os.path.realpath(self.tmp.name)], agent_mode="auto")
         runner = CommandRunner(cfg, allow_agent_delegate=True)
         with mock.patch(
-            "local_dev_mcp.agent.check_agent_health",
+            "codeleash.agent.check_agent_health",
             return_value={"reachable": True, "ok": True},
         ) as m_health:
             self.assertTrue(runner._should_use_agent())

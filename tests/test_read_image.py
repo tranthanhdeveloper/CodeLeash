@@ -12,9 +12,9 @@ import unittest
 import zlib
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import MAX_READ_FILE_BYTES, ServerConfig
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import MAX_READ_FILE_BYTES, ServerConfig
+from codeleash.protocol import MCPServer
 
 
 def _make_minimal_png(width: int = 8, height: int = 6) -> bytes:

@@ -23,7 +23,7 @@ from .services import ServiceManager
 
 
 def _current_version() -> str:
-    pkg = sys.modules.get("local_dev_mcp")
+    pkg = sys.modules.get("codeleash")
     return str(getattr(pkg, "__version__", "0.0.0")) if pkg is not None else "0.0.0"
 
 
@@ -116,7 +116,7 @@ class MCPServer:
                     reloaded_modules, new_registry = reload_code_modules()
 
                 if reload_config:
-                    cfg_mod = importlib.import_module("local_dev_mcp.config")
+                    cfg_mod = importlib.import_module("codeleash.config")
                     loader = getattr(cfg_mod, "load_config", load_config)
                     cfg_path_arg = str(self.config.config_path) if self.config.config_path.is_file() else None
                     new_config = loader(
@@ -143,7 +143,7 @@ class MCPServer:
             # Atomic state swap — running services and async jobs remain untouched
             self.registry = new_registry
             if reload_config:
-                cfg_mod = importlib.import_module("local_dev_mcp.config")
+                cfg_mod = importlib.import_module("codeleash.config")
                 guard_cls = getattr(cfg_mod, "RootGuard", RootGuard)
                 self.config = new_config
                 self.guard = guard_cls(new_config)

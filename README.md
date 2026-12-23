@@ -33,7 +33,7 @@ CodeLeash/
 │   ├── install_mac.sh              # Installs ~/.local/bin wrappers, LaunchAgent, runs tests, --check & --smoke-test
 │   ├── uninstall_agent.sh          # Cleanly stops and removes com.codeleash.agent
 │   └── benchmark.py                # Reproducible performance & accuracy benchmark suite
-├── src/local_dev_mcp/
+├── src/codeleash/
 │   ├── cli.py                      # CLI (--check, --diagnose, --smoke-test, --add-root/--remove-root/--list-roots, --agent, --watch)
 │   ├── config.py                   # Fail-closed RootGuard, symlink check, secret redaction
 │   ├── protocol.py                 # MCP JSON-RPC 2.0 stdio (2025-11-25..2024-11-05) + native image blocks
@@ -152,7 +152,7 @@ Or run directly from source:
   "mcpServers": {
     "codeleash": {
       "command": "/usr/bin/python3",
-      "args": ["-m", "local_dev_mcp"],
+      "args": ["-m", "codeleash"],
       "env": {
         "PYTHONPATH": "/path/to/CodeLeash/src"
       }

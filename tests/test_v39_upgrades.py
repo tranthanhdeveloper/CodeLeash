@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.failure_parser import parse_test_failures
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.failure_parser import parse_test_failures
+from codeleash.protocol import MCPServer
 
 
 def _git(cwd: Path, *args: str) -> str:

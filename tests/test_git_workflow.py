@@ -11,9 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import ServerConfig
-from local_dev_mcp.protocol import MCPServer
+from codeleash.cli import build_registry
+from codeleash.config import ServerConfig
+from codeleash.protocol import MCPServer
 
 
 class TestSafeGitWorkflow(unittest.TestCase):
@@ -243,7 +243,7 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.assertTrue(stale_push.get("quality_gate_blocked"))
 
     def test_quality_gate_carry_forward_skips_failed_stamps_and_skip_gate_commit(self) -> None:
-        from local_dev_mcp.quality_gate import QualityGateStore
+        from codeleash.quality_gate import QualityGateStore
 
         # Unit-level check on QualityGateStore.carry_forward: never carries failed stamps or no-op fingerprints
         store = QualityGateStore(state_dir=self.state_dir)

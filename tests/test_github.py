@@ -9,12 +9,12 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from local_dev_mcp.cli import build_registry
-from local_dev_mcp.config import RootGuard, ServerConfig
-from local_dev_mcp.lessons import LessonStore
-from local_dev_mcp.quality_gate import QualityGateStore, compute_workspace_fingerprint
-from local_dev_mcp.registry import ToolContext
-from local_dev_mcp.services import ServiceManager
+from codeleash.cli import build_registry
+from codeleash.config import RootGuard, ServerConfig
+from codeleash.lessons import LessonStore
+from codeleash.quality_gate import QualityGateStore, compute_workspace_fingerprint
+from codeleash.registry import ToolContext
+from codeleash.services import ServiceManager
 
 
 class _FakeRunner:
