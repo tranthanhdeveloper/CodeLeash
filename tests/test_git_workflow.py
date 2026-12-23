@@ -275,6 +275,80 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.assertEqual(committed["quality_gate_stamps_carried"], 0)
         self.assertFalse(committed["quality_gate"]["ready_to_push"])
 
+    def test_git_mv_file_directory_dry_run_and_guards(self) -> None:
+        # Block flag injection, --force, and overwrite of existing target
+        bad_flag = self._call(
+            "git_mv",
+            {"project_dir": str(self.repo), "source": "--force", "destination": "moved.py"},
+        )
+        self.assertFalse(bad_flag["ok"])
+        self.assertIn("blocked", bad_flag["error"].lower())
+
+        bad_force = self._call(
+            "git_mv",
+            {"project_dir": str(self.repo), "source": "app.py", "destination": "moved.py", "force": True},
+        )
+        self.assertFalse(bad_force["ok"])
+        self.assertIn("blocked", bad_force["error"].lower())
+
+        overwrite_err = self._call(
+            "git_mv",
+            {"project_dir": str(self.repo), "source": "app.py", "destination": "test_app.py"},
+        )
+        self.assertFalse(overwrite_err["ok"])
+        self.assertIn("already exists", overwrite_err["error"].lower())
+
+        # Create tracked package dir to test directory rename
+        pkg = self.repo / "src" / "old_pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (pkg / "mod.py").write_text("def x() -> int:\n    return 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "src/old_pkg")
+        self._git(self.repo, "commit", "-m", "add old_pkg")
+
+        # Dry run must not mutate disk
+        preview = self._call(
+            "git_mv",
+            {
+                "project_dir": str(self.repo),
+                "source": "src/old_pkg",
+                "destination": "src/new_pkg",
+                "dry_run": True,
+            },
+        )
+        self.assertTrue(preview["ok"], preview)
+        self.assertTrue(preview["dry_run"])
+        self.assertTrue((self.repo / "src" / "old_pkg" / "mod.py").is_file())
+        self.assertFalse((self.repo / "src" / "new_pkg").exists())
+
+        # Real move preserves git tracking and commits cleanly
+        moved = self._call(
+            "git_mv",
+            {
+                "project_dir": str(self.repo),
+                "source": "src/old_pkg",
+                "destination": "src/new_pkg",
+            },
+        )
+        self.assertTrue(moved["ok"], moved)
+        self.assertGreaterEqual(moved["moved_count"], 2)
+        self.assertFalse((self.repo / "src" / "old_pkg").exists())
+        self.assertTrue((self.repo / "src" / "new_pkg" / "mod.py").is_file())
+
+        co = self._call("git_checkout", {"project_dir": str(self.repo), "branch": "feat/rename-pkg", "create": True})
+        self.assertTrue(co["ok"], co)
+        committed = self._call(
+            "git_commit",
+            {
+                "project_dir": str(self.repo),
+                "files": ["src/old_pkg", "src/new_pkg"],
+                "subject": "refactor: rename old_pkg to new_pkg",
+                "skip_quality_gate": True,
+            },
+        )
+        self.assertTrue(committed["ok"], committed)
+        self.assertEqual(self._git(self.repo, "status", "--porcelain"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

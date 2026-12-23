@@ -1225,7 +1225,10 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     )
     if staged_res.get("ok"):
         already_staged = [ln.strip() for ln in (staged_res.get("stdout") or "").splitlines() if ln.strip()]
-        unrelated = [f for f in already_staged if f not in seen]
+        unrelated = [
+            f for f in already_staged
+            if f not in seen and not any(f.startswith(s.rstrip("/") + "/") for s in seen)
+        ]
         if unrelated:
             return {
                 "ok": False,
@@ -1263,14 +1266,30 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             ),
         }
 
-    add_res = ctx.runner.run(["git", "add", "--", *rel_files], cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
-    if not add_res.get("ok"):
-        return {
-            "ok": False,
-            "project_dir": project_dir,
-            "stage": "git_add",
-            "error": redact_secrets(add_res.get("stderr") or add_res.get("error") or "git add failed."),
-        }
+    # Stage existing paths and tracked deletions; skip paths already removed from index (e.g. by git_mv)
+    add_targets: list[str] = []
+    for rel in rel_files:
+        if os.path.exists(os.path.join(project_dir, rel)):
+            add_targets.append(rel)
+        else:
+            tracked_res = ctx.runner.run(
+                ["git", "ls-files", "--", rel],
+                cwd=project_dir,
+                timeout_sec=10,
+                req_id=ctx.req_id,
+            )
+            if tracked_res.get("ok") and (tracked_res.get("stdout") or "").strip():
+                add_targets.append(rel)
+
+    if add_targets:
+        add_res = ctx.runner.run(["git", "add", "--", *add_targets], cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
+        if not add_res.get("ok"):
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "stage": "git_add",
+                "error": redact_secrets(add_res.get("stderr") or add_res.get("error") or "git add failed."),
+            }
 
     commit_cmd = ["git", "commit", "-m", subject]
     body_blocks: list[str] = []
@@ -1320,6 +1339,83 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         "exit_code": 0,
         "stdout": redact_secrets(truncate_output(commit_res.get("stdout") or "", limit=4_000)),
         "stderr": redact_secrets(truncate_output(commit_res.get("stderr") or "", limit=4_000)),
+    }
+
+
+_FORBIDDEN_MV_KEYS = ("force", "f", "k", "args", "extra_args")
+
+
+def _validate_mv_path_token(raw_path: Any, label: str) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"'{label}' must be a non-empty path string.")
+    token = raw_path.strip()
+    if token.startswith("-") or token in (".", "./", "..", "../", "*", "**") or any(
+        ch in token for ch in ("*", "?", "\x00")
+    ):
+        raise PermissionError(f"Invalid '{label}' path '{token}' in git_mv: globs, '.', '..', and flags are blocked.")
+    return token
+
+
+def _handle_git_mv(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_MV_KEYS:
+        if args.get(fk):
+            raise PermissionError(f"Option '{fk}' is blocked in git_mv (--force and raw args are disallowed).")
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    src_str = _validate_mv_path_token(args.get("source"), "source")
+    dst_str = _validate_mv_path_token(args.get("destination"), "destination")
+    dry_run = bool(args.get("dry_run", False))
+
+    src_full = ctx.guard.resolve_new_file(src_str, base_dir=project_dir)
+    _assert_safe_write_target(src_full, project_dir, ctx.config.allow_dotenv_read)
+    dst_full = ctx.guard.resolve_new_file(dst_str, base_dir=project_dir)
+    _assert_safe_write_target(dst_full, project_dir, ctx.config.allow_dotenv_read)
+
+    src_rel = os.path.relpath(src_full, project_dir).replace(os.sep, "/")
+    dst_rel = os.path.relpath(dst_full, project_dir).replace(os.sep, "/")
+    if src_rel == "." or dst_rel == ".":
+        raise PermissionError("Moving the repository root '.' is blocked.")
+    if src_rel == dst_rel:
+        raise ValueError("'source' and 'destination' must be different paths.")
+    if not os.path.exists(src_full):
+        raise FileNotFoundError(f"Source path not found: {src_rel}")
+    if os.path.exists(dst_full):
+        raise FileExistsError(f"Destination path already exists (overwrite blocked): {dst_rel}")
+
+    if not dry_run:
+        Path(dst_full).parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = ["git", "mv", "-v"]
+    if dry_run:
+        cmd.append("-n")
+    cmd.extend(["--", src_rel, dst_rel])
+
+    res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=30, req_id=ctx.req_id)
+    stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=6_000))
+    stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "project_dir": project_dir,
+            "source": src_rel,
+            "destination": dst_rel,
+            "dry_run": dry_run,
+            "exit_code": res.get("exit_code"),
+            "stdout": stdout,
+            "stderr": stderr,
+            "error": stderr or res.get("error") or "git mv failed.",
+        }
+
+    moved_lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith("Renaming ")]
+    return {
+        "ok": True,
+        "project_dir": project_dir,
+        "source": src_rel,
+        "destination": dst_rel,
+        "dry_run": dry_run,
+        "moved_count": len(moved_lines),
+        "stdout": stdout,
+        "stderr": stderr,
     }
 
 
@@ -1544,4 +1640,24 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_git_commit,
+    )
+    registry.register_tool(
+        name="git_mv",
+        description=(
+            "Safely rename or move a git-tracked file or directory inside an approved repository using `git mv`, "
+            "preserving git history. Enforces RootGuard path validation, blocks overwrites (--force), globs, "
+            "flags, .git, and .env/secret paths, and supports dry_run=true."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "source": {"type": "string", "description": "Existing tracked file or directory path inside project_dir."},
+                "destination": {"type": "string", "description": "New target path inside project_dir (must not already exist)."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview the move with `git mv -n` without modifying files."},
+            },
+            "required": ["project_dir", "source", "destination"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_git_mv,
     )

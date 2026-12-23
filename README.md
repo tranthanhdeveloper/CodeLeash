@@ -167,12 +167,12 @@ Or run directly from source:
 ./scripts/uninstall_agent.sh
 ```
 
-## Tool, Resource & Prompt Reference (81 Tools · 11 Resources · 4 Prompts)
+## Tool, Resource & Prompt Reference (82 Tools · 11 Resources · 4 Prompts)
 
 - **Workspace & Verification (8)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `read_image`, `grep_code`, `run_verify`
 - **Code Intelligence (3)**: `get_file_outline`, `find_reusable`, `get_symbol_impact`
 - **Compliance & Policy (3)**: `check_compliance`, `list_policies`, `init_policy`
-- **Surgical Editor & Safe Git (8)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_push`
+- **Surgical Editor & Safe Git (9)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_mv`, `git_push`
 - **GitHub Workflow (12)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_pr_merge`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
 - **Anti-Rot Bug Memory (3)**: `record_bug_lesson`, `search_bug_lessons`, `promote_lesson_to_policy`
 - **Agentic Workflows, Conversations & Tasks (8)**: `workflow_start`, `workflow_advance`, `workflow_status`, `conversation_upsert`, `conversation_list`, `conversation_get`, `task_upsert`, `task_list`
