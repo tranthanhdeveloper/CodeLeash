@@ -14,7 +14,7 @@ from typing import Any
 
 from .config import open_sqlite_wal, redact_secrets
 
-DEFAULT_LESSONS_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "lessons"
+DEFAULT_LESSONS_DIR = Path.home() / ".local" / "state" / "codeleash" / "lessons"
 DEFAULT_TTL_DAYS = 60
 
 _TEST_FILE_PATTERNS = (

@@ -2,15 +2,21 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG_DIR="${HOME}/.config/local-dev-mcp"
+CONFIG_DIR="${HOME}/.config/codeleash"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
-STATE_DIR="${HOME}/.local/state/local-dev-mcp"
+STATE_DIR="${HOME}/.local/state/codeleash"
+LEGACY_CONFIG_DIR="${HOME}/.config/local-dev-mcp"
+LEGACY_STATE_DIR="${HOME}/.local/state/local-dev-mcp"
 BIN_DIR="${HOME}/.local/bin"
-WRAPPER_BIN="${BIN_DIR}/local-dev-mcp"
-AGENT_BIN="${BIN_DIR}/local-dev-agent"
-PLIST_LABEL="com.localdevmcp.agent"
+WRAPPER_BIN="${BIN_DIR}/codeleash-mcp"
+CLI_ALIAS_BIN="${BIN_DIR}/codeleash"
+LEGACY_WRAPPER_BIN="${BIN_DIR}/local-dev-mcp"
+AGENT_BIN="${BIN_DIR}/codeleash-agent"
+PLIST_LABEL="com.codeleash.agent"
+LEGACY_PLIST_LABEL="com.localdevmcp.agent"
 LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
 PLIST_PATH="${LAUNCH_AGENTS_DIR}/${PLIST_LABEL}.plist"
+LEGACY_PLIST_PATH="${LAUNCH_AGENTS_DIR}/${LEGACY_PLIST_LABEL}.plist"
 
 # Pick the best available Python 3 (Homebrew > PATH > Apple /usr/bin/python3)
 if [ -x "/opt/homebrew/bin/python3" ]; then
@@ -22,10 +28,29 @@ else
 fi
 
 VERSION="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" -c 'from local_dev_mcp import __version__; print(__version__)')"
-echo "==> Installing CodeLeash (local-dev-mcp) v${VERSION} + LaunchAgent (zero-dependency, offline-safe)"
+echo "==> Installing CodeLeash v${VERSION} + LaunchAgent (zero-dependency, offline-safe)"
 echo "    Python: ${PYTHON_BIN} ($(${PYTHON_BIN} --version))"
 
 mkdir -p "${BIN_DIR}" "${CONFIG_DIR}" "${STATE_DIR}" "${LAUNCH_AGENTS_DIR}"
+
+# Migrate legacy local-dev-mcp config/state safely on first CodeLeash install
+if [ ! -f "${CONFIG_FILE}" ] && [ -f "${LEGACY_CONFIG_DIR}/config.json" ]; then
+  cp "${LEGACY_CONFIG_DIR}/config.json" "${CONFIG_FILE}"
+  echo "==> Migrated legacy config from ${LEGACY_CONFIG_DIR}/config.json -> ${CONFIG_FILE}"
+fi
+if [ ! -f "${CONFIG_DIR}/agent.token" ] && [ -f "${LEGACY_CONFIG_DIR}/agent.token" ]; then
+  cp "${LEGACY_CONFIG_DIR}/agent.token" "${CONFIG_DIR}/agent.token"
+  chmod 600 "${CONFIG_DIR}/agent.token" || true
+  echo "==> Migrated legacy agent.token -> ${CONFIG_DIR}/agent.token"
+fi
+if [ -d "${LEGACY_STATE_DIR}" ]; then
+  for sub in lessons feedback workflows quality_gate indexes jobs; do
+    if [ -d "${LEGACY_STATE_DIR}/${sub}" ] && [ ! -e "${STATE_DIR}/${sub}" ]; then
+      cp -R "${LEGACY_STATE_DIR}/${sub}" "${STATE_DIR}/${sub}"
+      echo "==> Migrated legacy state/${sub} -> ${STATE_DIR}/${sub}"
+    fi
+  done
+fi
 
 cat > "${WRAPPER_BIN}" <<EOF
 #!/usr/bin/env bash
@@ -33,6 +58,8 @@ export PYTHONPATH="${PROJECT_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "${PYTHON_BIN}" -m local_dev_mcp "\$@"
 EOF
 chmod +x "${WRAPPER_BIN}"
+ln -sf "${WRAPPER_BIN}" "${CLI_ALIAS_BIN}"
+ln -sf "${WRAPPER_BIN}" "${LEGACY_WRAPPER_BIN}"
 
 cat > "${AGENT_BIN}" <<EOF
 #!/usr/bin/env bash
@@ -42,7 +69,7 @@ EOF
 chmod +x "${AGENT_BIN}"
 
 echo "==> Installed wrappers:"
-echo "    MCP server : ${WRAPPER_BIN}"
+echo "    MCP server : ${WRAPPER_BIN} (alias: ${CLI_ALIAS_BIN})"
 echo "    LaunchAgent: ${AGENT_BIN}"
 
 if [ ! -f "${CONFIG_FILE}" ]; then
@@ -88,6 +115,13 @@ plutil -lint "${PLIST_PATH}"
 
 echo "==> Loading LaunchAgent (${PLIST_LABEL})..."
 USER_DOMAIN="gui/$(id -u)"
+# Cleanly retire legacy com.localdevmcp.agent so it never conflicts on port 47821
+if launchctl print "${USER_DOMAIN}/${LEGACY_PLIST_LABEL}" >/dev/null 2>&1 || [ -f "${LEGACY_PLIST_PATH}" ]; then
+  echo "    Retiring legacy LaunchAgent (${LEGACY_PLIST_LABEL})..."
+  launchctl bootout "${USER_DOMAIN}/${LEGACY_PLIST_LABEL}" >/dev/null 2>&1 || true
+  launchctl bootout "${USER_DOMAIN}" "${LEGACY_PLIST_PATH}" >/dev/null 2>&1 || true
+  rm -f "${LEGACY_PLIST_PATH}"
+fi
 launchctl bootout "${USER_DOMAIN}/${PLIST_LABEL}" >/dev/null 2>&1 || true
 launchctl bootout "${USER_DOMAIN}" "${PLIST_PATH}" >/dev/null 2>&1 || true
 

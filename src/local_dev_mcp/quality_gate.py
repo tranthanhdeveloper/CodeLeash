@@ -12,7 +12,7 @@ from typing import Any
 from .config import open_sqlite_wal
 from .runner import CommandRunner
 
-DEFAULT_GATE_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "quality_gate"
+DEFAULT_GATE_DIR = Path.home() / ".local" / "state" / "codeleash" / "quality_gate"
 
 
 _IGNORED_UNTRACKED_PARTS = frozenset({

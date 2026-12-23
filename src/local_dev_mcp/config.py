@@ -12,10 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-DEFAULT_CONFIG_PATH = Path.home() / ".config" / "local-dev-mcp" / "config.json"
-LEGACY_CONFIG_PATH = Path.home() / ".config" / "local-verify-mcp" / "allowed_roots.json"
-DEFAULT_AUDIT_PATH = Path.home() / ".local" / "state" / "local-dev-mcp" / "audit.jsonl"
-DEFAULT_AGENT_TOKEN_PATH = Path.home() / ".config" / "local-dev-mcp" / "agent.token"
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "codeleash" / "config.json"
+LEGACY_CONFIG_PATHS = (
+    Path.home() / ".config" / "local-dev-mcp" / "config.json",
+    Path.home() / ".config" / "local-verify-mcp" / "allowed_roots.json",
+)
+LEGACY_CONFIG_PATH = LEGACY_CONFIG_PATHS[0]
+DEFAULT_AUDIT_PATH = Path.home() / ".local" / "state" / "codeleash" / "audit.jsonl"
+DEFAULT_AGENT_TOKEN_PATH = Path.home() / ".config" / "codeleash" / "agent.token"
+LEGACY_AGENT_TOKEN_PATH = Path.home() / ".config" / "local-dev-mcp" / "agent.token"
 DEFAULT_AGENT_HOST = "127.0.0.1"
 DEFAULT_AGENT_PORT = 47821
 
@@ -194,6 +199,7 @@ def detect_developer_dir(explicit: Optional[str] = None) -> Optional[str]:
     """Resolve full Xcode Developer directory on macOS."""
     for candidate in (
         explicit,
+        os.environ.get("CODELEASH_DEVELOPER_DIR"),
         os.environ.get("MCP_DEV_DEVELOPER_DIR"),
         os.environ.get("MCP_VERIFY_DEVELOPER_DIR"),
         "/Applications/Xcode.app/Contents/Developer",
@@ -210,6 +216,7 @@ def load_config(
     """Load config from env vars, config file, and optional CLI overrides."""
     cfg_path = Path(
         config_path_override
+        or os.environ.get("CODELEASH_CONFIG")
         or os.environ.get("MCP_DEV_CONFIG")
         or os.environ.get("MCP_VERIFY_CONFIG")
         or str(DEFAULT_CONFIG_PATH)
@@ -219,15 +226,18 @@ def load_config(
     chosen_path = cfg_path
     if cfg_path.is_file():
         file_data = _read_json_file(cfg_path)
-    elif not config_path_override and LEGACY_CONFIG_PATH.is_file():
-        chosen_path = LEGACY_CONFIG_PATH
-        file_data = _read_json_file(LEGACY_CONFIG_PATH)
+    elif not config_path_override:
+        for legacy_path in LEGACY_CONFIG_PATHS:
+            if legacy_path.is_file():
+                chosen_path = legacy_path
+                file_data = _read_json_file(legacy_path)
+                break
 
     raw_roots: list[str] = []
     if cli_roots:
         raw_roots.extend(cli_roots)
 
-    for env_key in ("MCP_DEV_ALLOWED_ROOTS", "MCP_VERIFY_ALLOWED_ROOTS"):
+    for env_key in ("CODELEASH_ALLOWED_ROOTS", "MCP_DEV_ALLOWED_ROOTS", "MCP_VERIFY_ALLOWED_ROOTS"):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
             raw_roots.extend(p.strip() for p in env_val.split(os.pathsep) if p.strip())
@@ -249,21 +259,39 @@ def load_config(
         extra_paths = []
 
     audit_path = Path(
-        os.environ.get("MCP_DEV_AUDIT_LOG")
+        os.environ.get("CODELEASH_AUDIT_LOG")
+        or os.environ.get("MCP_DEV_AUDIT_LOG")
         or os.environ.get("MCP_VERIFY_AUDIT_LOG")
         or str(file_data.get("audit_log_path", DEFAULT_AUDIT_PATH))
     ).expanduser()
 
-    agent_port = int(os.environ.get("MCP_DEV_AGENT_PORT") or file_data.get("agent_port", DEFAULT_AGENT_PORT))
+    agent_port = int(
+        os.environ.get("CODELEASH_AGENT_PORT")
+        or os.environ.get("MCP_DEV_AGENT_PORT")
+        or file_data.get("agent_port", DEFAULT_AGENT_PORT)
+    )
     agent_token_path = Path(
-        os.environ.get("MCP_DEV_AGENT_TOKEN_PATH")
+        os.environ.get("CODELEASH_AGENT_TOKEN_PATH")
+        or os.environ.get("MCP_DEV_AGENT_TOKEN_PATH")
         or str(file_data.get("agent_token_path", DEFAULT_AGENT_TOKEN_PATH))
     ).expanduser()
-    agent_mode = str(os.environ.get("MCP_DEV_AGENT_MODE") or file_data.get("agent_mode", "auto")).lower()
+    if (
+        agent_token_path == DEFAULT_AGENT_TOKEN_PATH
+        and not agent_token_path.is_file()
+        and LEGACY_AGENT_TOKEN_PATH.is_file()
+    ):
+        agent_token_path = LEGACY_AGENT_TOKEN_PATH
+    agent_mode = str(
+        os.environ.get("CODELEASH_AGENT_MODE")
+        or os.environ.get("MCP_DEV_AGENT_MODE")
+        or file_data.get("agent_mode", "auto")
+    ).lower()
     if agent_mode not in {"auto", "always", "off"}:
         agent_mode = "auto"
 
-    env_hot_reload = os.environ.get("MCP_DEV_HOT_RELOAD", "").strip().lower() in {"1", "true", "yes"}
+    env_hot_reload = (
+        os.environ.get("CODELEASH_HOT_RELOAD") or os.environ.get("MCP_DEV_HOT_RELOAD") or ""
+    ).strip().lower() in {"1", "true", "yes"}
     hot_reload = env_hot_reload or bool(file_data.get("hot_reload", False))
 
     return ServerConfig(

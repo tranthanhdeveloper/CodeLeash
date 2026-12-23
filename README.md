@@ -4,14 +4,14 @@
 
 It combines **Atomic Compliance Gating**, **Multi-File Transactional Patching**, **Stateful Quality Gates**, **Evidence-Based Anti-Rot Bug Memory**, **Incremental SQLite FTS5/Shingle Code Intelligence**, **Agentic Workflows**, and native **Xcode / Docker / Node.js** execution — with zero third-party dependencies and zero local LLM overhead.
 
-> **Compatibility note**: CodeLeash retains the internal Python package `local_dev_mcp`, CLI command `local-dev-mcp` (alongside the `codeleash-mcp` alias), config directory `~/.config/local-dev-mcp`, and LaunchAgent label `com.localdevmcp.agent` so existing MCP client setups continue working without breaking changes.
+> **Compatibility note**: CodeLeash uses unified `codeleash` / `codeleash-mcp` commands, `~/.config/codeleash`, `~/.local/state/codeleash`, and LaunchAgent label `com.codeleash.agent`. Running `./scripts/install_mac.sh` automatically migrates existing legacy `local-dev-mcp` config/state/LaunchAgent and installs a compatibility symlink so existing MCP client entries keep working seamlessly.
 
 ## Key Capabilities (v4.3.0)
 
 - **Deterministic Compliance, Boilerplate-Aware Deduplication & Multi-Stage Pipelines (v4.3)**: Adds declarative `size_limits` (`max_file_lines`, `max_function_lines`), `exclude_globs` on `banned_calls`/`architecture_boundaries`, language-agnostic SQLite IDF boilerplate filtering in `duplicate_check` (while preventing `check_duplicates=false` from bypassing Quality Gate), `reusable_hints` on new files in `apply_patch`, declarative `repo_checks` (plus `.swiftlint.yml` auto-detection and `swiftlint`/`golangci-lint`/`ktlint` allowlisting), fail-closed `github_pr_merge`, and declarative multi-stage `verify_pipeline` with guaranteed `finally` cleanup hooks.
 
 - **Safe Git Workflow & Native MCP Image Reading (v4.2)**: `git_checkout`, `git_pull` (defaulting to `--ff-only`), and scoped `git_commit` route through the unsandboxed LaunchAgent so SSH keys, hooks, index hygiene, and the Stateful Quality Gate work seamlessly; `read_image` safely inspects `.png`/`.jpg`/`.jpeg`/`.webp` files inside `allowed_roots` (magic-byte + dimension validation, 5MB cap, optional zero-dep macOS `sips` resize) and returns native MCP `image` content blocks.
-- **Persistent Async Jobs & CLI Root Management (v4.1.2–v4.2)**: Long-running builds/tests persist via LaunchAgent `/jobs/*` endpoints and atomic disk state (`~/.local/state/local-dev-mcp/jobs/`), surviving MCP stdio process restarts; manage approved folders and live daemon verification from the CLI with `--add-root`, `--remove-root`, `--list-roots`, and `--smoke-test`.
+- **Persistent Async Jobs & CLI Root Management (v4.1.2–v4.2)**: Long-running builds/tests persist via LaunchAgent `/jobs/*` endpoints and atomic disk state (`~/.local/state/codeleash/jobs/`), surviving MCP stdio process restarts; manage approved folders and live daemon verification from the CLI with `--add-root`, `--remove-root`, `--list-roots`, and `--smoke-test`.
 
 - **GitHub Workflow Toolset (v4.1)**: 11 `gh` CLI-powered tools (`github_pr_*`, `github_issue_*`, `github_ci_status`, `github_repo_info`, `github_auth_status`) + `github://prs/open` resource. Enforces Stateful Quality Gate and protected-branch blocks on `github_pr_create`, strips lockfile noise from `github_pr_diff`, and parses failed Actions logs through `failure_parser.py` + Déjà Vu bug memory.
 - **Atomic Single & Multi-File Patching**: `apply_patch` and `apply_batch_patch` (up to 30 files) validate edits in memory, save a single checkpoint, run the cross-file **Atomic Compliance Gate** (syntax, banned calls/imports, architecture boundaries, duplicate detection), and automatically roll back on any error-level violation.
@@ -31,7 +31,7 @@ CodeLeash/
 ├── templates/                      # Starter .mcp-policy.json presets (iOS MVVM, React/Next, Microservices)
 ├── scripts/
 │   ├── install_mac.sh              # Installs ~/.local/bin wrappers, LaunchAgent, runs tests, --check & --smoke-test
-│   ├── uninstall_agent.sh          # Cleanly stops and removes com.localdevmcp.agent
+│   ├── uninstall_agent.sh          # Cleanly stops and removes com.codeleash.agent
 │   └── benchmark.py                # Reproducible performance & accuracy benchmark suite
 ├── src/local_dev_mcp/
 │   ├── cli.py                      # CLI (--check, --diagnose, --smoke-test, --add-root/--remove-root/--list-roots, --agent, --watch)
@@ -79,7 +79,7 @@ CodeLeash/
 - **Secret Protection**: Redacts tokens/keys (`sk-...`, `ghp_...`, `AIza...`, `Bearer ...`, `PASSWORD=...`, etc.) in stdout, stderr, logs, feedback, and file reads; blocks reading `.env*` and private key files by default; `docker_inspect` exposes only env variable **names**, never values.
 - **Destructive Action Guards**: `docker_compose_down` blocks `volumes: true` unless explicitly enabled; `git_push` hard-blocks `main`/`master`, `--force`, `--no-verify`, `--delete`, `--mirror`, raw URLs, unverified workspaces, and branches with already-`MERGED` GitHub PRs; `git_checkout`/`git_pull`/`git_commit` enforce clean/ff-only defaults and block destructive flags; `--add-root` rejects overly broad roots (`/`, `/System`, `$HOME`).
 - **Per-Directory Build Lock & Process-Group Cleanup**: Prevents Xcode `build.db` collisions, supports `notifications/cancelled` with `os.killpg`, and auto-stops background services on exit.
-- **Audit Trail**: Every executed command and mutation is logged as JSONL to `~/.local/state/local-dev-mcp/audit.jsonl`.
+- **Audit Trail**: Every executed command and mutation is logged as JSONL to `~/.local/state/codeleash/audit.jsonl`.
 
 ## Quick Start on macOS
 
@@ -100,15 +100,15 @@ PYTHONPATH=src python3 scripts/benchmark.py
 
 ### 2. Configure Approved Folders
 
-Add, list, or remove approved project folders persistently from the CLI (atomic writes to `~/.config/local-dev-mcp/config.json`, rejecting overly broad paths like `/` or `$HOME`):
+Add, list, or remove approved project folders persistently from the CLI (atomic writes to `~/.config/codeleash/config.json`, rejecting overly broad paths like `/` or `$HOME`):
 
 ```bash
-~/.local/bin/local-dev-mcp --add-root /path/to/MyProject
-~/.local/bin/local-dev-mcp --list-roots
-~/.local/bin/local-dev-mcp --remove-root /path/to/OldProject
+~/.local/bin/codeleash-mcp --add-root /path/to/MyProject
+~/.local/bin/codeleash-mcp --list-roots
+~/.local/bin/codeleash-mcp --remove-root /path/to/OldProject
 ```
 
-Or edit `~/.config/local-dev-mcp/config.json` directly:
+Or edit `~/.config/codeleash/config.json` directly:
 
 ```json
 {
@@ -126,9 +126,9 @@ Or edit `~/.config/local-dev-mcp/config.json` directly:
 Verify environment, LaunchAgent health, detected binaries (`git`, `gh`, `xcodebuild`, `docker`, `node`, `pnpm`, `rg`), and cross-process async job recovery:
 
 ```bash
-~/.local/bin/local-dev-mcp --check
-~/.local/bin/local-dev-mcp --smoke-test
-~/.local/bin/local-dev-mcp --diagnose
+~/.local/bin/codeleash-mcp --check
+~/.local/bin/codeleash-mcp --smoke-test
+~/.local/bin/codeleash-mcp --diagnose
 ```
 
 ### 3. Register in Cursor / Claude Desktop / Gemini CLI
@@ -139,7 +139,7 @@ Recommended (using the installed wrapper):
 {
   "mcpServers": {
     "codeleash": {
-      "command": "/Users/<your-username>/.local/bin/local-dev-mcp"
+      "command": "/Users/<your-username>/.local/bin/codeleash-mcp"
     }
   }
 }
@@ -167,16 +167,16 @@ Or run directly from source:
 ./scripts/uninstall_agent.sh
 ```
 
-## Tool, Resource & Prompt Reference (79 Tools · 11 Resources · 4 Prompts)
+## Tool, Resource & Prompt Reference (81 Tools · 11 Resources · 4 Prompts)
 
 - **Workspace & Verification (8)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `read_image`, `grep_code`, `run_verify`
 - **Code Intelligence (3)**: `get_file_outline`, `find_reusable`, `get_symbol_impact`
 - **Compliance & Policy (3)**: `check_compliance`, `list_policies`, `init_policy`
 - **Surgical Editor & Safe Git (8)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_push`
-- **GitHub Workflow (11)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
+- **GitHub Workflow (12)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_pr_merge`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
 - **Anti-Rot Bug Memory (3)**: `record_bug_lesson`, `search_bug_lessons`, `promote_lesson_to_policy`
 - **Agentic Workflows, Conversations & Tasks (8)**: `workflow_start`, `workflow_advance`, `workflow_status`, `conversation_upsert`, `conversation_list`, `conversation_get`, `task_upsert`, `task_list`
-- **Async Background Jobs (4)**: `job_start`, `job_status`, `job_cancel`, `job_list`
+- **Async Background Jobs & Pipelines (5)**: `job_start`, `job_status`, `job_cancel`, `job_list`, `verify_pipeline`
 - **AI Tool Feedback (3)**: `submit_tool_feedback`, `review_tool_feedback`, `update_feedback_status`
 - **Hot Reload (1)**: `reload_server`
 - **Xcode & Swift (6)**: `xcode_list_simulators`, `xcode_list_schemes`, `xcode_build`, `xcode_test`, `swift_test`, `xcode_simulator_control`

@@ -181,7 +181,7 @@ class HotReloadWatcher:
         self._stop_event.clear()
         self._code_snapshot = self._scan_code()
         self._config_mtime = self._scan_config()
-        self._thread = threading.Thread(target=self._run, name="local-dev-mcp-watcher", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="codeleash-watcher", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:

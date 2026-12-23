@@ -1,4 +1,4 @@
-"""Unit tests for the local-dev-agent HTTP daemon and CommandRunner delegation."""
+"""Unit tests for the codeleash-agent HTTP daemon and CommandRunner delegation."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ class TestLaunchAgent(unittest.TestCase):
         health = check_agent_health(self.cfg, timeout_sec=2.0)
         self.assertTrue(health["reachable"])
         self.assertTrue(health["ok"])
-        self.assertEqual(health["agent"], "local-dev-agent")
+        self.assertEqual(health["agent"], "codeleash-agent")
 
     def test_unauthorized_rejected(self) -> None:
         req = urllib.request.Request(

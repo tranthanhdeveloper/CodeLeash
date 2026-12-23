@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import open_sqlite_wal, redact_secrets
 
-DEFAULT_WORKFLOW_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "workflows"
+DEFAULT_WORKFLOW_DIR = Path.home() / ".local" / "state" / "codeleash" / "workflows"
 
 WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
     "implement": [

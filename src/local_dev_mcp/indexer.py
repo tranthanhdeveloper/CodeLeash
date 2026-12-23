@@ -14,7 +14,7 @@ from typing import Any, Iterator
 from .config import IGNORED_DIRS, is_blocked_sensitive_path
 from .lexer import split_identifier_tokens, strip_comments_and_strings
 
-DEFAULT_INDEX_DIR = Path.home() / ".local" / "state" / "local-dev-mcp" / "indexes"
+DEFAULT_INDEX_DIR = Path.home() / ".local" / "state" / "codeleash" / "indexes"
 
 MAX_INDEX_FILE_BYTES = 512 * 1024  # 512 KB per source file
 SCHEMA_VERSION = 2

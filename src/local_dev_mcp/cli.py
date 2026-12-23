@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from . import SERVER_NAME, __version__
+from . import PLIST_LABEL, SERVER_NAME, __version__
 from .agent import call_agent_job_start, check_agent_health, serve_agent
 from .config import (
     DEFAULT_CONFIG_PATH,
@@ -385,7 +385,7 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
     elif cfg.agent_mode != "off" and not agent_ok:
         likely_source = "launch_agent_down"
         verdict = "LaunchAgent daemon is unreachable."
-        recommendation = "Run ./scripts/install_mac.sh to restart com.localdevmcp.agent."
+        recommendation = f"Run ./scripts/install_mac.sh to restart {PLIST_LABEL}."
         exit_code = 1
     elif version_mismatch:
         likely_source = "stale_daemon"
@@ -436,7 +436,7 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="local-dev-mcp",
+        prog="codeleash",
         description="CodeLeash MCP Server & LaunchAgent for code compliance, Xcode, Docker, and Node.js on macOS.",
     )
     parser.add_argument("--config", help="Path to config.json")

@@ -47,7 +47,7 @@ class TestMCPProtocol(unittest.TestCase):
             "params": {"protocolVersion": "2025-11-25"},
         })
         self.assertEqual(resp["result"]["protocolVersion"], "2025-11-25")
-        self.assertEqual(resp["result"]["serverInfo"]["name"], "local-dev-mcp")
+        self.assertEqual(resp["result"]["serverInfo"]["name"], "codeleash")
         self.assertIn("resources", resp["result"]["capabilities"])
 
     def test_tools_and_resources_registered(self) -> None:
