@@ -2,21 +2,36 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
+from ..indexer import CodeIndexer
+from ..lessons import LessonStore
+from ..policy import get_scoped_rules_for_file, load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..workflow import (
     CONVERSATION_STATUSES,
+    DONE_WHEN_CHECKS,
+    GATE_LEVELS,
     TASK_PRIORITIES,
     TASK_STATUSES,
+    WORKFLOW_MODES,
     WORKFLOW_TEMPLATES,
     WorkflowStore,
+    build_next_action,
+    compute_ready_ids,
+    validate_dag_dependencies,
 )
 
 
 def _store(ctx: ToolContext) -> WorkflowStore:
     return WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
+
+
+def _current_gate_status(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    return QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
 
 
 def _extract_meta_conversation_id(ctx: ToolContext) -> str:
@@ -57,6 +72,9 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     max_retries = int(args.get("max_retries", 3))
     custom_steps = args.get("steps")
     conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    mode = str(args.get("mode", "linear")).strip()
+    raw_enforce = args.get("enforce_gates")
+    enforce_gates = bool(raw_enforce) if raw_enforce is not None else None
     return _store(ctx).start(
         project_dir=project_dir,
         goal=goal,
@@ -64,6 +82,8 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         max_retries=max_retries,
         custom_steps=custom_steps if isinstance(custom_steps, list) else None,
         conversation_id=conversation_id,
+        mode=mode,
+        enforce_gates=enforce_gates,
     )
 
 
@@ -71,19 +91,32 @@ def _handle_workflow_advance(args: dict[str, Any], ctx: ToolContext) -> dict[str
     wf_id = str(args.get("workflow_id", "")).strip()
     if not wf_id:
         raise ValueError("Missing required parameter: workflow_id.")
-    res = _store(ctx).advance(
+    outcome = str(args.get("outcome", "done"))
+    user_override = bool(args.get("user_override", False))
+
+    store = _store(ctx)
+    gate_status: dict[str, Any] | None = None
+    if outcome.strip().lower() == "done" and not user_override:
+        cur_status = store.status(workflow_id=wf_id)
+        wf_meta = cur_status.get("workflow") if cur_status.get("ok") else None
+        if wf_meta and wf_meta.get("enforce_gates") and wf_meta.get("project_dir"):
+            gate_status = _current_gate_status(str(wf_meta["project_dir"]), ctx)
+
+    res = store.advance(
         workflow_id=wf_id,
-        outcome=str(args.get("outcome", "done")),
+        outcome=outcome,
         note=str(args.get("note", "")),
         error=str(args.get("error", "")),
         step_id=args.get("step_id"),
+        skip_reason=str(args.get("skip_reason", "")),
+        user_override=user_override,
+        gate_status=gate_status,
     )
     wf = res.get("workflow") if res.get("ok") else None
     if wf and wf.get("status") == "completed":
         proj = wf.get("project_dir")
         if proj:
-            fp = compute_workspace_fingerprint(proj, ctx.runner)
-            res["quality_gate"] = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(proj, fp["fingerprint"])
+            res["quality_gate"] = gate_status or _current_gate_status(str(proj), ctx)
     return res
 
 
@@ -155,20 +188,224 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     raw_branch = args.get("git_branch")
     git_branch = str(raw_branch).strip() if (raw_branch is not None and str(raw_branch).strip()) else _detect_git_branch(project_dir, ctx)
     client_name = str(getattr(ctx, "client_name", "") or "").strip() or None
+    raw_status = args.get("status")
+    user_override = bool(args.get("user_override", False))
+
+    gate_status: dict[str, Any] | None = None
+    if isinstance(raw_status, str) and raw_status.strip().lower() == "done" and not user_override:
+        gate_status = _current_gate_status(project_dir, ctx)
+
     return _store(ctx).upsert_task(
         project_dir=project_dir,
         conversation_id=cid,
         task_id=args.get("task_id"),
         title=args.get("title"),
         description=args.get("description"),
-        status=args.get("status"),
+        status=raw_status,
         priority=args.get("priority"),
         note=args.get("note"),
         blocked_reason=args.get("blocked_reason"),
         order_index=int(raw_order) if raw_order is not None else None,
         git_branch=git_branch,
         client_name=client_name,
+        depends_on=args.get("depends_on") if isinstance(args.get("depends_on"), list) else None,
+        gate_level=args.get("gate_level"),
+        skip_reason=args.get("skip_reason"),
+        done_when=args.get("done_when") if isinstance(args.get("done_when"), list) else None,
+        target_files=args.get("target_files") if isinstance(args.get("target_files"), list) else None,
+        user_override=user_override,
+        gate_status=gate_status,
     )
+
+
+def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("Missing required parameter: tasks (non-empty list of planned tasks).")
+    check_impact = bool(args.get("check_impact", True))
+
+    normalized: list[dict[str, Any]] = []
+    all_target_files: list[str] = []
+    seen_targets: set[str] = set()
+    has_verification_gate = False
+
+    for idx, raw in enumerate(raw_tasks[:30]):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Task #{idx} must be an object.")
+        tid = str(raw.get("id") or f"task_{idx + 1}").strip()
+        deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
+        gate_level = str(raw.get("gate_level") or "soft").strip().lower()
+        done_when = [str(c).strip().lower() for c in (raw.get("done_when") or []) if str(c).strip()]
+        targets = [str(f).strip() for f in (raw.get("target_files") or []) if str(f).strip()]
+        if gate_level == "hard_gate" or done_when:
+            has_verification_gate = True
+        normalized.append(
+            {
+                "id": tid,
+                "title": str(raw.get("title") or tid),
+                "depends_on": deps,
+                "gate_level": gate_level,
+                "done_when": done_when,
+                "target_files": targets,
+                "status": "pending",
+            }
+        )
+        for tf in targets:
+            norm_tf = tf.replace("\\", "/").lstrip("./")
+            if norm_tf and norm_tf not in seen_targets:
+                seen_targets.add(norm_tf)
+                all_target_files.append(norm_tf)
+
+    dag_check = validate_dag_dependencies(normalized, id_key="id")
+    ready_task_ids = compute_ready_ids(normalized, id_key="id") if dag_check["ok"] else []
+
+    issues: list[dict[str, Any]] = []
+    for dup in dag_check["duplicate_ids"]:
+        issues.append({"severity": "error", "kind": "duplicate_id", "message": f"Duplicate task id: '{dup}'."})
+    for unk in dag_check["unknown_deps"]:
+        issues.append(
+            {
+                "severity": "error",
+                "kind": unk["reason"],
+                "message": f"Task '{unk['id']}' depends on invalid id '{unk['depends_on']}'.",
+            }
+        )
+    for cyc in dag_check["cycles"]:
+        issues.append(
+            {
+                "severity": "error",
+                "kind": "dependency_cycle",
+                "message": f"Circular dependency detected: {' -> '.join(cyc)}.",
+            }
+        )
+
+    for task in normalized:
+        if task["gate_level"] not in GATE_LEVELS:
+            issues.append(
+                {
+                    "severity": "error",
+                    "kind": "invalid_gate_level",
+                    "message": f"Task '{task['id']}' has invalid gate_level '{task['gate_level']}'.",
+                }
+            )
+        for chk in task["done_when"]:
+            if chk not in DONE_WHEN_CHECKS:
+                issues.append(
+                    {
+                        "severity": "error",
+                        "kind": "invalid_done_when",
+                        "message": f"Task '{task['id']}' has unknown done_when check '{chk}'.",
+                    }
+                )
+
+    existing_rel_files: list[str] = []
+    scoped_policy_rules: dict[str, list[str]] = {}
+    relevant_lessons: list[dict[str, Any]] = []
+    seen_lesson_ids: set[str] = set()
+    lesson_store = LessonStore(state_dir=ctx.config.audit_log_path.parent)
+
+    for rel in all_target_files:
+        try:
+            abs_path = ctx.guard.resolve_file(rel, base_dir=project_dir)
+            rel_norm = os.path.relpath(abs_path, project_dir).replace(os.sep, "/")
+        except Exception as exc:
+            issues.append({"severity": "error", "kind": "invalid_path", "file": rel, "message": str(exc)})
+            continue
+
+        if os.path.isfile(abs_path):
+            existing_rel_files.append(rel_norm)
+            pol = load_policy(project_dir, rel_path=rel_norm)
+            rules = get_scoped_rules_for_file(rel_norm, pol)
+            if rules:
+                scoped_policy_rules[rel_norm] = rules
+            for lesson in lesson_store.match_for_file(project_dir, rel_norm, limit=2):
+                lid = str(lesson.get("lesson_id") or "")
+                if lid and lid not in seen_lesson_ids:
+                    seen_lesson_ids.add(lid)
+                    relevant_lessons.append(lesson)
+        else:
+            parent_dir = os.path.dirname(abs_path)
+            if os.path.isdir(parent_dir):
+                issues.append(
+                    {
+                        "severity": "info",
+                        "kind": "new_file",
+                        "file": rel_norm,
+                        "message": f"File '{rel_norm}' does not exist yet (will be created).",
+                    }
+                )
+            else:
+                issues.append(
+                    {
+                        "severity": "warning",
+                        "kind": "missing_parent_dir",
+                        "file": rel_norm,
+                        "message": f"Neither '{rel_norm}' nor its parent directory exists — verify path spelling.",
+                    }
+                )
+
+    missing_impact_files: list[dict[str, Any]] = []
+    if check_impact and existing_rel_files:
+        indexer = CodeIndexer(state_dir=ctx.config.audit_log_path.parent / "indexes")
+        seen_impact: set[str] = set()
+        for rel_norm in existing_rel_files[:10]:
+            try:
+                impact = indexer.get_symbol_impact(project_dir, rel_norm, limit=15)
+                for imp in impact.get("imported_by") or []:
+                    imp_file = str(imp.get("file") or "").replace("\\", "/")
+                    if imp_file and imp_file not in seen_targets and imp_file not in seen_impact:
+                        seen_impact.add(imp_file)
+                        missing_impact_files.append(
+                            {
+                                "file": imp_file,
+                                "imports_target": rel_norm,
+                                "line": imp.get("line"),
+                            }
+                        )
+            except Exception:
+                continue
+
+    suggested_gates: list[str] = []
+    if all_target_files and not has_verification_gate:
+        suggested_gates.append(
+            "Add at least one hard_gate verification task with done_when=['compliance_pass', 'tests_pass'] "
+            "before final completion."
+        )
+
+    has_errors = any(i["severity"] == "error" for i in issues)
+    next_action = (
+        build_next_action(
+            action="revise_plan",
+            ask_user=False,
+            reason="Fix error-level DAG or path issues before starting execution.",
+        )
+        if has_errors
+        else build_next_action(
+            action="start_execution",
+            ask_user=False,
+            recommended_tools=["workflow_start", "task_upsert"],
+            reason=(
+                f"Plan is grounded and valid. Ready starting task(s): {', '.join(ready_task_ids)}."
+                if ready_task_ids
+                else "Plan validated."
+            ),
+        )
+    )
+
+    return {
+        "ok": not has_errors,
+        "project_dir": project_dir,
+        "valid_dag": dag_check["ok"],
+        "task_count": len(normalized),
+        "ready_task_ids": ready_task_ids,
+        "issues": issues,
+        "missing_impact_files": missing_impact_files[:20],
+        "scoped_policy_rules": scoped_policy_rules,
+        "relevant_lessons": relevant_lessons[:10],
+        "suggested_gates": suggested_gates,
+        "next_action": next_action,
+    }
 
 
 def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -189,8 +426,8 @@ def register(registry: Registry) -> None:
         name="workflow_start",
         description=(
             "Start a persistent multi-step agentic coding workflow (implement, bugfix, review, or custom) "
-            "with built-in circuit breaker and next_action directives so the AI continues autonomously "
-            "without asking the user between routine technical steps."
+            "in 'linear' or flexible 'dag' mode with built-in circuit breaker, Adaptive Replan, Deterministic Stop-Gates, "
+            "and next_action directives. Do not use for single one-line read queries."
         ),
         input_schema={
             "type": "object",
@@ -202,6 +439,16 @@ def register(registry: Registry) -> None:
                     "type": "string",
                     "enum": sorted(WORKFLOW_TEMPLATES.keys()),
                     "default": "implement",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": list(WORKFLOW_MODES),
+                    "default": "linear",
+                    "description": "'linear' follows steps sequentially; 'dag' lets the agent reorder or skip soft steps while enforcing depends_on and hard_gate Stop-Gates.",
+                },
+                "enforce_gates": {
+                    "type": "boolean",
+                    "description": "When true, steps with done_when require fresh Quality Gate verification before marking done (defaults to true in dag mode, false in linear mode).",
                 },
                 "max_retries": {
                     "type": "integer",
@@ -218,6 +465,10 @@ def register(registry: Registry) -> None:
                             "title": {"type": "string"},
                             "instruction": {"type": "string"},
                             "recommended_tools": {"type": "array", "items": {"type": "string"}},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "default": "soft"},
+                            "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}},
+                            "target_files": {"type": "array", "items": {"type": "string"}},
                             "ask_user": {"type": "boolean", "default": False},
                         },
                     },
@@ -231,17 +482,20 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="workflow_advance",
         description=(
-            "Mark the current workflow step as 'done', 'failed', or 'skipped' and immediately receive "
-            "the next_action directive. Automatically trips the circuit breaker after max_retries failures."
+            "Mark a workflow step as 'done', 'failed', 'skipped', or 'reset' and receive the next_action directive. "
+            "In DAG mode, pass any ready step_id to reorder work, or skip soft steps with skip_reason; "
+            "hard_gate steps and done_when Stop-Gates are enforced deterministically unless user_override=true."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "workflow_id": {"type": "string"},
                 "outcome": {"type": "string", "enum": ["done", "failed", "skipped", "reset"], "default": "done"},
-                "step_id": {"type": "string", "description": "Optional guard asserting the current step id."},
+                "step_id": {"type": "string", "description": "Target step id (required to reorder in DAG mode; guard in linear mode)."},
                 "note": {"type": "string", "description": "Brief summary of what was completed."},
+                "skip_reason": {"type": "string", "description": "Audit reason when outcome='skipped' on a soft step."},
                 "error": {"type": "string", "description": "Error summary when outcome='failed'."},
+                "user_override": {"type": "boolean", "default": False, "description": "Explicit user-approved bypass for hard_gate or Stop-Gate."},
             },
             "required": ["workflow_id"],
         },
@@ -319,8 +573,8 @@ def register(registry: Registry) -> None:
         name="task_upsert",
         description=(
             "Create a new task or update an existing task inside a conversation (auto-creates the conversation if missing). "
-            "Supports flexible status transitions (pending, in_progress, blocked, done, skipped, failed, cancelled), "
-            "priority, blocked_reason, ordering, and append-only timestamped progress notes."
+            "Supports DAG dependencies (depends_on), gate_level ('soft' vs 'hard_gate'), auditable skip_reason, "
+            "deterministic done_when Stop-Gates, target_files, priority, ordering, and append-only progress notes."
         ),
         input_schema={
             "type": "object",
@@ -336,6 +590,12 @@ def register(registry: Registry) -> None:
                 "blocked_reason": {"type": "string"},
                 "order_index": {"type": "integer"},
                 "git_branch": {"type": "string", "description": "Optional git branch used when auto-creating the parent conversation."},
+                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task_ids that must finish before this task closes."},
+                "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "description": "'soft' (agent may skip with reason) or 'hard_gate' (blocks autonomous skip)."},
+                "skip_reason": {"type": "string", "description": "Audit reason recorded when status='skipped'."},
+                "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}, "description": "Deterministic Quality Gate predicates required before status='done'."},
+                "target_files": {"type": "array", "items": {"type": "string"}, "description": "Planned relative file paths this task will edit."},
+                "user_override": {"type": "boolean", "default": False, "description": "Explicit user-approved override for hard_gate or Stop-Gate."},
             },
             "required": ["project_dir"],
         },
@@ -344,7 +604,7 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="task_list",
-        description="Query and filter tasks across a conversation or approved project by status, priority, or keyword.",
+        description="Query and filter tasks across a conversation or approved project by status, priority, or keyword. Returns ready_task_ids when scoped to a conversation.",
         input_schema={
             "type": "object",
             "properties": {
@@ -358,4 +618,38 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_task_list,
+    )
+    registry.register_tool(
+        name="plan_validate",
+        description=(
+            "Read-only Grounded Plan Pre-Flight: validate a proposed task DAG against real repo files, "
+            "symbol import blast radius (missing_impact_files), active .mcp-policy.json rules, and Anti-Rot Bug Memory "
+            "before applying edits. Use before starting multi-file changes; does not modify files or workflow state."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "check_impact": {"type": "boolean", "default": True, "description": "Run symbol/import blast-radius check for existing target_files."},
+                "tasks": {
+                    "type": "array",
+                    "description": "Proposed task list to validate against the repository.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "default": "soft"},
+                            "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}},
+                            "target_files": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["id"],
+                    },
+                },
+            },
+            "required": ["project_dir", "tasks"],
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_plan_validate,
     )

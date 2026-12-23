@@ -14,6 +14,10 @@ from .config import open_sqlite_wal, redact_secrets
 
 DEFAULT_WORKFLOW_DIR = Path.home() / ".local" / "state" / "codeleash" / "workflows"
 
+WORKFLOW_MODES = ("linear", "dag")
+GATE_LEVELS = ("soft", "hard_gate")
+DONE_WHEN_CHECKS = ("compliance_pass", "tests_pass", "verify_pass", "quality_gate_pass")
+
 WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
     "implement": [
         {
@@ -21,6 +25,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Detect stack and load active policies",
             "recommended_tools": ["detect_project", "list_policies"],
             "ask_user": False,
+            "depends_on": [],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Call detect_project and list_policies once to know the stack and compliance rules.",
         },
         {
@@ -28,6 +35,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Find existing reusable helpers",
             "recommended_tools": ["find_reusable"],
             "ask_user": False,
+            "depends_on": ["discover"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Call find_reusable with relevant keywords so existing utilities are reused instead of duplicated.",
         },
         {
@@ -35,6 +45,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Apply surgical code edits",
             "recommended_tools": ["get_file_outline", "read_file", "apply_patch"],
             "ask_user": False,
+            "depends_on": ["discover"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Read only targeted line ranges and apply changes via apply_patch (keep verify_compliance=true).",
         },
         {
@@ -42,6 +55,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Run tests and lint checks",
             "recommended_tools": ["run_verify", "node_test", "xcode_test", "job_start"],
             "ask_user": False,
+            "depends_on": ["implement_patch"],
+            "gate_level": "hard_gate",
+            "done_when": ["tests_pass"],
             "instruction": "Run relevant tests/lint; use job_start + job_status(wait_sec=12) for commands >30s.",
         },
         {
@@ -49,6 +65,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Run deterministic compliance audit",
             "recommended_tools": ["check_compliance"],
             "ask_user": False,
+            "depends_on": ["implement_patch"],
+            "gate_level": "hard_gate",
+            "done_when": ["compliance_pass"],
             "instruction": "Call check_compliance on changed files and auto-fix any errors.",
         },
         {
@@ -56,6 +75,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Inspect git diff and prepare concise report",
             "recommended_tools": ["git_inspect"],
             "ask_user": False,
+            "depends_on": ["verify", "compliance_audit"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Call git_inspect to verify clean diff, then report results to the user.",
         },
     ],
@@ -65,6 +87,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Reproduce failing test or error",
             "recommended_tools": ["detect_project", "run_verify", "node_test", "xcode_test"],
             "ask_user": False,
+            "depends_on": [],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Run the failing test or command to confirm the exact failure.",
         },
         {
@@ -72,6 +97,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Locate root cause with minimal reads",
             "recommended_tools": ["get_file_outline", "read_file", "grep_code"],
             "ask_user": False,
+            "depends_on": ["reproduce"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Inspect only the relevant symbol ranges to identify the root cause.",
         },
         {
@@ -79,6 +107,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Apply minimal fix",
             "recommended_tools": ["apply_patch"],
             "ask_user": False,
+            "depends_on": ["localize"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Patch minimally with apply_patch (verify_compliance=true).",
         },
         {
@@ -86,6 +117,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Re-run tests and compliance check",
             "recommended_tools": ["run_verify", "check_compliance"],
             "ask_user": False,
+            "depends_on": ["patch"],
+            "gate_level": "hard_gate",
+            "done_when": ["tests_pass", "compliance_pass"],
             "instruction": "Re-run failing tests plus check_compliance until green.",
         },
         {
@@ -93,6 +127,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Inspect git diff and summarize",
             "recommended_tools": ["git_inspect"],
             "ask_user": False,
+            "depends_on": ["verify_fix"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Verify clean diff with git_inspect and report to the user.",
         },
     ],
@@ -102,6 +139,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Inspect uncommitted changes",
             "recommended_tools": ["git_inspect"],
             "ask_user": False,
+            "depends_on": [],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Call git_inspect to view status and compact diff.",
         },
         {
@@ -109,6 +149,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Run deterministic compliance checks",
             "recommended_tools": ["check_compliance"],
             "ask_user": False,
+            "depends_on": ["inspect_diff"],
+            "gate_level": "hard_gate",
+            "done_when": ["compliance_pass"],
             "instruction": "Call check_compliance on all changed files.",
         },
         {
@@ -116,6 +159,9 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "title": "Check blast radius of modified symbols",
             "recommended_tools": ["get_symbol_impact"],
             "ask_user": False,
+            "depends_on": ["inspect_diff"],
+            "gate_level": "soft",
+            "done_when": [],
             "instruction": "Call get_symbol_impact on key modified symbols and report findings by severity.",
         },
     ],
@@ -168,6 +214,8 @@ CREATE TABLE IF NOT EXISTS workflows (
     current_index INTEGER NOT NULL,
     max_retries INTEGER NOT NULL,
     steps_json TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'linear',
+    enforce_gates INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -198,6 +246,11 @@ CREATE TABLE IF NOT EXISTS conversation_tasks (
     notes_json TEXT NOT NULL DEFAULT '[]',
     blocked_reason TEXT NOT NULL DEFAULT '',
     order_index INTEGER NOT NULL DEFAULT 0,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    gate_level TEXT NOT NULL DEFAULT 'soft',
+    skip_reason TEXT NOT NULL DEFAULT '',
+    done_when_json TEXT NOT NULL DEFAULT '[]',
+    target_files_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
@@ -209,6 +262,179 @@ CREATE INDEX IF NOT EXISTS idx_tasks_conversation
 CREATE INDEX IF NOT EXISTS idx_tasks_project_status
     ON conversation_tasks (project_dir, status, updated_at DESC);
 """
+
+
+def _sanitize_str_list(raw: Any, *, max_items: int = 25, max_len: int = 200) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        s = redact_secrets(str(item or "").strip())[:max_len]
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def _normalize_gate_level(raw: Any, default: str = "soft") -> str:
+    if raw is None or not str(raw).strip():
+        return default
+    val = str(raw).strip().lower()
+    if val not in GATE_LEVELS:
+        raise ValueError(f"gate_level must be one of: {', '.join(GATE_LEVELS)}.")
+    return val
+
+
+def _normalize_done_when(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("done_when must be a list of check names.")
+    out: list[str] = []
+    for item in raw:
+        val = str(item or "").strip().lower()
+        if not val:
+            continue
+        if val not in DONE_WHEN_CHECKS:
+            raise ValueError(f"Unknown done_when check '{val}'. Choose from: {', '.join(DONE_WHEN_CHECKS)}.")
+        if val not in out:
+            out.append(val)
+    return out
+
+
+def _parse_json_str_list(raw: Any) -> list[str]:
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if str(x).strip()]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return []
+
+
+def validate_dag_dependencies(items: list[dict[str, Any]], *, id_key: str = "id") -> dict[str, Any]:
+    """Validate DAG integrity: detect duplicate IDs, unknown depends_on targets, and dependency cycles."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    dep_map: dict[str, list[str]] = {}
+
+    for item in items:
+        item_id = str(item.get(id_key) or "").strip()
+        if not item_id:
+            continue
+        if item_id in seen:
+            if item_id not in duplicates:
+                duplicates.append(item_id)
+        else:
+            seen.add(item_id)
+            ids.append(item_id)
+        raw_deps = item.get("depends_on") or []
+        dep_map[item_id] = [str(d).strip() for d in raw_deps if str(d).strip()]
+
+    unknown_deps: list[dict[str, str]] = []
+    for item_id, deps in dep_map.items():
+        for dep in deps:
+            if dep == item_id:
+                unknown_deps.append({"id": item_id, "depends_on": dep, "reason": "self_dependency"})
+            elif dep not in seen:
+                unknown_deps.append({"id": item_id, "depends_on": dep, "reason": "unknown_id"})
+
+    # 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=visited)
+    color: dict[str, int] = {i: 0 for i in ids}
+    cycles: list[list[str]] = []
+    stack: list[str] = []
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        stack.append(node)
+        for dep in dep_map.get(node, []):
+            if dep not in color:
+                continue
+            if color[dep] == 1:
+                idx = stack.index(dep)
+                cycles.append(stack[idx:] + [dep])
+            elif color[dep] == 0:
+                _dfs(dep)
+        stack.pop()
+        color[node] = 2
+
+    for item_id in ids:
+        if color[item_id] == 0:
+            _dfs(item_id)
+
+    return {
+        "ok": not duplicates and not unknown_deps and not cycles,
+        "duplicate_ids": duplicates,
+        "unknown_deps": unknown_deps,
+        "cycles": cycles,
+    }
+
+
+def compute_ready_ids(
+    items: list[dict[str, Any]],
+    *,
+    id_key: str = "id",
+    runnable_statuses: tuple[str, ...] = ("pending", "retrying"),
+) -> list[str]:
+    """Return IDs of runnable items whose depends_on prerequisites are all done or skipped."""
+    status_by_id = {str(it.get(id_key) or ""): str(it.get("status") or "pending") for it in items}
+    ready: list[str] = []
+    for it in items:
+        item_id = str(it.get(id_key) or "")
+        if not item_id:
+            continue
+        if status_by_id.get(item_id) not in runnable_statuses:
+            continue
+        deps = it.get("depends_on") or []
+        if all(status_by_id.get(str(d)) in {"done", "skipped"} for d in deps):
+            ready.append(item_id)
+    return ready
+
+
+def evaluate_done_when(done_when: list[str], gate_status: dict[str, Any] | None) -> dict[str, Any]:
+    """Check deterministic Stop-Gate predicates against the current workspace QualityGate status."""
+    if not done_when:
+        return {"passed": True, "missing": [], "recommended_tools": [], "reason": ""}
+
+    status = gate_status or {}
+    compliance_ok = bool(status.get("compliance_verified"))
+    tests_ok = bool(status.get("tests_verified"))
+    ready_to_push = bool(status.get("ready_to_push"))
+
+    missing: list[str] = []
+    rec_tools: list[str] = []
+    for check in done_when:
+        if check == "compliance_pass" and not compliance_ok:
+            missing.append("compliance_pass")
+            if "check_compliance" not in rec_tools:
+                rec_tools.append("check_compliance")
+        elif check in {"tests_pass", "verify_pass"} and not tests_ok:
+            missing.append(check)
+            if "run_verify" not in rec_tools:
+                rec_tools.append("run_verify")
+        elif check == "quality_gate_pass" and not ready_to_push:
+            missing.append("quality_gate_pass")
+            if not compliance_ok and "check_compliance" not in rec_tools:
+                rec_tools.append("check_compliance")
+            if not tests_ok and "run_verify" not in rec_tools:
+                rec_tools.append("run_verify")
+
+    if not missing:
+        return {"passed": True, "missing": [], "recommended_tools": [], "reason": ""}
+
+    return {
+        "passed": False,
+        "missing": missing,
+        "recommended_tools": rec_tools or ["check_compliance", "run_verify"],
+        "reason": (
+            f"Deterministic Stop-Gate blocked completion: missing fresh verification for {', '.join(missing)} "
+            f"on the current workspace tree. Run {', '.join(rec_tools or ['check_compliance', 'run_verify'])} first."
+        ),
+    }
 
 
 def _sanitize_metadata(raw: Any) -> dict[str, Any]:
@@ -254,13 +480,31 @@ class WorkflowStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = open_sqlite_wal(self.db_path, _WORKFLOW_SCHEMA_SQL)
-        # Safe in-place migration for legacy workflows.sqlite missing conversation_id
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
-        if "conversation_id" not in cols:
+        # Safe in-place migrations for legacy workflows.sqlite
+        wf_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(workflows)").fetchall()}
+        if "conversation_id" not in wf_cols:
             conn.execute("ALTER TABLE workflows ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+        if "mode" not in wf_cols:
+            conn.execute("ALTER TABLE workflows ADD COLUMN mode TEXT NOT NULL DEFAULT 'linear'")
+        if "enforce_gates" not in wf_cols:
+            conn.execute("ALTER TABLE workflows ADD COLUMN enforce_gates INTEGER NOT NULL DEFAULT 0")
+
         conv_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
         if "git_branch" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN git_branch TEXT NOT NULL DEFAULT ''")
+
+        task_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conversation_tasks)").fetchall()}
+        if "depends_on_json" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'")
+        if "gate_level" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN gate_level TEXT NOT NULL DEFAULT 'soft'")
+        if "skip_reason" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''")
+        if "done_when_json" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN done_when_json TEXT NOT NULL DEFAULT '[]'")
+        if "target_files_json" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN target_files_json TEXT NOT NULL DEFAULT '[]'")
+
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_workflows_conversation
@@ -278,14 +522,22 @@ class WorkflowStore:
         return conn
 
     def _format_workflow(self, row: sqlite3.Row) -> dict[str, Any]:
+        row_keys = set(row.keys())
         steps: list[dict[str, Any]] = json.loads(row["steps_json"])
         status = row["status"]
         idx = int(row["current_index"])
         max_retries = int(row["max_retries"])
+        mode = str(row["mode"]) if "mode" in row_keys and row["mode"] else "linear"
+        enforce_gates = bool(row["enforce_gates"]) if "enforce_gates" in row_keys else False
         done_count = sum(1 for s in steps if s.get("status") in {"done", "skipped"})
+        ready_steps = compute_ready_ids(steps, id_key="id")
         requires_user = False
 
-        if status == "completed" or idx >= len(steps):
+        all_complete = status == "completed" or (
+            done_count >= len(steps) if mode == "dag" else idx >= len(steps)
+        )
+
+        if all_complete:
             next_action = build_next_action(
                 action="report_to_user",
                 ask_user=False,
@@ -293,7 +545,20 @@ class WorkflowStore:
             )
             current_step = None
         else:
-            current_step = steps[idx]
+            if mode == "dag":
+                if status == "blocked":
+                    current_step = next((s for s in steps if s.get("status") == "blocked"), steps[min(idx, len(steps) - 1)])
+                elif ready_steps:
+                    first_ready = ready_steps[0]
+                    current_step = next((s for s in steps if s["id"] == first_ready), steps[0])
+                else:
+                    current_step = next(
+                        (s for s in steps if s.get("status") not in {"done", "skipped"}),
+                        steps[min(idx, len(steps) - 1)],
+                    )
+            else:
+                current_step = steps[idx]
+
             attempts = int(current_step.get("attempts", 0))
             if status == "blocked":
                 requires_user = True
@@ -315,25 +580,43 @@ class WorkflowStore:
                     recommended_tools=current_step.get("recommended_tools") or [],
                     reason=current_step.get("instruction") or "This step requires explicit user approval.",
                 )
+            elif attempts >= 2 and attempts < max_retries:
+                next_action = build_next_action(
+                    action="replan",
+                    ask_user=False,
+                    step_id=current_step["id"],
+                    recommended_tools=current_step.get("recommended_tools") or ["git_inspect", "plan_validate"],
+                    attempts_remaining=max(0, max_retries - attempts),
+                    reason=(
+                        f"Adaptive Replan triggered on step '{current_step['id']}' after {attempts} consecutive failures "
+                        f"(last error: {current_step.get('last_error') or 'unknown'}). "
+                        f"Stop blind retries: inspect root cause, split/reorder tasks, or change approach before the next attempt."
+                    ),
+                )
             else:
+                reason = current_step.get("instruction") or f"Execute step '{current_step['id']}'."
+                if mode == "dag" and len(ready_steps) > 1:
+                    reason = f"{reason} (Ready DAG steps you may execute in any order: {', '.join(ready_steps)}.)"
                 next_action = build_next_action(
                     action="execute_step" if attempts == 0 else "retry_step",
                     ask_user=False,
                     step_id=current_step["id"],
                     recommended_tools=current_step.get("recommended_tools") or [],
                     attempts_remaining=max(0, max_retries - attempts),
-                    reason=current_step.get("instruction") or f"Execute step '{current_step['id']}'.",
+                    reason=reason,
                 )
 
-        row_keys = set(row.keys())
         return {
             "workflow_id": row["workflow_id"],
             "project_dir": row["project_dir"],
             "conversation_id": row["conversation_id"] if "conversation_id" in row_keys else "",
             "goal": row["goal"],
             "template": row["template"],
+            "mode": mode,
+            "enforce_gates": enforce_gates,
             "status": status,
             "progress": f"{done_count}/{len(steps)}",
+            "ready_steps": ready_steps,
             "current_step": current_step,
             "requires_user_decision": requires_user,
             "next_action": next_action,
@@ -350,11 +633,17 @@ class WorkflowStore:
         max_retries: int = 3,
         custom_steps: list[dict[str, Any]] | None = None,
         conversation_id: str = "",
+        mode: str = "linear",
+        enforce_gates: bool | None = None,
     ) -> dict[str, Any]:
         clean_goal = redact_secrets(goal.strip())
         if not clean_goal:
             raise ValueError("Missing required parameter: goal.")
         retries = max(1, min(int(max_retries), 6))
+        clean_mode = (mode or "linear").strip().lower()
+        if clean_mode not in WORKFLOW_MODES:
+            raise ValueError(f"mode must be one of: {', '.join(WORKFLOW_MODES)}.")
+        effective_enforce_gates = (clean_mode == "dag") if enforce_gates is None else bool(enforce_gates)
 
         if custom_steps:
             steps = []
@@ -366,12 +655,17 @@ class WorkflowStore:
                     {
                         "id": sid,
                         "title": str(raw.get("title") or sid),
-                        "recommended_tools": list(raw.get("recommended_tools") or []),
+                        "recommended_tools": _sanitize_str_list(raw.get("recommended_tools")),
                         "ask_user": bool(raw.get("ask_user", False)),
+                        "depends_on": _sanitize_str_list(raw.get("depends_on")),
+                        "gate_level": _normalize_gate_level(raw.get("gate_level"), default="soft"),
+                        "done_when": _normalize_done_when(raw.get("done_when")),
+                        "target_files": _sanitize_str_list(raw.get("target_files")),
                         "instruction": str(raw.get("instruction") or f"Complete step '{sid}'."),
                         "status": "pending",
                         "attempts": 0,
                         "note": "",
+                        "skip_reason": "",
                         "last_error": "",
                     }
                 )
@@ -383,13 +677,29 @@ class WorkflowStore:
             steps = [
                 {
                     **s,
+                    "depends_on": list(s.get("depends_on") or []),
+                    "gate_level": s.get("gate_level", "soft"),
+                    "done_when": list(s.get("done_when") or []),
+                    "target_files": [],
                     "status": "pending",
                     "attempts": 0,
                     "note": "",
+                    "skip_reason": "",
                     "last_error": "",
                 }
                 for s in WORKFLOW_TEMPLATES[tpl_name]
             ]
+
+        dag_check = validate_dag_dependencies(steps, id_key="id")
+        if not dag_check["ok"]:
+            reasons: list[str] = []
+            if dag_check["duplicate_ids"]:
+                reasons.append(f"duplicate step ids: {dag_check['duplicate_ids']}")
+            if dag_check["unknown_deps"]:
+                reasons.append(f"invalid depends_on: {dag_check['unknown_deps']}")
+            if dag_check["cycles"]:
+                reasons.append(f"dependency cycle detected: {dag_check['cycles'][0]}")
+            raise ValueError("Invalid workflow DAG: " + "; ".join(reasons))
 
         wf_id = f"wf_{int(time.time())}_{secrets.token_hex(4)}"
         now = time.time()
@@ -408,10 +718,25 @@ class WorkflowStore:
                     )
             conn.execute(
                 """
-                INSERT INTO workflows (workflow_id, project_dir, conversation_id, goal, template, status, current_index, max_retries, steps_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?)
+                INSERT INTO workflows (
+                    workflow_id, project_dir, conversation_id, goal, template, status,
+                    current_index, max_retries, steps_json, mode, enforce_gates, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?)
                 """,
-                (wf_id, norm_dir, clean_conv_id, clean_goal, tpl_name, retries, json.dumps(steps), now, now),
+                (
+                    wf_id,
+                    norm_dir,
+                    clean_conv_id,
+                    clean_goal,
+                    tpl_name,
+                    retries,
+                    json.dumps(steps),
+                    clean_mode,
+                    1 if effective_enforce_gates else 0,
+                    now,
+                    now,
+                ),
             )
             conn.commit()
             row = conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (wf_id,)).fetchone()
@@ -427,6 +752,9 @@ class WorkflowStore:
         note: str = "",
         error: str = "",
         step_id: str | None = None,
+        skip_reason: str = "",
+        user_override: bool = False,
+        gate_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_outcome = outcome.strip().lower()
         if clean_outcome not in {"done", "failed", "skipped", "reset"}:
@@ -438,37 +766,148 @@ class WorkflowStore:
             if row is None:
                 return {"ok": False, "error": f"Workflow not found: {workflow_id}"}
 
+            row_keys = set(row.keys())
             steps: list[dict[str, Any]] = json.loads(row["steps_json"])
             idx = int(row["current_index"])
             max_retries = int(row["max_retries"])
             status = row["status"]
+            mode = str(row["mode"]) if "mode" in row_keys and row["mode"] else "linear"
+            enforce_gates = bool(row["enforce_gates"]) if "enforce_gates" in row_keys else False
 
-            if status == "completed" or idx >= len(steps):
+            done_count = sum(1 for s in steps if s.get("status") in {"done", "skipped"})
+            if status == "completed" or (done_count >= len(steps) if mode == "dag" else idx >= len(steps)):
                 return {"ok": True, "workflow": self._format_workflow(row)}
 
-            cur = steps[idx]
-            if step_id and step_id.strip() != cur["id"]:
-                return {
-                    "ok": False,
-                    "error": f"Expected current step '{cur['id']}', got '{step_id}'.",
-                    "workflow": self._format_workflow(row),
-                }
+            # Locate target step
+            if mode == "dag":
+                ready_steps = compute_ready_ids(steps, id_key="id")
+                target_id = step_id.strip() if step_id and step_id.strip() else (ready_steps[0] if ready_steps else "")
+                target_idx = next((i for i, s in enumerate(steps) if s["id"] == target_id), None)
+                if target_idx is None:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown step_id '{step_id}'. Available steps: {[s['id'] for s in steps]}",
+                        "ready_steps": ready_steps,
+                        "workflow": self._format_workflow(row),
+                    }
+                cur = steps[target_idx]
+                if cur.get("status") in {"done", "skipped"} and clean_outcome != "reset":
+                    return {
+                        "ok": False,
+                        "error": f"Step '{cur['id']}' is already '{cur.get('status')}'. Ready steps: {ready_steps}",
+                        "ready_steps": ready_steps,
+                        "workflow": self._format_workflow(row),
+                    }
+                if clean_outcome in {"done", "skipped", "failed"} and not user_override:
+                    status_by_id = {s["id"]: s.get("status", "pending") for s in steps}
+                    unsatisfied = [
+                        d for d in (cur.get("depends_on") or [])
+                        if status_by_id.get(d) not in {"done", "skipped"}
+                    ]
+                    if unsatisfied:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"Cannot advance step '{cur['id']}': prerequisite step(s) {unsatisfied} not completed yet. "
+                                f"Ready steps: {ready_steps}"
+                            ),
+                            "unsatisfied_dependencies": unsatisfied,
+                            "ready_steps": ready_steps,
+                            "workflow": self._format_workflow(row),
+                            "next_action": build_next_action(
+                                action="execute_step",
+                                ask_user=False,
+                                step_id=ready_steps[0] if ready_steps else unsatisfied[0],
+                                reason=f"Complete prerequisite step(s) {unsatisfied} before '{cur['id']}'.",
+                            ),
+                        }
+            else:
+                target_idx = idx
+                cur = steps[idx]
+                if step_id and step_id.strip() != cur["id"]:
+                    return {
+                        "ok": False,
+                        "error": f"Expected current step '{cur['id']}', got '{step_id}'.",
+                        "workflow": self._format_workflow(row),
+                    }
 
             clean_note = redact_secrets(note.strip())[:500]
             clean_err = redact_secrets(error.strip())[:500]
+            clean_skip = redact_secrets((skip_reason or "").strip())[:300]
+
+            # Guard 1: Skip policy (hard_gate blocks skip unless user_override=True)
+            if clean_outcome == "skipped":
+                gate_level = cur.get("gate_level", "soft")
+                if gate_level == "hard_gate" and not user_override:
+                    return {
+                        "ok": False,
+                        "gate_blocked": True,
+                        "error": (
+                            f"Step '{cur['id']}' is a hard_gate and cannot be skipped autonomously. "
+                            f"Execute it or obtain explicit user_override=true."
+                        ),
+                        "workflow": self._format_workflow(row),
+                        "next_action": build_next_action(
+                            action="execute_step",
+                            ask_user=False,
+                            step_id=cur["id"],
+                            recommended_tools=cur.get("recommended_tools") or [],
+                            reason=f"Complete mandatory hard_gate step '{cur['id']}' before proceeding.",
+                        ),
+                    }
+                effective_skip_reason = clean_skip or clean_note
+                if mode == "dag" and not effective_skip_reason:
+                    return {
+                        "ok": False,
+                        "error": f"Skipping soft step '{cur['id']}' in DAG mode requires a non-empty skip_reason (or note).",
+                        "workflow": self._format_workflow(row),
+                    }
+                cur["skip_reason"] = effective_skip_reason
+
+            # Guard 2: Deterministic Stop-Gate (done_when)
+            step_done_when = list(cur.get("done_when") or [])
+            if clean_outcome == "done" and step_done_when and enforce_gates and not user_override:
+                gate_eval = evaluate_done_when(step_done_when, gate_status)
+                if not gate_eval["passed"]:
+                    return {
+                        "ok": False,
+                        "stop_gate_blocked": True,
+                        "missing_checks": gate_eval["missing"],
+                        "error": gate_eval["reason"],
+                        "workflow": self._format_workflow(row),
+                        "next_action": build_next_action(
+                            action="verify_changes",
+                            ask_user=False,
+                            step_id=cur["id"],
+                            recommended_tools=gate_eval["recommended_tools"],
+                            reason=gate_eval["reason"],
+                        ),
+                    }
 
             if clean_outcome in {"done", "skipped"}:
                 cur["status"] = clean_outcome
                 cur["note"] = clean_note
-                idx += 1
-                status = "completed" if idx >= len(steps) else "active"
+                if mode == "dag":
+                    all_done = all(s.get("status") in {"done", "skipped"} for s in steps)
+                    status = "completed" if all_done else "active"
+                    next_ready = compute_ready_ids(steps, id_key="id")
+                    if next_ready:
+                        idx = next((i for i, s in enumerate(steps) if s["id"] == next_ready[0]), len(steps))
+                    else:
+                        idx = len(steps) if all_done else idx
+                else:
+                    idx += 1
+                    status = "completed" if idx >= len(steps) else "active"
             elif clean_outcome == "reset":
                 cur["attempts"] = 0
                 cur["last_error"] = ""
                 cur["status"] = "pending"
+                cur["skip_reason"] = ""
                 if clean_note:
                     cur["note"] = clean_note
                 status = "active"
+                if mode == "dag":
+                    idx = target_idx
             else:
                 cur["attempts"] = int(cur.get("attempts", 0)) + 1
                 cur["last_error"] = clean_err or clean_note or "Step failed."
@@ -478,6 +917,8 @@ class WorkflowStore:
                 else:
                     cur["status"] = "retrying"
                     status = "active"
+                if mode == "dag":
+                    idx = target_idx
 
             now = time.time()
             conn.execute(
@@ -533,6 +974,7 @@ class WorkflowStore:
     # --- Conversation & Task Tracking ---
 
     def _format_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        row_keys = set(row.keys())
         try:
             notes = json.loads(row["notes_json"])
             if not isinstance(notes, list):
@@ -549,6 +991,11 @@ class WorkflowStore:
             "priority": row["priority"],
             "blocked_reason": row["blocked_reason"],
             "order_index": int(row["order_index"]),
+            "depends_on": _parse_json_str_list(row["depends_on_json"]) if "depends_on_json" in row_keys else [],
+            "gate_level": str(row["gate_level"]) if "gate_level" in row_keys and row["gate_level"] else "soft",
+            "skip_reason": str(row["skip_reason"]) if "skip_reason" in row_keys and row["skip_reason"] else "",
+            "done_when": _parse_json_str_list(row["done_when_json"]) if "done_when_json" in row_keys else [],
+            "target_files": _parse_json_str_list(row["target_files_json"]) if "target_files_json" in row_keys else [],
             "notes": notes,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -746,9 +1193,11 @@ class WorkflowStore:
         finally:
             conn.close()
         tasks = [self._format_task(r) for r in task_rows]
+        ready_task_ids = compute_ready_ids(tasks, id_key="task_id", runnable_statuses=("pending", "in_progress"))
         return {
             "ok": True,
             "conversation": self._format_conversation(row, [t["status"] for t in tasks]),
+            "ready_task_ids": ready_task_ids,
             "tasks": tasks,
             "workflows": [self._format_workflow(w) for w in wf_rows],
         }
@@ -768,6 +1217,13 @@ class WorkflowStore:
         order_index: int | None = None,
         git_branch: str | None = None,
         client_name: str | None = None,
+        depends_on: list[str] | None = None,
+        gate_level: str | None = None,
+        skip_reason: str | None = None,
+        done_when: list[str] | None = None,
+        target_files: list[str] | None = None,
+        user_override: bool = False,
+        gate_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         cid = conversation_id.strip()[:128]
@@ -788,6 +1244,11 @@ class WorkflowStore:
             if clean_priority not in TASK_PRIORITIES:
                 raise ValueError(f"priority must be one of: {', '.join(TASK_PRIORITIES)}.")
 
+        clean_gate = _normalize_gate_level(gate_level, default="") if gate_level is not None else None
+        clean_done_when = _normalize_done_when(done_when) if done_when is not None else None
+        clean_depends_on = _sanitize_str_list(depends_on) if depends_on is not None else None
+        clean_target_files = _sanitize_str_list(target_files) if target_files is not None else None
+        clean_skip_reason = redact_secrets((skip_reason or "").strip())[:300] if skip_reason is not None else None
         clean_note = redact_secrets((note or "").strip())[:500] if note else ""
 
         conn = self._connect()
@@ -830,8 +1291,100 @@ class WorkflowStore:
                     f"Conversation '{cid}' belongs to project '{conv_row['project_dir']}', not '{norm_dir}'."
                 )
 
+            # Resolve effective DAG & Gate attributes
+            existing_keys = set(existing.keys()) if existing is not None else set()
+            existing_deps = _parse_json_str_list(existing["depends_on_json"]) if ("depends_on_json" in existing_keys) else []
+            existing_gate = str(existing["gate_level"]) if ("gate_level" in existing_keys and existing["gate_level"]) else "soft"
+            existing_skip = str(existing["skip_reason"]) if ("skip_reason" in existing_keys and existing["skip_reason"]) else ""
+            existing_done_when = _parse_json_str_list(existing["done_when_json"]) if ("done_when_json" in existing_keys) else []
+            existing_targets = _parse_json_str_list(existing["target_files_json"]) if ("target_files_json" in existing_keys) else []
+
+            eff_deps = clean_depends_on if clean_depends_on is not None else existing_deps
+            eff_gate = (clean_gate or existing_gate) if existing is not None else (clean_gate or "soft")
+            eff_done_when = clean_done_when if clean_done_when is not None else existing_done_when
+            eff_targets = clean_target_files if clean_target_files is not None else existing_targets
+            eff_status = clean_status or (str(existing["status"]) if existing is not None else "pending")
+            eff_skip = clean_skip_reason if clean_skip_reason is not None else existing_skip
+            if eff_status == "skipped" and not eff_skip and clean_note:
+                eff_skip = clean_note[:300]
+
+            tid = str(existing["task_id"]) if existing is not None else (clean_tid or f"task_{int(now)}_{secrets.token_hex(4)}")
+
+            # Load sibling tasks for DAG cycle & dependency validation
+            sibling_rows = conn.execute(
+                "SELECT task_id, status, depends_on_json FROM conversation_tasks WHERE conversation_id = ?",
+                (cid,),
+            ).fetchall()
+            if clean_depends_on is not None:
+                dag_items = [
+                    {
+                        "task_id": str(r["task_id"]),
+                        "depends_on": _parse_json_str_list(r["depends_on_json"]),
+                    }
+                    for r in sibling_rows
+                    if str(r["task_id"]) != tid
+                ]
+                dag_items.append({"task_id": tid, "depends_on": eff_deps})
+                dag_check = validate_dag_dependencies(dag_items, id_key="task_id")
+                if dag_check["cycles"]:
+                    raise ValueError(f"Invalid task dependency cycle detected: {dag_check['cycles'][0]}")
+                for unk in dag_check["unknown_deps"]:
+                    if unk.get("reason") == "self_dependency":
+                        raise ValueError(f"Task '{tid}' cannot depend on itself.")
+
+            # Guard 1: Hard-gate skip protection
+            if eff_status == "skipped" and eff_gate == "hard_gate" and not user_override:
+                return {
+                    "ok": False,
+                    "gate_blocked": True,
+                    "error": (
+                        f"Task '{tid}' is a hard_gate and cannot be skipped autonomously. "
+                        f"Complete it or pass user_override=true."
+                    ),
+                    "next_action": build_next_action(
+                        action="execute_step",
+                        ask_user=False,
+                        step_id=tid,
+                        reason=f"Complete mandatory hard_gate task '{tid}' before skipping.",
+                    ),
+                }
+
+            # Guard 2: Dependency completion guard before marking done
+            if eff_status == "done" and eff_deps and not user_override:
+                status_by_id = {str(r["task_id"]): str(r["status"]) for r in sibling_rows}
+                unsatisfied = [d for d in eff_deps if status_by_id.get(d) not in {"done", "skipped"}]
+                if unsatisfied:
+                    return {
+                        "ok": False,
+                        "unsatisfied_dependencies": unsatisfied,
+                        "error": f"Cannot mark task '{tid}' done while prerequisite task(s) {unsatisfied} are incomplete.",
+                        "next_action": build_next_action(
+                            action="execute_step",
+                            ask_user=False,
+                            step_id=unsatisfied[0],
+                            reason=f"Complete prerequisite task(s) {unsatisfied} before closing '{tid}'.",
+                        ),
+                    }
+
+            # Guard 3: Deterministic Stop-Gate (done_when) before marking done
+            if eff_status == "done" and eff_done_when and not user_override:
+                gate_eval = evaluate_done_when(eff_done_when, gate_status)
+                if not gate_eval["passed"]:
+                    return {
+                        "ok": False,
+                        "stop_gate_blocked": True,
+                        "missing_checks": gate_eval["missing"],
+                        "error": gate_eval["reason"],
+                        "next_action": build_next_action(
+                            action="verify_changes",
+                            ask_user=False,
+                            step_id=tid,
+                            recommended_tools=gate_eval["recommended_tools"],
+                            reason=gate_eval["reason"],
+                        ),
+                    }
+
             if existing is None:
-                tid = clean_tid or f"task_{int(now)}_{secrets.token_hex(4)}"
                 clean_title = redact_secrets((title or "").strip())[:200]
                 if not clean_title:
                     raise ValueError("Missing required parameter: title (for new task).")
@@ -845,12 +1398,15 @@ class WorkflowStore:
                     idx_val = int(max_row[0]) + 1 if max_row else 0
                 else:
                     idx_val = int(order_index)
-                notes = [{"at": now, "status": clean_status or "pending", "text": clean_note}] if clean_note else []
+                notes = [{"at": now, "status": eff_status, "text": clean_note}] if clean_note else []
                 conn.execute(
                     """
-                    INSERT INTO conversation_tasks
-                        (task_id, conversation_id, project_dir, title, description, status, priority, notes_json, blocked_reason, order_index, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO conversation_tasks (
+                        task_id, conversation_id, project_dir, title, description, status, priority,
+                        notes_json, blocked_reason, order_index, depends_on_json, gate_level,
+                        skip_reason, done_when_json, target_files_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -858,19 +1414,23 @@ class WorkflowStore:
                         norm_dir,
                         clean_title,
                         clean_desc,
-                        clean_status or "pending",
+                        eff_status,
                         clean_priority or "normal",
                         json.dumps(notes),
                         clean_blocked,
                         idx_val,
+                        json.dumps(eff_deps),
+                        eff_gate,
+                        eff_skip,
+                        json.dumps(eff_done_when),
+                        json.dumps(eff_targets),
                         now,
                         now,
                     ),
                 )
                 created = True
             else:
-                tid = str(existing["task_id"])
-                new_status = clean_status or str(existing["status"])
+                new_status = eff_status
                 new_priority = clean_priority or str(existing["priority"])
                 new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
                 new_desc = redact_secrets(description.strip())[:1500] if description is not None else existing["description"]
@@ -893,27 +1453,46 @@ class WorkflowStore:
                 conn.execute(
                     """
                     UPDATE conversation_tasks
-                    SET title = ?, description = ?, status = ?, priority = ?, notes_json = ?, blocked_reason = ?, order_index = ?, updated_at = ?
+                    SET title = ?, description = ?, status = ?, priority = ?, notes_json = ?,
+                        blocked_reason = ?, order_index = ?, depends_on_json = ?, gate_level = ?,
+                        skip_reason = ?, done_when_json = ?, target_files_json = ?, updated_at = ?
                     WHERE task_id = ?
                     """,
-                    (new_title, new_desc, new_status, new_priority, json.dumps(notes), new_blocked, new_order, now, tid),
+                    (
+                        new_title,
+                        new_desc,
+                        new_status,
+                        new_priority,
+                        json.dumps(notes),
+                        new_blocked,
+                        new_order,
+                        json.dumps(eff_deps),
+                        eff_gate,
+                        eff_skip,
+                        json.dumps(eff_done_when),
+                        json.dumps(eff_targets),
+                        now,
+                        tid,
+                    ),
                 )
                 created = False
 
             conn.execute("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (now, cid))
             conn.commit()
             t_row = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
-            st_rows = conn.execute(
-                "SELECT status FROM conversation_tasks WHERE conversation_id = ?",
+            all_rows = conn.execute(
+                "SELECT * FROM conversation_tasks WHERE conversation_id = ? ORDER BY order_index ASC, created_at ASC",
                 (cid,),
             ).fetchall()
         finally:
             conn.close()
+        all_tasks = [self._format_task(r) for r in all_rows]
         return {
             "ok": True,
             "created": created,
             "task": self._format_task(t_row),
-            "conversation_task_summary": _summarize_task_counts([str(r["status"]) for r in st_rows]),
+            "ready_task_ids": compute_ready_ids(all_tasks, id_key="task_id", runnable_statuses=("pending", "in_progress")),
+            "conversation_task_summary": _summarize_task_counts([t["status"] for t in all_tasks]),
         }
 
     def list_tasks(
@@ -962,9 +1541,14 @@ class WorkflowStore:
         finally:
             conn.close()
         tasks = [self._format_task(r) for r in rows]
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "count": len(tasks),
             "task_summary": _summarize_task_counts([t["status"] for t in tasks]),
             "tasks": tasks,
         }
+        if conversation_id and conversation_id.strip():
+            out["ready_task_ids"] = compute_ready_ids(
+                tasks, id_key="task_id", runnable_statuses=("pending", "in_progress")
+            )
+        return out

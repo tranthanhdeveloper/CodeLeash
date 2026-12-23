@@ -1,8 +1,8 @@
-# CodeLeash (`v4.3.0`)
+# CodeLeash (`v4.4.0`)
 
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.9%2B%20stdlib)-brightgreen)](#quick-start-on-macos)
 [![Platform](https://img.shields.io/badge/platform-macOS%20LaunchAgent-blue)](#architecture)
-[![MCP Tools](https://img.shields.io/badge/MCP-82%20Tools%20%C2%B7%2011%20Resources%20%C2%B7%204%20Prompts-purple)](#tool-resource--prompt-reference-82-tools--11-resources--4-prompts)
+[![MCP Tools](https://img.shields.io/badge/MCP-83%20Tools%20%C2%B7%2011%20Resources%20%C2%B7%204%20Prompts-purple)](#tool-resource--prompt-reference-83-tools--11-resources--4-prompts)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](pyproject.toml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/tranthanhdeveloper)
 
@@ -23,7 +23,9 @@ You already have Gemini or Claude. **CodeLeash** turns it into an autonomous mac
 
 > **Compatibility note**: CodeLeash uses unified `codeleash` / `codeleash-mcp` commands, `~/.config/codeleash`, `~/.local/state/codeleash`, and LaunchAgent label `com.codeleash.agent`. Running `./scripts/install_mac.sh` automatically migrates existing legacy `local-dev-mcp` config/state/LaunchAgent and installs a compatibility symlink so existing MCP client entries keep working seamlessly.
 
-## Key Capabilities (v4.3.0)
+## Key Capabilities (v4.4.0)
+
+- **Dynamic Task DAG, Deterministic Stop-Gates & Grounded Pre-Flight (v4.4)**: Upgrades `workflow_start`, `workflow_advance`, and `task_upsert` with `mode="dag"`, `depends_on` cycle detection, `ready_steps`/`ready_task_ids` scheduling, `soft` vs `hard_gate` skip guards (auditable `skip_reason`), **Deterministic Stop-Gates** (`done_when`: `compliance_pass`, `tests_pass`, `quality_gate_pass` tied to live workspace fingerprints), **Adaptive Replan** after 2 consecutive failures, and read-only `plan_validate` (grounding planned tasks against real files, `get_symbol_impact`, `.mcp-policy.json`, and Anti-Rot Bug Memory). Adds MCP `2026-07-28` `server/discover` alongside `initialize` (`2025-11-25`) and automated cross-client schema/annotation compatibility tests for **Gemini, Claude, and ChatGPT/Codex**.
 
 - **Deterministic Compliance, Boilerplate-Aware Deduplication & Multi-Stage Pipelines (v4.3)**: Adds declarative `size_limits` (`max_file_lines`, `max_function_lines`), `exclude_globs` on `banned_calls`/`architecture_boundaries`, language-agnostic SQLite IDF boilerplate filtering in `duplicate_check` (while preventing `check_duplicates=false` from bypassing Quality Gate), `reusable_hints` on new files in `apply_patch`, declarative `repo_checks` (plus `.swiftlint.yml` auto-detection and `swiftlint`/`golangci-lint`/`ktlint` allowlisting), fail-closed `github_pr_merge`, and declarative multi-stage `verify_pipeline` with guaranteed `finally` cleanup hooks.
 
@@ -148,9 +150,9 @@ Verify environment, LaunchAgent health, detected binaries (`git`, `gh`, `xcodebu
 ~/.local/bin/codeleash-mcp --diagnose
 ```
 
-### 3. Register in Cursor / Claude Desktop / Gemini CLI
+### 3. Register in Gemini / Claude / ChatGPT / Codex / Cursor
 
-Recommended (using the installed wrapper):
+**Gemini CLI** (`~/.gemini/settings.json`), **Claude Desktop**, **Cursor**, or **ChatGPT Desktop** (Settings → MCP Servers → STDIO):
 
 ```json
 {
@@ -160,6 +162,18 @@ Recommended (using the installed wrapper):
     }
   }
 }
+```
+
+**Claude Code** (1-command CLI registration):
+
+```bash
+claude mcp add codeleash -- ~/.local/bin/codeleash-mcp
+```
+
+**OpenAI Codex CLI** (1-command CLI registration):
+
+```bash
+codex mcp add codeleash -- ~/.local/bin/codeleash-mcp
 ```
 
 Or run directly from source:
@@ -184,7 +198,7 @@ Or run directly from source:
 ./scripts/uninstall_agent.sh
 ```
 
-## Tool, Resource & Prompt Reference (82 Tools · 11 Resources · 4 Prompts)
+## Tool, Resource & Prompt Reference (83 Tools · 11 Resources · 4 Prompts)
 
 - **Workspace & Verification (8)**: `list_allowed_roots`, `detect_project`, `project_overview`, `find_files`, `read_file`, `read_image`, `grep_code`, `run_verify`
 - **Code Intelligence (3)**: `get_file_outline`, `find_reusable`, `get_symbol_impact`
@@ -192,7 +206,7 @@ Or run directly from source:
 - **Surgical Editor & Safe Git (9)**: `apply_patch`, `apply_batch_patch`, `rollback_checkpoint`, `git_inspect`, `git_checkout`, `git_pull`, `git_commit`, `git_mv`, `git_push`
 - **GitHub Workflow (12)**: `github_auth_status`, `github_repo_info`, `github_pr_list`, `github_pr_view`, `github_pr_diff`, `github_pr_create`, `github_pr_comment`, `github_pr_merge`, `github_ci_status`, `github_issue_list`, `github_issue_view`, `github_issue_create`
 - **Anti-Rot Bug Memory (3)**: `record_bug_lesson`, `search_bug_lessons`, `promote_lesson_to_policy`
-- **Agentic Workflows, Conversations & Tasks (8)**: `workflow_start`, `workflow_advance`, `workflow_status`, `conversation_upsert`, `conversation_list`, `conversation_get`, `task_upsert`, `task_list`
+- **Agentic Workflows, DAGs, Grounding & Tasks (9)**: `workflow_start`, `workflow_advance`, `workflow_status`, `plan_validate`, `conversation_upsert`, `conversation_list`, `conversation_get`, `task_upsert`, `task_list`
 - **Async Background Jobs & Pipelines (5)**: `job_start`, `job_status`, `job_cancel`, `job_list`, `verify_pipeline`
 - **AI Tool Feedback (3)**: `submit_tool_feedback`, `review_tool_feedback`, `update_feedback_status`
 - **Hot Reload (1)**: `reload_server`

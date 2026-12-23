@@ -216,13 +216,36 @@ class MCPServer:
         req_id = msg.get("id")
         params = msg.get("params") or {}
 
-        if method == "initialize":
+        if method == "server/discover":
             raw_client_info = params.get("clientInfo")
             if isinstance(raw_client_info, dict):
                 self.client_info = dict(raw_client_info)
             client_proto = params.get("protocolVersion")
             negotiated = (
                 client_proto if client_proto in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+            )
+            self.send_result(
+                req_id,
+                {
+                    "protocolVersion": negotiated,
+                    "supportedProtocolVersions": list(SUPPORTED_PROTOCOLS),
+                    "capabilities": {
+                        "tools": {"listChanged": True},
+                        "resources": {"subscribe": False, "listChanged": True},
+                        "prompts": {"listChanged": True},
+                    },
+                    "serverInfo": {"name": SERVER_NAME, "version": _current_version()},
+                },
+            )
+            return
+
+        if method == "initialize":
+            raw_client_info = params.get("clientInfo")
+            if isinstance(raw_client_info, dict):
+                self.client_info = dict(raw_client_info)
+            client_proto = params.get("protocolVersion")
+            negotiated = (
+                client_proto if client_proto in SUPPORTED_PROTOCOLS else "2025-11-25"
             )
             self.send_result(
                 req_id,

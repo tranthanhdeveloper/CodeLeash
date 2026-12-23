@@ -234,6 +234,23 @@ class TestMCPProtocol(unittest.TestCase):
         self.assertIn("started |", log_text)
         self.assertIn("stdin reached EOF", log_text)
 
+    def test_server_discover_2026_07_28(self) -> None:
+        resp = self._call({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "server/discover",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "clientInfo": {"name": "claude-code", "version": "2.1.292"},
+            },
+        })
+        result = resp["result"]
+        self.assertEqual(result["protocolVersion"], "2026-07-28")
+        self.assertIn("2026-07-28", result["supportedProtocolVersions"])
+        self.assertIn("2025-11-25", result["supportedProtocolVersions"])
+        self.assertEqual(result["serverInfo"]["name"], "codeleash")
+        self.assertIn("tools", result["capabilities"])
+
 
 if __name__ == "__main__":
     unittest.main()

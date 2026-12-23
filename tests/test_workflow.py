@@ -550,6 +550,241 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         missed = self._call("conversation_list", {"project_dir": str(self.root), "branch": "other-branch"})
         self.assertEqual(missed["count"], 0)
 
+    def test_dag_workflow_reorder_skip_soft_block_hard_gate_and_stop_gate(self) -> None:
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        started = self._call(
+            "workflow_start",
+            {"project_dir": str(self.root), "goal": "DAG test", "template": "implement", "mode": "dag"},
+        )
+        self.assertTrue(started["ok"])
+        wf = started["workflow"]
+        wf_id = wf["workflow_id"]
+        self.assertEqual(wf["mode"], "dag")
+        self.assertTrue(wf["enforce_gates"])
+        self.assertEqual(wf["ready_steps"], ["discover"])
+
+        # Complete discover -> both reuse_check and implement_patch become ready
+        adv1 = self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "discover", "outcome": "done"})
+        self.assertTrue(adv1["ok"])
+        self.assertEqual(adv1["workflow"]["ready_steps"], ["reuse_check", "implement_patch"])
+
+        # Agent reorders: execute implement_patch BEFORE reuse_check
+        adv2 = self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "implement_patch", "outcome": "done"})
+        self.assertTrue(adv2["ok"])
+        self.assertIn("verify", adv2["workflow"]["ready_steps"])
+        self.assertIn("compliance_audit", adv2["workflow"]["ready_steps"])
+
+        # Skip soft step without skip_reason -> rejected in DAG mode
+        skip_no_reason = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "step_id": "reuse_check", "outcome": "skipped"},
+        )
+        self.assertFalse(skip_no_reason["ok"])
+
+        # Skip soft step WITH skip_reason -> allowed
+        skip_ok = self._call(
+            "workflow_advance",
+            {
+                "workflow_id": wf_id,
+                "step_id": "reuse_check",
+                "outcome": "skipped",
+                "skip_reason": "Small isolated edit, no reusable helper needed",
+            },
+        )
+        self.assertTrue(skip_ok["ok"])
+
+        # Skip hard_gate step -> blocked
+        skip_hard = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "step_id": "verify", "outcome": "skipped", "skip_reason": "trying to skip"},
+        )
+        self.assertFalse(skip_hard["ok"])
+        self.assertTrue(skip_hard["gate_blocked"])
+
+        # Try to close compliance_audit before running check_compliance -> Stop-Gate blocks it
+        premature = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "step_id": "compliance_audit", "outcome": "done"},
+        )
+        self.assertFalse(premature["ok"])
+        self.assertTrue(premature["stop_gate_blocked"])
+        self.assertIn("compliance_pass", premature["missing_checks"])
+
+        # Run check_compliance -> Stop-Gate now allows closing compliance_audit
+        comp = self._call("check_compliance", {"project_dir": str(self.root), "files": ["app.py"]})
+        self.assertTrue(comp["ok"])
+        comp_done = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "step_id": "compliance_audit", "outcome": "done"},
+        )
+        self.assertTrue(comp_done["ok"])
+
+        # Complete verify with explicit user_override, then final_review -> completed
+        ver_done = self._call(
+            "workflow_advance",
+            {"workflow_id": wf_id, "step_id": "verify", "outcome": "done", "user_override": True},
+        )
+        self.assertTrue(ver_done["ok"])
+        final = self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "final_review", "outcome": "done"})
+        self.assertTrue(final["ok"])
+        self.assertEqual(final["workflow"]["status"], "completed")
+
+    def test_dag_cycle_detection_and_adaptive_replan(self) -> None:
+        # Cycle detection rejects circular custom DAG
+        cyc = self._call(
+            "workflow_start",
+            {
+                "project_dir": str(self.root),
+                "goal": "Bad cyclic plan",
+                "mode": "dag",
+                "steps": [
+                    {"id": "a", "title": "Step A", "depends_on": ["b"]},
+                    {"id": "b", "title": "Step B", "depends_on": ["a"]},
+                ],
+            },
+        )
+        self.assertFalse(cyc["ok"])
+        self.assertIn("cycle", cyc["error"].lower())
+
+        # Adaptive Replan triggers on 2nd failure when max_retries >= 3
+        started = self._call(
+            "workflow_start",
+            {"project_dir": str(self.root), "goal": "Adaptive replan test", "template": "bugfix", "max_retries": 3},
+        )
+        wf_id = started["workflow"]["workflow_id"]
+        f1 = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "failed", "error": "Err 1"})
+        self.assertEqual(f1["workflow"]["next_action"]["action"], "retry_step")
+        f2 = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "failed", "error": "Err 2"})
+        self.assertEqual(f2["workflow"]["next_action"]["action"], "replan")
+        self.assertFalse(f2["workflow"]["next_action"]["ask_user"])
+        f3 = self._call("workflow_advance", {"workflow_id": wf_id, "outcome": "failed", "error": "Err 3"})
+        self.assertEqual(f3["workflow"]["next_action"]["action"], "ask_user")
+        self.assertTrue(f3["workflow"]["requires_user_decision"])
+
+    def test_task_dag_dependencies_gates_and_stop_gate(self) -> None:
+        (self.root / "mod.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+        t1 = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_dag_1",
+                "task_id": "t_edit",
+                "title": "Edit module",
+                "target_files": ["mod.py"],
+            },
+        )
+        self.assertTrue(t1["ok"])
+        t2 = self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": "conv_dag_1",
+                "task_id": "t_gate",
+                "title": "Verify compliance",
+                "depends_on": ["t_edit"],
+                "gate_level": "hard_gate",
+                "done_when": ["compliance_pass"],
+            },
+        )
+        self.assertTrue(t2["ok"])
+        self.assertEqual(t2["ready_task_ids"], ["t_edit"])
+
+        # Cannot close t_gate before t_edit is done
+        early = self._call(
+            "task_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_dag_1", "task_id": "t_gate", "status": "done"},
+        )
+        self.assertFalse(early["ok"])
+        self.assertEqual(early["unsatisfied_dependencies"], ["t_edit"])
+
+        # Cannot skip hard_gate task without user_override
+        skip_blk = self._call(
+            "task_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_dag_1", "task_id": "t_gate", "status": "skipped"},
+        )
+        self.assertFalse(skip_blk["ok"])
+        self.assertTrue(skip_blk["gate_blocked"])
+
+        # Complete t_edit -> t_gate becomes ready, but Stop-Gate blocks until check_compliance passes
+        self._call(
+            "task_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_dag_1", "task_id": "t_edit", "status": "done"},
+        )
+        blocked_gate = self._call(
+            "task_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_dag_1", "task_id": "t_gate", "status": "done"},
+        )
+        self.assertFalse(blocked_gate["ok"])
+        self.assertTrue(blocked_gate["stop_gate_blocked"])
+
+        # Run check_compliance -> now t_gate closes cleanly
+        self.assertTrue(self._call("check_compliance", {"project_dir": str(self.root), "files": ["mod.py"]})["ok"])
+        done_gate = self._call(
+            "task_upsert",
+            {"project_dir": str(self.root), "conversation_id": "conv_dag_1", "task_id": "t_gate", "status": "done"},
+        )
+        self.assertTrue(done_gate["ok"])
+        self.assertEqual(done_gate["task"]["status"], "done")
+
+    def test_plan_validate_grounded_preflight(self) -> None:
+        (self.root / "core.py").write_text("def helper():\n    return 42\n", encoding="utf-8")
+        (self.root / "consumer.py").write_text("from core import helper\n\nval = helper()\n", encoding="utf-8")
+        (self.root / ".mcp-policy.json").write_text(
+            json.dumps({
+                "scoped_rules": [
+                    {"glob": "*.py", "rules": ["Keep core helpers pure and stateless"]}
+                ],
+                "banned_calls": [
+                    {"id": "no-eval", "pattern": r"\beval\(", "message": "No eval", "severity": "error", "globs": ["*.py"]}
+                ],
+            }),
+            encoding="utf-8",
+        )
+        self._call(
+            "record_bug_lesson",
+            {
+                "project_dir": str(self.root),
+                "title": "Avoid mutating shared core state",
+                "symptom": "State leaked across calls",
+                "root_cause": "Module-level cache",
+                "instead_do": "Pass state explicitly",
+                "file_anchors": ["core.py"],
+            },
+        )
+
+        valid = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.root),
+                "tasks": [
+                    {"id": "edit_core", "title": "Update core helper", "target_files": ["core.py"]},
+                ],
+            },
+        )
+        self.assertTrue(valid["ok"])
+        self.assertTrue(valid["valid_dag"])
+        self.assertEqual(valid["ready_task_ids"], ["edit_core"])
+        self.assertIn("core.py", valid["scoped_policy_rules"])
+        self.assertGreaterEqual(len(valid["relevant_lessons"]), 1)
+        self.assertGreaterEqual(len(valid["suggested_gates"]), 1)
+        impact_files = {item["file"] for item in valid["missing_impact_files"]}
+        self.assertIn("consumer.py", impact_files)
+
+        # Invalid cyclic plan returns ok=False
+        invalid = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.root),
+                "tasks": [
+                    {"id": "t1", "depends_on": ["t2"]},
+                    {"id": "t2", "depends_on": ["t1"]},
+                ],
+            },
+        )
+        self.assertFalse(invalid["ok"])
+        self.assertFalse(invalid["valid_dag"])
+        self.assertTrue(any(i["kind"] == "dependency_cycle" for i in invalid["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()
