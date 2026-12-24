@@ -18,6 +18,13 @@ from ..lessons import check_test_regression_integrity
 from ..policy import evaluate_file_compliance, load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..telemetry import (
+    check_lifecycle_gate_for_commit,
+    check_lifecycle_gate_for_edit,
+    record_commit_event,
+    record_patch_event,
+    record_rollback_event,
+)
 from ..workflow import build_next_action
 
 NOISY_DIFF_EXCLUDES = (
@@ -193,6 +200,24 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     original_bytes = p.read_bytes() if existed else None
     before_text = original_bytes.decode("utf-8", errors="replace") if original_bytes is not None else ""
 
+    state_dir = ctx.config.audit_log_path.parent
+    gate_mode = ctx.config.lifecycle_gate_for(project_dir)
+    current_branch = _git_current_branch(project_dir, ctx) if gate_mode != "off" else ""
+    meta = getattr(ctx, "meta", None) or {}
+    explicit_cid = str(meta.get("conversationId") or meta.get("conversation_id") or "") if isinstance(meta, dict) else ""
+    gate_block = check_lifecycle_gate_for_edit(
+        state_dir,
+        ctx.config,
+        project_dir,
+        [rel_path],
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+        is_batch=False,
+        has_new_file=not existed,
+    )
+    if gate_block is not None:
+        return gate_block
+
     if create_content is not None:
         if existed and not overwrite:
             return {
@@ -296,6 +321,15 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         if not compliance_report["ok"] and not allow_violations:
             # Automatically roll back the file so working tree stays clean
             _restore_file_state(target_path, existed, original_bytes)
+            record_patch_event(
+                state_dir,
+                ctx.config,
+                project_dir,
+                [rel_path],
+                git_branch=current_branch,
+                explicit_cid=explicit_cid,
+                compliance_rollback=True,
+            )
             return {
                 "ok": False,
                 "rolled_back": True,
@@ -318,6 +352,15 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
     # Update incremental symbol index after successful write
     indexer.update_file(project_dir, rel_path)
+    record_patch_event(
+        state_dir,
+        ctx.config,
+        project_dir,
+        [rel_path],
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+        compliance_rollback=False,
+    )
 
     reusable_hints: list[dict[str, Any]] = []
     if not existed:
@@ -542,6 +585,26 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
             }
         )
 
+    # Phase 1.5: Lifecycle Gate check (fail-closed before any disk write)
+    state_dir = ctx.config.audit_log_path.parent
+    gate_mode = ctx.config.lifecycle_gate_for(project_dir)
+    current_branch = _git_current_branch(project_dir, ctx) if gate_mode != "off" else ""
+    meta = getattr(ctx, "meta", None) or {}
+    explicit_cid = str(meta.get("conversationId") or meta.get("conversation_id") or "") if isinstance(meta, dict) else ""
+    batch_rel_paths = [item["rel_path"] for item in prepared]
+    gate_block = check_lifecycle_gate_for_edit(
+        state_dir,
+        ctx.config,
+        project_dir,
+        batch_rel_paths,
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+        is_batch=True,
+        has_new_file=any(not item["existed"] for item in prepared),
+    )
+    if gate_block is not None:
+        return gate_block
+
     # Phase 2: Save single atomic batch checkpoint
     checkpoint_id = _save_batch_checkpoint(ctx, project_dir, prepared)
 
@@ -581,6 +644,15 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
             for item in prepared:
                 _restore_file_state(item["target_path"], item["existed"], item["original_bytes"])
                 indexer.update_file(project_dir, item["rel_path"])
+            record_patch_event(
+                state_dir,
+                ctx.config,
+                project_dir,
+                batch_rel_paths,
+                git_branch=current_branch,
+                explicit_cid=explicit_cid,
+                compliance_rollback=True,
+            )
             total_errs = sum(len(v) for v in errors_by_file.values())
             return {
                 "ok": False,
@@ -602,6 +674,15 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
             }
 
     # Phase 5: Success
+    record_patch_event(
+        state_dir,
+        ctx.config,
+        project_dir,
+        batch_rel_paths,
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+        compliance_rollback=False,
+    )
     diffs_by_file = {
         item["rel_path"]: _make_unified_diff(item["rel_path"], item["before_text"], item["after_text"], max_lines=60)
         for item in prepared
@@ -684,6 +765,7 @@ def _handle_rollback_checkpoint(args: dict[str, Any], ctx: ToolContext) -> dict[
                     "action": "restored_original" if existed else "deleted_created_file",
                 }
             )
+        record_rollback_event(ctx.config.audit_log_path.parent, ctx.config, project_dir)
         return {
             "ok": True,
             "is_batch": True,
@@ -700,6 +782,7 @@ def _handle_rollback_checkpoint(args: dict[str, Any], ctx: ToolContext) -> dict[
     _restore_file_state(target_path, existed, original_bytes)
     rel_path = os.path.relpath(target_path, project_dir).replace(os.sep, "/")
     indexer.update_file(project_dir, rel_path)
+    record_rollback_event(ctx.config.audit_log_path.parent, ctx.config, project_dir)
 
     return {
         "ok": True,
@@ -1274,6 +1357,19 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                 ),
             }
 
+    # Lifecycle Gate commit check (fail-closed if active conversation has open hard_gate tasks / unverified AC)
+    meta = getattr(ctx, "meta", None) or {}
+    explicit_cid = str(meta.get("conversationId") or meta.get("conversation_id") or "") if isinstance(meta, dict) else ""
+    commit_gate_block = check_lifecycle_gate_for_commit(
+        ctx.config.audit_log_path.parent,
+        ctx.config,
+        project_dir,
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+    )
+    if commit_gate_block is not None:
+        return commit_gate_block
+
     # Stateful Quality Gate (fail-closed; auto-runs full compliance only when tests are already verified)
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
     gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
@@ -1372,6 +1468,16 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     sha_res = ctx.runner.run(["git", "rev-parse", "HEAD"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
     full_sha = (sha_res.get("stdout") or "").strip() if sha_res.get("ok") else ""
     short_sha = full_sha[:7] if full_sha else ""
+    record_commit_event(
+        ctx.config.audit_log_path.parent,
+        ctx.config,
+        project_dir,
+        sha=full_sha,
+        subject=subject,
+        files=rel_files,
+        git_branch=current_branch,
+        explicit_cid=explicit_cid,
+    )
 
     # Carry forward verified Quality Gate stamps from pre-commit tree to post-commit tree
     # so git_push and github_pr_create stay verified without requiring skip_quality_gate=true.

@@ -11,6 +11,7 @@ from ..lessons import LessonStore
 from ..policy import get_scoped_rules_for_file, load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..telemetry import record_plan_validated
 from ..workflow import (
     AC_STATUSES,
     CONVERSATION_STATUSES,
@@ -553,6 +554,15 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         )
 
     has_errors = any(i["severity"] == "error" for i in issues)
+    if not has_errors:
+        record_plan_validated(
+            ctx.config.audit_log_path.parent,
+            ctx.config,
+            project_dir,
+            all_target_files,
+            git_branch=_detect_git_branch(project_dir, ctx),
+            explicit_cid=_extract_meta_conversation_id(ctx),
+        )
     next_action = (
         build_next_action(
             action="revise_plan",

@@ -17,6 +17,7 @@ from ..lessons import LessonStore
 from ..policy import load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..telemetry import record_job_outcome
 from ..workflow import build_next_action
 
 
@@ -164,6 +165,14 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
             passed=True,
             detail=str(res.get("name") or "job"),
         )
+        record_job_outcome(
+            ctx.config.audit_log_path.parent,
+            ctx.config,
+            cwd,
+            str(res.get("job_id") or ""),
+            failed=False,
+            deja_vu_matched=False,
+        )
         return res
 
     if status in ("done", "timed_out") and res.get("exit_code") not in (0, None):
@@ -182,6 +191,14 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
             known = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_failures(cwd, parsed, limit=2)
             if known:
                 res["known_bug_matches"] = known
+            record_job_outcome(
+                ctx.config.audit_log_path.parent,
+                ctx.config,
+                cwd,
+                str(res.get("job_id") or ""),
+                failed=True,
+                deja_vu_matched=bool(known),
+            )
         first = parsed["failures"][0] if parsed["failures"] else None
         if first and first.get("file") and cwd:
             ln = int(first.get("line") or 1)

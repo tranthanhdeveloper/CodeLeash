@@ -25,6 +25,7 @@ from .agent import call_agent_job_cancel, check_agent_health
 from .config import ServerConfig, redact_secrets
 from .gc import run_state_gc
 from .quality_gate import QualityGateStore
+from .telemetry import compute_gate_telemetry_summary
 from .workflow import WorkflowStore
 
 DEFAULT_DASHBOARD_PORT = 47822
@@ -266,6 +267,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
     tasks = tasks_res.get("tasks", [])
     jobs = _read_recent_jobs(state_dir, limit=40)
     stamps = qg_store.list_all(limit=30)
+    gate_telemetry = compute_gate_telemetry_summary(state_dir, cfg, window_days=14)
     cache_scope = f"{state_dir}:{','.join(cfg.allowed_roots)}"
     hit_wt, worktrees = _cache_get(f"wt:{cache_scope}", ttl_sec=10.0)
     if not hit_wt:
@@ -301,6 +303,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
             "version": __version__,
             "allowed_roots": cfg.allowed_roots,
             "state_dir": str(state_dir),
+            "lifecycle_gate": cfg.lifecycle_gate_for(None),
             "agent": agent_info,
         },
         "kpis": {
@@ -323,6 +326,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
         "worktrees": worktrees,
         "audit_recent": audit_recent,
         "gc_preview": gc_preview,
+        "gate_telemetry": gate_telemetry,
     }
 
 
@@ -423,7 +427,7 @@ DASHBOARD_HTML = """<!doctype html>
     <button class="active" data-tab="lifecycle">Vòng đời & Conversations</button>
     <button data-tab="tasks">Tasks & DAG</button>
     <button data-tab="jobs">Background Jobs & Logs</button>
-    <button data-tab="infra">Worktrees, Quality Gate & Audit</button>
+    <button data-tab="infra">Worktrees, Telemetry &amp; Audit</button>
   </nav>
 
   <section id="tab-lifecycle" class="grid-2">
@@ -460,6 +464,10 @@ DASHBOARD_HTML = """<!doctype html>
   </section>
 
   <section id="tab-infra" class="hidden">
+    <div class="card">
+      <h3>Gate Telemetry &amp; Tuning (14 ngày) <span id="gateModeBadge" class="badge b-blue">tiered</span></h3>
+      <div id="telemetryBox"></div>
+    </div>
     <div class="grid-2">
       <div class="card">
         <h3>Git Worktrees</h3>
@@ -737,6 +745,17 @@ function render() {
       <div class="row"><strong>${esc(j.name)}</strong><span>${statusBadge(j.status)} <span class="muted mono">${j.duration_sec}s</span>${j.status==='running' ? ` <button class="btn-danger" onclick="cancelJob(event, '${esc(j.job_id)}')">Hủy Job</button>` : ''}</span></div>
       <div class="muted mono" style="margin-top:3px">${esc(j.job_id)} · exit=${j.exit_code ?? '...'}</div>
     </div>`).join('') : '<p class="muted">Chưa có background job nào.</p>';
+
+  const tel = state.gate_telemetry || {};
+  document.getElementById('gateModeBadge').textContent = 'global: ' + (tel.global_gate_mode || 'off');
+  const telRepos = tel.repos || [];
+  const recBadge = (dec) => {
+    if (!dec) return '<span class="badge b-slate">-</span>';
+    const cls = dec.severity === 'danger' ? 'b-red' : dec.severity === 'warn' ? 'b-amber' : dec.severity === 'ok' ? 'b-green' : 'b-slate';
+    return `<span class="badge ${cls}" title="${esc(dec.reason || '')}">${esc(dec.label || dec.recommendation)}</span>`;
+  };
+  document.getElementById('telemetryBox').innerHTML = telRepos.length ? `<table><thead><tr><th>Repo</th><th>Mode</th><th>Convs</th><th>Fixup 72h</th><th>Churn</th><th>Loops</th><th>Scope Drift</th><th>Overhead</th><th>Khuyến nghị</th></tr></thead><tbody>` +
+    telRepos.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.gate_mode)}</td><td class="mono">${r.conversations_count}</td><td class="mono">${(r.post_commit_fixup_rate*100).toFixed(1)}%</td><td class="mono">${r.patch_churn_ratio}x</td><td class="mono">${r.avg_test_fix_loops}</td><td class="mono">${(r.unplanned_scope_drift*100).toFixed(1)}%</td><td class="mono">${(r.gate_overhead_rate*100).toFixed(1)}%</td><td>${recBadge(r.decision)}<div class="muted" style="font-size:11px;margin-top:2px">${esc((r.decision||{}).reason || '')}</div></td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có dữ liệu telemetry.</p>';
 
   document.getElementById('worktreesBox').innerHTML = (state.worktrees || []).map(r => `
     <div style="margin-bottom:10px"><strong>${esc(r.name)}</strong>

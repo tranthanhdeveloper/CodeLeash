@@ -30,6 +30,7 @@ MAX_OUTPUT_CHARS = 28_000
 MAX_READ_FILE_LINES = 400
 MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5 MB guard against reading huge logs/dumps
 MAX_CONCURRENT_SERVICES = 5
+LIFECYCLE_GATE_MODES = frozenset({"off", "tiered", "strict"})
 
 IGNORED_DIRS = frozenset({
     ".git",
@@ -90,10 +91,22 @@ class ServerConfig:
     agent_mode: str = "auto"  # "auto" | "always" | "off"
     hot_reload: bool = False
     cli_roots: list[str] = field(default_factory=list)
+    lifecycle_gate: str = "off"  # "off" | "tiered" | "strict" (load_config defaults to "tiered")
+    lifecycle_gate_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
     def agent_url(self) -> str:
         return f"http://{self.agent_host}:{self.agent_port}"
+
+    def lifecycle_gate_for(self, project_dir: str | None = None) -> str:
+        """Resolve effective lifecycle gate mode for a project_dir (per-repo override > global)."""
+        if project_dir and self.lifecycle_gate_overrides:
+            norm = os.path.realpath(os.path.expanduser(project_dir))
+            override = self.lifecycle_gate_overrides.get(norm) or self.lifecycle_gate_overrides.get(project_dir)
+            if isinstance(override, str) and override.lower() in LIFECYCLE_GATE_MODES:
+                return override.lower()
+        mode = str(self.lifecycle_gate or "off").strip().lower()
+        return mode if mode in LIFECYCLE_GATE_MODES else "off"
 
 
 def redact_secrets(text: str) -> str:
@@ -295,6 +308,23 @@ def load_config(
     ).strip().lower() in {"1", "true", "yes"}
     hot_reload = env_hot_reload or bool(file_data.get("hot_reload", False))
 
+    lifecycle_gate = str(
+        os.environ.get("CODELEASH_LIFECYCLE_GATE")
+        or file_data.get("lifecycle_gate", "tiered")
+    ).strip().lower()
+    if lifecycle_gate not in LIFECYCLE_GATE_MODES:
+        lifecycle_gate = "tiered"
+
+    raw_overrides = file_data.get("lifecycle_gate_overrides")
+    lifecycle_gate_overrides: dict[str, str] = {}
+    if isinstance(raw_overrides, dict):
+        for raw_k, raw_v in raw_overrides.items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+                continue
+            v_norm = raw_v.strip().lower()
+            if v_norm in LIFECYCLE_GATE_MODES and raw_k.strip():
+                lifecycle_gate_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
+
     return ServerConfig(
         allowed_roots=unique_roots,
         developer_dir=detect_developer_dir(file_data.get("developer_dir")),
@@ -312,6 +342,8 @@ def load_config(
         agent_mode=agent_mode,
         hot_reload=hot_reload,
         cli_roots=list(cli_roots or []),
+        lifecycle_gate=lifecycle_gate,
+        lifecycle_gate_overrides=lifecycle_gate_overrides,
     )
 
 
