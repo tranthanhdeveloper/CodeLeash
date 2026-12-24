@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -238,6 +239,94 @@ class TestGitWorktrees(unittest.TestCase):
         self.assertTrue(pruned["ok"])
         listed = self._call("git_worktree_list", {"project_dir": str(self.repo)})
         self.assertEqual(listed["count"], 1)
+
+    def test_concurrent_multithreaded_worktree_create_resource_ping_and_remove(self) -> None:
+        # Burst 4 concurrent git_worktree_create + 2 resources/read + 2 ping over threaded MCPServer
+        requests: list[dict] = [
+            {
+                "jsonrpc": "2.0",
+                "id": f"create-{i}",
+                "method": "tools/call",
+                "params": {
+                    "name": "git_worktree_create",
+                    "arguments": {"project_dir": str(self.repo), "name": f"par-{i}"},
+                },
+            }
+            for i in range(4)
+        ]
+        requests.extend([
+            {"jsonrpc": "2.0", "id": "res-1", "method": "resources/read", "params": {"uri": "git://worktrees"}},
+            {"jsonrpc": "2.0", "id": "ping-1", "method": "ping"},
+            {"jsonrpc": "2.0", "id": "res-2", "method": "resources/read", "params": {"uri": "git://worktrees"}},
+            {"jsonrpc": "2.0", "id": "ping-2", "method": "ping"},
+        ])
+
+        self.out.seek(0)
+        self.out.truncate(0)
+        for req in requests:
+            self.server.handle_message(req, threaded=True)
+
+        deadline = time.monotonic() + 20.0
+        lines: list[str] = []
+        while time.monotonic() < deadline:
+            with self.server._stdout_lock:
+                raw = self.out.getvalue()
+            lines = [ln for ln in raw.splitlines() if ln.strip()]
+            if len(lines) >= len(requests):
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(len(lines), len(requests))
+        by_id = {json.loads(ln)["id"]: json.loads(ln) for ln in lines}
+        for i in range(4):
+            resp = by_id[f"create-{i}"]
+            self.assertFalse(resp["result"]["isError"], f"create-{i} failed: {resp}")
+            self.assertTrue(resp["result"]["structuredContent"]["ok"])
+        self.assertEqual(by_id["ping-1"]["result"], {})
+        self.assertEqual(by_id["ping-2"]["result"], {})
+        self.assertIn("contents", by_id["res-1"]["result"])
+        self.assertIn("contents", by_id["res-2"]["result"])
+
+        # .git/info/exclude must contain .worktrees/ exactly once (no race duplication)
+        exclude_text = (self.repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertEqual(exclude_text.splitlines().count(".worktrees/"), 1)
+
+        # Now concurrently remove all 4 worktrees in parallel
+        rm_reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": f"rm-{i}",
+                "method": "tools/call",
+                "params": {
+                    "name": "git_worktree_remove",
+                    "arguments": {"project_dir": str(self.repo), "target": f"par-{i}", "delete_branch": True},
+                },
+            }
+            for i in range(4)
+        ]
+        self.out.seek(0)
+        self.out.truncate(0)
+        for req in rm_reqs:
+            self.server.handle_message(req, threaded=True)
+
+        deadline = time.monotonic() + 20.0
+        rm_lines: list[str] = []
+        while time.monotonic() < deadline:
+            with self.server._stdout_lock:
+                raw = self.out.getvalue()
+            rm_lines = [ln for ln in raw.splitlines() if ln.strip()]
+            if len(rm_lines) >= len(rm_reqs):
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(len(rm_lines), len(rm_reqs))
+        for ln in rm_lines:
+            parsed = json.loads(ln)
+            self.assertFalse(parsed["result"]["isError"], f"remove failed: {parsed}")
+            self.assertTrue(parsed["result"]["structuredContent"]["ok"])
+
+        final_list = self._call("git_worktree_list", {"project_dir": str(self.repo)})
+        self.assertEqual(final_list["count"], 1)
 
 
 if __name__ == "__main__":

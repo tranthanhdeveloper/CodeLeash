@@ -336,9 +336,11 @@ def _handle_git_worktree_create(args: dict[str, Any], ctx: ToolContext) -> dict[
         }
 
     os.makedirs(managed_dir, exist_ok=True)
-    added_exclude = _ensure_worktrees_ignored(main_root, common_dir, ctx)
-
-    res = ctx.runner.run(cmd, cwd=main_root, timeout_sec=60, req_id=ctx.req_id)
+    with ctx.runner.get_dir_lock(common_dir):
+        if os.path.exists(target_path):
+            raise ValueError(f"Worktree destination already exists: {target_path}")
+        added_exclude = _ensure_worktrees_ignored(main_root, common_dir, ctx)
+        res = ctx.runner.run(cmd, cwd=main_root, timeout_sec=60, req_id=ctx.req_id, serialize_dir=True)
     stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
     stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
     if not res.get("ok"):
@@ -412,7 +414,7 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
     force_delete_branch = bool(args.get("force_delete_branch", False))
     dry_run = bool(args.get("dry_run", False))
 
-    main_root, _ = _resolve_repo_roots(project_dir, ctx)
+    main_root, common_dir = _resolve_repo_roots(project_dir, ctx)
     listed = _handle_git_worktree_list({"project_dir": main_root, "include_status": False}, ctx)
     if not listed.get("ok"):
         return listed
@@ -436,6 +438,18 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
         raise ValueError(f"Worktree '{raw_target}' not found in repository '{main_root}'.")
     if matched.get("is_main"):
         raise PermissionError("Refusing to remove the main git worktree.")
+    if matched.get("locked") and not force:
+        return {
+            "ok": False,
+            "blocked": True,
+            "worktree_path": str(matched["path"]),
+            "branch": matched.get("branch"),
+            "locked": True,
+            "error": (
+                f"Refusing to remove locked worktree '{matched['path']}'. "
+                "Unlock it first or pass force=true explicitly."
+            ),
+        }
 
     wt_path = str(matched["path"])
     # Ensure target stays inside approved roots
@@ -485,28 +499,29 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
             "commands": [c for c in (rm_cmd, branch_cmd) if c],
         }
 
-    res = ctx.runner.run(rm_cmd, cwd=main_root, timeout_sec=60, req_id=ctx.req_id)
-    stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
-    stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
-    if not res.get("ok"):
-        return {
-            "ok": False,
-            "worktree_path": wt_path,
-            "branch": branch,
-            "exit_code": res.get("exit_code"),
-            "stdout": stdout,
-            "stderr": stderr,
-            "error": stderr or res.get("error") or "git worktree remove failed.",
-        }
+    with ctx.runner.get_dir_lock(common_dir):
+        res = ctx.runner.run(rm_cmd, cwd=main_root, timeout_sec=60, req_id=ctx.req_id, serialize_dir=True)
+        stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
+        stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "worktree_path": wt_path,
+                "branch": branch,
+                "exit_code": res.get("exit_code"),
+                "stdout": stdout,
+                "stderr": stderr,
+                "error": stderr or res.get("error") or "git worktree remove failed.",
+            }
 
-    branch_deleted = False
-    branch_error: str | None = None
-    if branch_cmd:
-        br_res = ctx.runner.run(branch_cmd, cwd=main_root, timeout_sec=15, req_id=ctx.req_id)
-        if br_res.get("ok"):
-            branch_deleted = True
-        else:
-            branch_error = redact_secrets((br_res.get("stderr") or br_res.get("error") or "").strip())
+        branch_deleted = False
+        branch_error: str | None = None
+        if branch_cmd:
+            br_res = ctx.runner.run(branch_cmd, cwd=main_root, timeout_sec=15, req_id=ctx.req_id, serialize_dir=True)
+            if br_res.get("ok"):
+                branch_deleted = True
+            else:
+                branch_error = redact_secrets((br_res.get("stderr") or br_res.get("error") or "").strip())
 
     return {
         "ok": True,
@@ -524,12 +539,13 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
 def _handle_git_worktree_prune(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args["project_dir"])
     dry_run = bool(args.get("dry_run", False))
-    main_root, _ = _resolve_repo_roots(project_dir, ctx)
+    main_root, common_dir = _resolve_repo_roots(project_dir, ctx)
 
     cmd = ["git", "worktree", "prune", "-v"]
     if dry_run:
         cmd.append("--dry-run")
-    res = ctx.runner.run(cmd, cwd=main_root, timeout_sec=30, req_id=ctx.req_id)
+    with ctx.runner.get_dir_lock(common_dir):
+        res = ctx.runner.run(cmd, cwd=main_root, timeout_sec=30, req_id=ctx.req_id, serialize_dir=True)
     stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
     stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
     return {

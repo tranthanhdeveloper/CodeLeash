@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -69,6 +70,7 @@ class MCPServer:
         self._stdout_lock = threading.Lock()
         self._reload_lock = threading.RLock()
         self._watcher: HotReloadWatcher | None = None
+        self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="codeleash-rpc")
         self.client_info: dict[str, Any] = {}
 
     def _server_log_path(self) -> Path:
@@ -327,53 +329,59 @@ class MCPServer:
             return
 
         if method == "resources/read":
-            uri = params.get("uri", "")
-            spec = self.registry.get_resource(uri)
-            if spec is None:
-                self.send_error(req_id, -32602, f"Unknown resource URI: {uri}")
-                return
-            try:
-                ctx = ToolContext(
-                    config=self.config,
-                    guard=self.guard,
-                    runner=self.runner,
-                    services=self.services,
-                    jobs=self.jobs,
-                    req_id=req_id,
-                    on_reload=self.hot_reload,
-                    client_name=str(self.client_info.get("name") or ""),
-                    meta=params.get("_meta") if isinstance(params.get("_meta"), dict) else {},
-                )
-                payload = spec.handler(ctx)
-                self.send_result(
-                    req_id,
-                    {
-                        "contents": [
-                            {
-                                "uri": spec.uri,
-                                "mimeType": spec.mime_type,
-                                "text": json.dumps(payload, indent=2, ensure_ascii=False),
-                            }
-                        ]
-                    },
-                )
-            except Exception as exc:
-                self.send_error(req_id, -32000, f"Resource read failed: {exc}")
+            if threaded:
+                self._executor.submit(self._dispatch_resource_read, req_id, params)
+            else:
+                self._dispatch_resource_read(req_id, params)
             return
 
         if method == "tools/call":
             if threaded:
-                threading.Thread(
-                    target=self._dispatch_tool_call,
-                    args=(req_id, params),
-                    daemon=True,
-                ).start()
+                self._executor.submit(self._dispatch_tool_call, req_id, params)
             else:
                 self._dispatch_tool_call(req_id, params)
             return
 
         if req_id is not None:
             self.send_error(req_id, -32601, f"Method not found: {method}")
+
+    def _dispatch_resource_read(self, req_id: Any, params: dict[str, Any]) -> None:
+        uri = params.get("uri", "")
+        spec = self.registry.get_resource(uri)
+        if spec is None:
+            self.send_error(req_id, -32602, f"Unknown resource URI: {uri}")
+            return
+        try:
+            ctx = ToolContext(
+                config=self.config,
+                guard=self.guard,
+                runner=self.runner,
+                services=self.services,
+                jobs=self.jobs,
+                req_id=req_id,
+                on_reload=self.hot_reload,
+                client_name=str(self.client_info.get("name") or ""),
+                meta=params.get("_meta") if isinstance(params.get("_meta"), dict) else {},
+            )
+            payload = spec.handler(ctx)
+            self.send_result(
+                req_id,
+                {
+                    "contents": [
+                        {
+                            "uri": spec.uri,
+                            "mimeType": spec.mime_type,
+                            "text": json.dumps(payload, indent=2, ensure_ascii=False),
+                        }
+                    ]
+                },
+            )
+        except Exception as exc:
+            log_server_event(
+                f"Resource '{uri}' (req_id={req_id}) raised {type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+                self._server_log_path(),
+            )
+            self.send_error(req_id, -32000, f"Resource read failed: {exc}")
 
     def _dispatch_tool_call(self, req_id: Any, params: dict[str, Any]) -> None:
         name = params.get("name", "")
@@ -442,6 +450,7 @@ class MCPServer:
         self.runner.cancel_all()
         self.services.stop_all()
         self.jobs.cancel_all()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def serve_forever(self) -> None:
         log_path = self._server_log_path()

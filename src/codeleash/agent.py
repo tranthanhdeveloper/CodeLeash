@@ -81,7 +81,7 @@ def _call_agent_json(
     if not token:
         raise RuntimeError(f"Agent token not found at {config.agent_token_path}")
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {token}", "Connection": "close"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
@@ -214,11 +214,15 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
 
         def _send_json(self, status: int, data: dict[str, Any]) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
@@ -381,6 +385,7 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
     class _HardenedThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
+        request_queue_size = 64
 
     server = _HardenedThreadingHTTPServer((config.agent_host, config.agent_port), Handler)
     server.agent_state = state  # type: ignore[attr-defined]

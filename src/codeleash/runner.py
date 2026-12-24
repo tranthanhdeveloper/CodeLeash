@@ -106,14 +106,13 @@ class CommandRunner:
         with self._agent_health_lock:
             if self._agent_health_ok is not None and (now - self._agent_health_ts) < _AGENT_HEALTH_TTL_SEC:
                 return self._agent_health_ok
-        from .agent import check_agent_health
+            from .agent import check_agent_health
 
-        health = check_agent_health(self.config, timeout_sec=0.5)
-        ok = bool(health.get("reachable") and health.get("ok"))
-        with self._agent_health_lock:
+            health = check_agent_health(self.config, timeout_sec=0.5)
+            ok = bool(health.get("reachable") and health.get("ok"))
             self._agent_health_ok = ok
             self._agent_health_ts = time.monotonic()
-        return ok
+            return ok
 
     def cancel(self, req_id: str | int) -> bool:
         with self._active_lock:
