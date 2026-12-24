@@ -33,6 +33,7 @@ MAX_CONCURRENT_SERVICES = 5
 
 IGNORED_DIRS = frozenset({
     ".git",
+    ".worktrees",
     "node_modules",
     ".next",
     ".nuxt",

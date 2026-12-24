@@ -16,6 +16,7 @@ DEFAULT_GATE_DIR = Path.home() / ".local" / "state" / "codeleash" / "quality_gat
 
 
 _IGNORED_UNTRACKED_PARTS = frozenset({
+    ".worktrees",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -90,7 +91,7 @@ def compute_workspace_fingerprint(project_dir: str, runner: CommandRunner | None
     # Non-git fallback: hash top-level & nested source mtimes/sizes
     count = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", ".build"})
+        dirnames[:] = sorted(d for d in dirnames if d not in {".git", ".worktrees", "node_modules", "__pycache__", ".venv", "venv", "dist", ".build"})
         for fn in sorted(filenames):
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root)

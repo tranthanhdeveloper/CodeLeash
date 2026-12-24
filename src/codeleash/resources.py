@@ -10,6 +10,7 @@ from .registry import Registry, ToolContext
 from .tools.docker import _handle_docker_ps
 from .tools.github import _handle_github_pr_list
 from .tools.workspace import detect_project_stacks
+from .tools.worktree import _handle_git_worktree_list
 from .tools.xcode import _list_simulators
 
 
@@ -76,7 +77,7 @@ def _res_lessons_active(ctx: ToolContext) -> dict[str, Any]:
 def _res_github_prs_open(ctx: ToolContext) -> dict[str, Any]:
     repos: list[dict[str, Any]] = []
     for root in ctx.guard.roots()[:5]:
-        if not os.path.isdir(os.path.join(root, ".git")):
+        if not os.path.exists(os.path.join(root, ".git")):
             continue
         res = _handle_github_pr_list({"project_dir": root, "state": "open", "limit": 10}, ctx)
         repos.append(
@@ -85,6 +86,24 @@ def _res_github_prs_open(ctx: ToolContext) -> dict[str, Any]:
                 "ok": bool(res.get("ok")),
                 "count": res.get("count", 0),
                 "pull_requests": res.get("pull_requests", []),
+                "error": res.get("error"),
+            }
+        )
+    return {"repos": repos}
+
+
+def _res_git_worktrees(ctx: ToolContext) -> dict[str, Any]:
+    repos: list[dict[str, Any]] = []
+    for root in ctx.guard.roots()[:5]:
+        if not os.path.exists(os.path.join(root, ".git")):
+            continue
+        res = _handle_git_worktree_list({"project_dir": root, "include_status": True}, ctx)
+        repos.append(
+            {
+                "project_dir": root,
+                "ok": bool(res.get("ok")),
+                "count": res.get("count", 0),
+                "worktrees": res.get("worktrees", []),
                 "error": res.get("error"),
             }
         )
@@ -199,4 +218,10 @@ def register_all_resources(registry: Registry) -> None:
         name="CodeLeash Agentic Workflow Playbook",
         description="Self-loading workflow rules, DAG/Stop-Gate guidelines, and anti-sandbox guardrails for any MCP client.",
         handler=_res_workflow_playbook,
+    )
+    registry.register_resource(
+        uri="git://worktrees",
+        name="Git Worktrees",
+        description="Live snapshot of Git worktrees, branches, dirty status, and parallel slots across approved repositories.",
+        handler=_res_git_worktrees,
     )

@@ -577,7 +577,7 @@ def _handle_grep_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             cmd.append("-F")
         if file_glob:
             cmd.extend(["--glob", str(file_glob)])
-        for ig in ("node_modules", ".git", ".build", "DerivedData", "dist", ".next"):
+        for ig in ("node_modules", ".git", ".worktrees", ".build", "DerivedData", "dist", ".next"):
             cmd.extend(["--glob", f"!{ig}/**"])
         if not ctx.config.allow_dotenv_read:
             for sensitive_glob in ("!.env*", "!*.pem", "!*.key", "!*.p12", "!*.pfx", "!secrets.*"):

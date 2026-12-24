@@ -41,7 +41,7 @@ def _prompt_codeleash_workflow(args: dict[str, Any]) -> list[dict[str, Any]]:
         "- Inspect: `list_allowed_roots`, `project_overview`, `find_files`, `grep_code`, `get_file_outline`, `read_file`, `get_symbol_impact`, `git_inspect`\n"
         "- Plan & Track: `plan_validate`, `workflow_start(mode='dag')`, `workflow_advance`, `conversation_upsert`, `task_upsert`, `conversation_list`\n"
         "- Edit & Verify: `apply_patch`, `apply_batch_patch`, `check_compliance`, `run_verify`, `job_start(initial_wait_sec<=10)`, `job_status(wait_sec<=12)`\n"
-        "- Git & GitHub: `git_commit`, `git_push`, `git_mv`, `github_pr_list`, `github_pr_create`, `github_ci_status`, `github_pr_merge`"
+        "- Git & GitHub: `git_worktree_list`, `git_worktree_create`, `git_worktree_remove`, `git_worktree_prune`, `git_commit`, `git_push`, `git_mv`, `github_pr_list`, `github_pr_create`, `github_ci_status`, `github_pr_merge`"
     )
     return [{"role": "user", "content": {"type": "text", "text": text}}]
 
