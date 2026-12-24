@@ -31,6 +31,7 @@ _ORDERED_CORE_MODULES = (
     "codeleash",
     "codeleash.lexer",
     "codeleash.config",
+    "codeleash.gc",
     "codeleash.failure_parser",
     "codeleash.quality_gate",
     "codeleash.lessons",
@@ -96,6 +97,12 @@ def reload_code_modules(pkg_dir: Path | None = None) -> tuple[list[str], Registr
     reloaded: list[str] = []
 
     ordered_targets: list[str] = list(_ORDERED_CORE_MODULES)
+    for path in sorted(root.glob("*.py")):
+        if path.name == "__init__.py" or path.name.startswith("_"):
+            continue
+        mod_name = f"codeleash.{path.stem}"
+        if mod_name not in ordered_targets and mod_name not in _STATEFUL_SKIP_MODULES:
+            ordered_targets.append(mod_name)
     ordered_targets.extend(_discover_tool_submodules(root))
     ordered_targets.append("codeleash.tools")
 
