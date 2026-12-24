@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from ..gc import run_state_gc
 from ..indexer import CodeIndexer
 from ..lessons import LessonStore
 from ..policy import get_scoped_rules_for_file, load_policy
@@ -230,6 +231,158 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         user_override=user_override,
         gate_status=gate_status,
     )
+
+
+def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    if not cid:
+        raise ValueError("Missing required parameter: conversation_id (and no _meta.conversationId present).")
+    target_status = str(args.get("status") or "completed").strip().lower()
+    if target_status not in {"completed", "archived"}:
+        raise ValueError("status must be 'completed' or 'archived'.")
+    summary = args.get("summary")
+    stop_processes = bool(args.get("stop_processes", True))
+    remove_worktree = bool(args.get("remove_worktree", False))
+    delete_branch = bool(args.get("delete_branch", False))
+    force_worktree = bool(args.get("force_worktree", False))
+    run_gc = bool(args.get("run_gc", True))
+    dry_run = bool(args.get("dry_run", False))
+
+    store = _store(ctx)
+    existing = store.get_conversation(conversation_id=cid)
+    if not existing.get("ok") or not existing.get("conversation"):
+        raise ValueError(f"Conversation '{cid}' not found.")
+
+    conv = existing["conversation"]
+    conv_project_dir = str(conv["project_dir"])
+    meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+    linked_worktree = str(meta.get("worktree_path") or "").strip()
+    if not linked_worktree and f"{os.sep}.worktrees{os.sep}" in conv_project_dir:
+        linked_worktree = conv_project_dir
+    if linked_worktree and not os.path.exists(linked_worktree):
+        linked_worktree = ""
+
+    services_mgr = getattr(ctx, "services", None)
+    jobs_mgr = getattr(ctx, "jobs", None)
+    active_services = (
+        services_mgr.find_matching(
+            cwd_prefix=linked_worktree or None,
+            conversation_id=cid,
+            running_only=True,
+        )
+        if services_mgr is not None and hasattr(services_mgr, "find_matching")
+        else []
+    )
+    active_jobs = (
+        jobs_mgr.find_matching(
+            cwd_prefix=linked_worktree or None,
+            conversation_id=cid,
+            running_only=True,
+        )
+        if jobs_mgr is not None and hasattr(jobs_mgr, "find_matching")
+        else []
+    )
+
+    from .worktree import _handle_git_worktree_remove
+
+    worktree_result: dict[str, Any] | None = None
+    if dry_run:
+        if remove_worktree and linked_worktree:
+            worktree_result = _handle_git_worktree_remove(
+                {
+                    "project_dir": linked_worktree,
+                    "target": linked_worktree,
+                    "delete_branch": delete_branch,
+                    "force": force_worktree,
+                    "stop_processes": stop_processes,
+                    "dry_run": True,
+                },
+                ctx,
+            )
+        gc_preview = (
+            run_state_gc(
+                ctx.config.audit_log_path.parent,
+                active_job_ids=jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else (),
+                dry_run=True,
+            )
+            if run_gc
+            else None
+        )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "conversation_id": cid,
+            "target_status": target_status,
+            "linked_worktree": linked_worktree or None,
+            "active_services": active_services,
+            "active_jobs": active_jobs,
+            "worktree_preview": worktree_result,
+            "gc_preview": gc_preview,
+        }
+
+    stopped_services: list[dict[str, Any]] = []
+    cancelled_jobs: list[dict[str, Any]] = []
+    if stop_processes:
+        if services_mgr is not None and hasattr(services_mgr, "stop_matching"):
+            stopped_services = services_mgr.stop_matching(cwd_prefix=linked_worktree or None, conversation_id=cid)
+        if jobs_mgr is not None and hasattr(jobs_mgr, "cancel_matching"):
+            cancelled_jobs = jobs_mgr.cancel_matching(cwd_prefix=linked_worktree or None, conversation_id=cid)
+
+    if remove_worktree and linked_worktree:
+        worktree_result = _handle_git_worktree_remove(
+            {
+                "project_dir": linked_worktree,
+                "target": linked_worktree,
+                "delete_branch": delete_branch,
+                "force": force_worktree,
+                "stop_processes": stop_processes,
+                "dry_run": False,
+            },
+            ctx,
+        )
+        if not worktree_result.get("ok"):
+            return {
+                "ok": False,
+                "blocked": bool(worktree_result.get("blocked", True)),
+                "conversation_id": cid,
+                "linked_worktree": linked_worktree,
+                "stopped_services": stopped_services,
+                "cancelled_jobs": cancelled_jobs,
+                "worktree_result": worktree_result,
+                "error": (
+                    f"Conversation '{cid}' was NOT closed because removing worktree '{linked_worktree}' was blocked: "
+                    f"{worktree_result.get('error', 'unknown error')}"
+                ),
+            }
+
+    updated = store.upsert_conversation(
+        project_dir=conv_project_dir,
+        conversation_id=cid,
+        summary=summary if summary is not None else None,
+        status=target_status,
+        metadata={"closed_cleanly": True, "worktree_removed": bool(worktree_result and worktree_result.get("ok"))}
+        if linked_worktree
+        else {"closed_cleanly": True},
+    )
+
+    gc_result = (
+        run_state_gc(
+            ctx.config.audit_log_path.parent,
+            active_job_ids=jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else (),
+            dry_run=False,
+        )
+        if run_gc
+        else None
+    )
+
+    return {
+        "ok": True,
+        "conversation": updated.get("conversation"),
+        "stopped_services": stopped_services,
+        "cancelled_jobs": cancelled_jobs,
+        "worktree_result": worktree_result,
+        "gc_result": gc_result,
+    }
 
 
 def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -589,6 +742,30 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_conversation_get,
+    )
+    registry.register_tool(
+        name="conversation_close",
+        description=(
+            "Cleanly close or archive a conversation with deterministic resource teardown: stops bound dev services "
+            "and background jobs, optionally removes its linked Git worktree (fail-closed if dirty/locked), cleans its "
+            "SQLite index, and runs state GC on expired checkpoints/job logs. Supports dry_run=true to preview."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string", "description": "Conversation ID (falls back to _meta.conversationId when omitted)."},
+                "status": {"type": "string", "enum": ["completed", "archived"], "default": "completed"},
+                "summary": {"type": "string", "description": "Optional final handoff summary."},
+                "stop_processes": {"type": "boolean", "default": True, "description": "Stop running services and cancel active jobs bound to this conversation or its worktree."},
+                "remove_worktree": {"type": "boolean", "default": False, "description": "Safely remove the conversation's linked managed Git worktree (fail-closed if dirty/locked)."},
+                "delete_branch": {"type": "boolean", "default": False, "description": "When remove_worktree=true, also delete the merged branch with safe `git branch -d`."},
+                "force_worktree": {"type": "boolean", "default": False, "description": "Force worktree removal even if dirty (default: false)."},
+                "run_gc": {"type": "boolean", "default": True, "description": "Run state GC for expired checkpoints, job logs, and orphan SQLite indexes."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview all teardown actions without mutating anything."},
+            },
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_conversation_close,
     )
     registry.register_tool(
         name="task_upsert",

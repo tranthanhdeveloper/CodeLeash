@@ -24,6 +24,14 @@ from ..config import (
     redact_secrets,
 )
 from ..failure_parser import parse_test_failures
+from ..gc import (
+    DEFAULT_CHECKPOINT_TTL_DAYS,
+    DEFAULT_INDEX_TTL_DAYS,
+    DEFAULT_JOB_TTL_DAYS,
+    DEFAULT_MAX_CHECKPOINTS_PER_PROJECT,
+    DEFAULT_MAX_JOB_FILES,
+    run_state_gc,
+)
 from ..lessons import LessonStore
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
@@ -719,6 +727,27 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     return res
 
 
+def _handle_workspace_gc(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    dry_run = bool(args.get("dry_run", True))
+    checkpoint_ttl_days = float(args.get("checkpoint_ttl_days", DEFAULT_CHECKPOINT_TTL_DAYS))
+    max_checkpoints_per_project = int(args.get("max_checkpoints_per_project", DEFAULT_MAX_CHECKPOINTS_PER_PROJECT))
+    job_ttl_days = float(args.get("job_ttl_days", DEFAULT_JOB_TTL_DAYS))
+    max_job_files = int(args.get("max_job_files", DEFAULT_MAX_JOB_FILES))
+    index_ttl_days = float(args.get("index_ttl_days", DEFAULT_INDEX_TTL_DAYS))
+    jobs_mgr = getattr(ctx, "jobs", None)
+    active_ids = jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else ()
+    return run_state_gc(
+        ctx.config.audit_log_path.parent,
+        active_job_ids=active_ids,
+        checkpoint_ttl_days=checkpoint_ttl_days,
+        max_checkpoints_per_project=max_checkpoints_per_project,
+        job_ttl_days=job_ttl_days,
+        max_job_files=max_job_files,
+        index_ttl_days=index_ttl_days,
+        dry_run=dry_run,
+    )
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="list_allowed_roots",
@@ -851,4 +880,24 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_run_verify,
+    )
+    registry.register_tool(
+        name="workspace_gc",
+        description=(
+            "Inspect or reclaim disk space in CodeLeash's state directory (expired/excess edit checkpoints, "
+            "completed job logs/metadata, and orphaned SQLite indexes from deleted worktrees). Defaults to dry_run=true."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": True, "description": "Preview files to be reclaimed without deleting (default: true)."},
+                "checkpoint_ttl_days": {"type": "number", "default": DEFAULT_CHECKPOINT_TTL_DAYS},
+                "max_checkpoints_per_project": {"type": "integer", "default": DEFAULT_MAX_CHECKPOINTS_PER_PROJECT},
+                "job_ttl_days": {"type": "number", "default": DEFAULT_JOB_TTL_DAYS},
+                "max_job_files": {"type": "integer", "default": DEFAULT_MAX_JOB_FILES},
+                "index_ttl_days": {"type": "number", "default": DEFAULT_INDEX_TTL_DAYS},
+            },
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_workspace_gc,
     )

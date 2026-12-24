@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import is_blocked_sensitive_path, redact_secrets, truncate_output
+from ..gc import prune_checkpoints, should_run_lazy_gc
 from ..indexer import CodeIndexer
 from ..lessons import check_test_regression_integrity
 from ..policy import evaluate_file_compliance, load_policy
@@ -133,6 +134,12 @@ def _save_checkpoint(
         "existed": existed,
     }
     (cp_root / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    state_dir = ctx.config.audit_log_path.parent
+    if should_run_lazy_gc(f"checkpoints:{state_dir}", min_interval_sec=300.0):
+        try:
+            prune_checkpoints(state_dir)
+        except Exception:
+            pass
     return cp_id
 
 
@@ -392,6 +399,12 @@ def _save_batch_checkpoint(
         "files": saved_files,
     }
     (cp_root / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    state_dir = ctx.config.audit_log_path.parent
+    if should_run_lazy_gc(f"checkpoints:{state_dir}", min_interval_sec=300.0):
+        try:
+            prune_checkpoints(state_dir)
+        except Exception:
+            pass
     return cp_id
 
 

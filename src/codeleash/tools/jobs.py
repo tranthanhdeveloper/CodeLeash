@@ -97,6 +97,9 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     cmd = _validate_job_command(binary, cmd_args, project_dir, ctx)
     use_xcode = binary in {"xcodebuild", "swift"}
+    from .workflow import _resolve_conversation_id
+
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
 
     res = _jobs_for(ctx).start(
         name=name,
@@ -106,6 +109,7 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         use_xcode_env=use_xcode,
         initial_wait_sec=initial_wait_sec,
         tail_lines=tail_lines,
+        conversation_id=conversation_id,
     )
     ctx.runner.write_audit(
         {
@@ -373,6 +377,7 @@ def register(registry: Registry) -> None:
                     ),
                 },
                 "tail_lines": {"type": "integer", "default": 60},
+                "conversation_id": {"type": "string", "description": "Optional conversation/session ID to bind this job for safe teardown (auto-inherited from _meta when omitted)."},
             },
             "required": ["project_dir", "binary"],
         },

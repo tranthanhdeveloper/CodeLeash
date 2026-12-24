@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from ..config import MAX_READ_FILE_BYTES, redact_secrets, truncate_output
+from ..gc import delete_project_index
 from ..registry import Registry, ToolContext
-from ..workflow import build_next_action
+from ..workflow import WorkflowStore, build_next_action
 from .editor import _validate_git_ref_name
 
 WORKTREES_DIRNAME = ".worktrees"
@@ -362,6 +363,26 @@ def _handle_git_worktree_create(args: dict[str, Any], ctx: ToolContext) -> dict[
     listed = _handle_git_worktree_list({"project_dir": main_root, "include_status": False}, ctx)
     matched = next((w for w in listed.get("worktrees", []) if w.get("path") == real_wt), {})
 
+    # Best-effort binding of worktree_path to an existing conversation when conversation_id is provided or in _meta
+    bound_conversation_id: str | None = None
+    from .workflow import _resolve_conversation_id
+
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    if cid:
+        try:
+            store = WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
+            existing = store.get_conversation(conversation_id=cid)
+            if existing.get("ok") and existing.get("conversation"):
+                conv_proj = str(existing["conversation"]["project_dir"])
+                store.upsert_conversation(
+                    project_dir=conv_proj,
+                    conversation_id=cid,
+                    metadata={"worktree_path": real_wt, "worktree_name": name, "worktree_branch": matched.get("branch") or branch},
+                )
+                bound_conversation_id = cid
+        except Exception:
+            pass
+
     return {
         "ok": True,
         "main_worktree": main_root,
@@ -373,6 +394,7 @@ def _handle_git_worktree_create(args: dict[str, Any], ctx: ToolContext) -> dict[
         "suggested_compose_project": matched.get("suggested_compose_project"),
         "local_exclude_updated": added_exclude,
         "copied_files": copied_files,
+        "bound_conversation_id": bound_conversation_id,
         "stdout": stdout,
         "stderr": stderr,
         "next_action": build_next_action(
@@ -412,6 +434,7 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
     delete_branch = bool(args.get("delete_branch", False))
     force = bool(args.get("force", False))
     force_delete_branch = bool(args.get("force_delete_branch", False))
+    stop_processes = bool(args.get("stop_processes", False))
     dry_run = bool(args.get("dry_run", False))
 
     main_root, common_dir = _resolve_repo_roots(project_dir, ctx)
@@ -460,6 +483,35 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
     is_dirty, dirty_lines = _is_worktree_dirty(wt_path, ctx)
     unmerged_commits = _count_unmerged_commits(main_root, branch, ctx)
 
+    # Active Process Guard: check for running managed services or background jobs inside this worktree
+    services_mgr = getattr(ctx, "services", None)
+    jobs_mgr = getattr(ctx, "jobs", None)
+    active_services = (
+        services_mgr.find_matching(cwd_prefix=wt_path, running_only=True)
+        if services_mgr is not None and hasattr(services_mgr, "find_matching")
+        else []
+    )
+    active_jobs = (
+        jobs_mgr.find_matching(cwd_prefix=wt_path, running_only=True)
+        if jobs_mgr is not None and hasattr(jobs_mgr, "find_matching")
+        else []
+    )
+
+    if (active_services or active_jobs) and not stop_processes and not force and not dry_run:
+        return {
+            "ok": False,
+            "blocked": True,
+            "worktree_path": wt_path,
+            "branch": branch,
+            "active_services": active_services,
+            "active_jobs": active_jobs,
+            "error": (
+                f"Refusing to remove worktree '{wt_path}' while {len(active_services)} service(s) "
+                f"and {len(active_jobs)} job(s) are still running in it. "
+                "Stop them first or pass stop_processes=true."
+            ),
+        }
+
     if is_dirty and not force:
         return {
             "ok": False,
@@ -469,6 +521,8 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
             "is_dirty": True,
             "dirty_sample": dirty_lines,
             "unmerged_commits": unmerged_commits,
+            "active_services": active_services,
+            "active_jobs": active_jobs,
             "error": (
                 f"Refusing to remove dirty worktree '{wt_path}' ({len(dirty_lines)} uncommitted/untracked item(s)). "
                 "Commit/stash changes first or pass force=true explicitly."
@@ -495,9 +549,20 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
             "branch": branch,
             "is_dirty": is_dirty,
             "unmerged_commits": unmerged_commits,
+            "active_services": active_services,
+            "active_jobs": active_jobs,
+            "will_stop_processes": bool((stop_processes or force) and (active_services or active_jobs)),
             "delete_branch": delete_branch,
             "commands": [c for c in (rm_cmd, branch_cmd) if c],
         }
+
+    stopped_services: list[dict[str, Any]] = []
+    cancelled_jobs: list[dict[str, Any]] = []
+    if stop_processes or force:
+        if active_services and services_mgr is not None and hasattr(services_mgr, "stop_matching"):
+            stopped_services = services_mgr.stop_matching(cwd_prefix=wt_path)
+        if active_jobs and jobs_mgr is not None and hasattr(jobs_mgr, "cancel_matching"):
+            cancelled_jobs = jobs_mgr.cancel_matching(cwd_prefix=wt_path)
 
     with ctx.runner.get_dir_lock(common_dir):
         res = ctx.runner.run(rm_cmd, cwd=main_root, timeout_sec=60, req_id=ctx.req_id, serialize_dir=True)
@@ -511,6 +576,8 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
                 "exit_code": res.get("exit_code"),
                 "stdout": stdout,
                 "stderr": stderr,
+                "stopped_services": stopped_services,
+                "cancelled_jobs": cancelled_jobs,
                 "error": stderr or res.get("error") or "git worktree remove failed.",
             }
 
@@ -523,6 +590,9 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
             else:
                 branch_error = redact_secrets((br_res.get("stderr") or br_res.get("error") or "").strip())
 
+    # Reclaim orphaned SQLite code index for the removed worktree
+    index_cleanup = delete_project_index(ctx.config.audit_log_path.parent, wt_path)
+
     return {
         "ok": True,
         "main_worktree": main_root,
@@ -531,6 +601,9 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
         "unmerged_commits": unmerged_commits,
         "branch_deleted": branch_deleted,
         "branch_delete_error": branch_error,
+        "stopped_services": stopped_services,
+        "cancelled_jobs": cancelled_jobs,
+        "index_cleanup": index_cleanup,
         "stdout": stdout,
         "stderr": stderr,
     }
@@ -610,6 +683,10 @@ def register(registry: Registry) -> None:
                     "default": True,
                     "description": "Copy matching gitignored files listed in `.worktreeinclude` into the new worktree (default: true).",
                 },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional conversation ID to link this worktree to for safe teardown via conversation_close.",
+                },
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview without creating the worktree."},
             },
             "required": ["project_dir", "name"],
@@ -642,6 +719,11 @@ def register(registry: Registry) -> None:
                     "type": "boolean",
                     "default": False,
                     "description": "Use `git branch -D` when delete_branch=true to delete unmerged branches (default: false).",
+                },
+                "stop_processes": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Automatically stop any running managed services and cancel background jobs inside this worktree before removal (default: false, fail-closed).",
                 },
                 "dry_run": {
                     "type": "boolean",

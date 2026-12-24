@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import ServerConfig, build_macos_path, redact_secrets
+from .gc import path_matches_prefix, prune_jobs, should_run_lazy_gc
 from .runner import kill_process_group
 
 JOB_LOG_RING_SIZE = 500
@@ -79,6 +80,7 @@ class BackgroundJob:
     log_path: Path
     proc: subprocess.Popen[str] | None = None
     execution_backend: str = "local"  # "local" | "launch_agent"
+    conversation_id: str = ""
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     status: str = "running"  # "running" | "done" | "timed_out" | "cancelled"
@@ -117,6 +119,7 @@ class BackgroundJob:
                 "timeout_sec": self.timeout_sec,
                 "log_path": str(self.log_path),
                 "execution_backend": self.execution_backend,
+                "conversation_id": self.conversation_id or None,
                 "pid": self.proc.pid if self.proc is not None else None,
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
@@ -153,6 +156,8 @@ class BackgroundJob:
             "error_highlights": hl,
             "tail_logs": tail_items,
         }
+        if self.conversation_id:
+            out["conversation_id"] = self.conversation_id
         if hint:
             out["hint"] = hint
         return out
@@ -241,9 +246,16 @@ class JobManager:
         use_xcode_env: bool = False,
         initial_wait_sec: int = 5,
         tail_lines: int = 60,
+        conversation_id: str = "",
     ) -> dict[str, Any]:
         eff_timeout = max(10, min(int(timeout_sec), MAX_JOB_TIMEOUT_SEC))
         eff_wait = max(0, min(int(initial_wait_sec), MAX_INITIAL_WAIT_SEC))
+        clean_cid = (conversation_id or "").strip()[:128]
+        if should_run_lazy_gc(f"jobs:{self._jobs_dir}", min_interval_sec=600.0):
+            try:
+                prune_jobs(self.config.audit_log_path.parent, active_job_ids=self.active_job_ids())
+            except Exception:
+                pass
 
         if self._should_use_agent(cmd):
             from .agent import call_agent_job_start
@@ -273,6 +285,7 @@ class JobManager:
                         "timeout_sec": eff_timeout,
                         "log_path": agent_res.get("log_path", ""),
                         "execution_backend": "launch_agent",
+                        "conversation_id": clean_cid or None,
                         "pid": agent_res.get("pid"),
                         "started_at": time.time(),
                         "finished_at": None if agent_res.get("status") == "running" else time.time(),
@@ -334,6 +347,7 @@ class JobManager:
             log_path=log_path,
             proc=proc,
             execution_backend=self.default_backend,
+            conversation_id=clean_cid,
         )
         with self._lock:
             self._jobs[job_id] = job
@@ -730,6 +744,88 @@ class JobManager:
 
         ordered = sorted(merged.values(), key=lambda pair: pair[0], reverse=True)
         return [item for _, item in ordered[:30]]
+
+    def active_job_ids(self) -> set[str]:
+        with self._lock:
+            return {j.job_id for j in self._jobs.values() if j.status == "running"}
+
+    def find_matching(
+        self,
+        *,
+        cwd_prefix: str | None = None,
+        conversation_id: str | None = None,
+        running_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        clean_cid = (conversation_id or "").strip()
+        if not cwd_prefix and not clean_cid:
+            return []
+        matched: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            local_jobs = list(self._jobs.values())
+        for j in local_jobs:
+            if running_only and j.status != "running":
+                continue
+            by_cwd = bool(cwd_prefix and path_matches_prefix(j.cwd, cwd_prefix))
+            by_cid = bool(clean_cid and j.conversation_id == clean_cid)
+            if by_cwd or by_cid:
+                matched[j.job_id] = {
+                    "job_id": j.job_id,
+                    "name": j.name,
+                    "status": j.status,
+                    "cwd": j.cwd,
+                    "conversation_id": j.conversation_id or None,
+                    "execution_backend": j.execution_backend,
+                }
+        # Also inspect persisted/LaunchAgent running jobs not in current memory
+        try:
+            for mp in self._jobs_dir.glob("job_*.json"):
+                if mp.stem in matched:
+                    continue
+                try:
+                    meta = json.loads(mp.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                st = str(meta.get("status") or "")
+                if running_only and st != "running":
+                    continue
+                # Verify local PID isn't already dead before reporting as active
+                if meta.get("execution_backend", "local") == "local":
+                    pid = meta.get("pid")
+                    if not (isinstance(pid, int) and _is_pid_alive(pid)):
+                        continue
+                mcwd = str(meta.get("cwd") or "")
+                mcid = str(meta.get("conversation_id") or "")
+                by_cwd = bool(cwd_prefix and path_matches_prefix(mcwd, cwd_prefix))
+                by_cid = bool(clean_cid and mcid == clean_cid)
+                if by_cwd or by_cid:
+                    matched[mp.stem] = {
+                        "job_id": mp.stem,
+                        "name": meta.get("name", ""),
+                        "status": st,
+                        "cwd": mcwd,
+                        "conversation_id": mcid or None,
+                        "execution_backend": meta.get("execution_backend", "local"),
+                    }
+        except OSError:
+            pass
+        return list(matched.values())
+
+    def cancel_matching(
+        self,
+        *,
+        cwd_prefix: str | None = None,
+        conversation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        targets = self.find_matching(cwd_prefix=cwd_prefix, conversation_id=conversation_id, running_only=True)
+        cancelled: list[dict[str, Any]] = []
+        for item in targets:
+            try:
+                cancelled.append(self.cancel(str(item["job_id"])))
+            except Exception:
+                pass
+        return cancelled
 
     def cancel_all(self) -> None:
         with self._lock:

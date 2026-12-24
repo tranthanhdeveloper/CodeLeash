@@ -6,6 +6,7 @@ from typing import Any
 
 from ..registry import Registry, ToolContext
 from .node import build_script_cmd, detect_package_manager, read_package_json
+from .workflow import _resolve_conversation_id
 
 ALLOWED_SERVICE_BINARIES = frozenset({"npm", "pnpm", "yarn", "bun", "npx", "node", "docker", "python3"})
 
@@ -42,12 +43,14 @@ def _handle_service_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         safe_args = ctx.guard.validate_args(raw_cmd[1:], project_dir)
         cmd = [raw_cmd[0], *safe_args]
 
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
     info = ctx.services.start(
         name=name,
         cmd=cmd,
         cwd=project_dir,
         health_url=health_url,
         wait_ready_sec=wait_ready_sec,
+        conversation_id=conversation_id,
     )
     ctx.runner.write_audit({"event": "service_start", "service_id": info["service_id"], "cmd": cmd, "cwd": project_dir})
     return {"ok": True, **info}
@@ -86,6 +89,7 @@ def register(registry: Registry) -> None:
                 "command": {"type": "array", "items": {"type": "string"}, "description": "Alternative allowlisted argv command."},
                 "health_url": {"type": "string", "description": "Optional localhost URL to poll until ready, e.g. http://127.0.0.1:3000/api/health."},
                 "wait_ready_sec": {"type": "integer", "default": 3},
+                "conversation_id": {"type": "string", "description": "Optional conversation/session ID to bind this service for safe teardown (auto-inherited from _meta when omitted)."},
             },
             "required": ["project_dir"],
         },

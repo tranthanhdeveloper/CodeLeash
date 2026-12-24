@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import ServerConfig, build_macos_path, redact_secrets
+from .gc import path_matches_prefix
 from .runner import kill_process_group
 
 LOG_RING_SIZE = 500
@@ -31,6 +32,7 @@ class ManagedService:
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=LOG_RING_SIZE))
     lock: threading.Lock = field(default_factory=threading.Lock)
     health_url: str | None = None
+    conversation_id: str = ""
 
     def is_running(self) -> bool:
         return self.proc.poll() is None
@@ -56,6 +58,7 @@ class ManagedService:
             "cwd": self.cwd,
             "command": self.cmd,
             "health_url": self.health_url,
+            "conversation_id": self.conversation_id or None,
             "log_lines_buffered": len(self.logs),
         }
 
@@ -79,6 +82,7 @@ class ServiceManager:
         extra_env: dict[str, str] | None = None,
         health_url: str | None = None,
         wait_ready_sec: int = 0,
+        conversation_id: str = "",
     ) -> dict[str, Any]:
         if health_url and not health_url.startswith(LOCALHOST_PREFIXES):
             raise ValueError(
@@ -120,6 +124,7 @@ class ServiceManager:
                 cwd=cwd,
                 proc=proc,
                 health_url=health_url,
+                conversation_id=(conversation_id or "").strip()[:128],
             )
             self._services[sid] = svc
 
@@ -175,6 +180,43 @@ class ServiceManager:
         for svc in services:
             if svc.is_running():
                 kill_process_group(svc.proc)
+
+    def find_matching(
+        self,
+        *,
+        cwd_prefix: str | None = None,
+        conversation_id: str | None = None,
+        running_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        clean_cid = (conversation_id or "").strip()
+        if not cwd_prefix and not clean_cid:
+            return []
+        with self._lock:
+            services = list(self._services.values())
+        matched: list[dict[str, Any]] = []
+        for svc in services:
+            if running_only and not svc.is_running():
+                continue
+            by_cwd = bool(cwd_prefix and path_matches_prefix(svc.cwd, cwd_prefix))
+            by_cid = bool(clean_cid and svc.conversation_id == clean_cid)
+            if by_cwd or by_cid:
+                matched.append(svc.to_dict())
+        return matched
+
+    def stop_matching(
+        self,
+        *,
+        cwd_prefix: str | None = None,
+        conversation_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        targets = self.find_matching(cwd_prefix=cwd_prefix, conversation_id=conversation_id, running_only=True)
+        stopped: list[dict[str, Any]] = []
+        for item in targets:
+            try:
+                stopped.append(self.stop(str(item["service_id"])))
+            except Exception:
+                pass
+        return stopped
 
     def _get(self, service_id: str) -> ManagedService:
         with self._lock:

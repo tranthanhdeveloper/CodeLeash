@@ -905,6 +905,10 @@ class CodeIndexer:
             );
             CREATE INDEX IF NOT EXISTS idx_shingles_lang_hash ON shingles(language, hash);
             CREATE INDEX IF NOT EXISTS idx_shingles_path ON shingles(rel_path);
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         if _has_fts5():
@@ -929,6 +933,11 @@ class CodeIndexer:
         if db_key not in _SCHEMA_READY or not db_file.exists():
             conn.execute("PRAGMA journal_mode=WAL")
             self._init_schema(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('project_dir', ?)",
+                (os.path.realpath(project_dir),),
+            )
+            conn.commit()
             _SCHEMA_READY.add(db_key)
         return conn
 
