@@ -17,6 +17,8 @@ DEFAULT_MAX_CHECKPOINTS_PER_PROJECT = 50
 DEFAULT_JOB_TTL_DAYS = 7
 DEFAULT_MAX_JOB_FILES = 200
 DEFAULT_INDEX_TTL_DAYS = 30
+DEFAULT_TEMP_TTL_DAYS = 3
+DEFAULT_MAX_TEMP_FILES = 100
 
 _LAZY_GC_LOCK = threading.Lock()
 _LAST_LAZY_GC: dict[str, float] = {}
@@ -368,6 +370,64 @@ def prune_orphan_indexes(
     }
 
 
+def temp_screenshots_dir(state_dir: Path) -> Path:
+    """Return the managed temporary directory for Simulator screenshots."""
+    return state_dir / "tmp" / "screenshots"
+
+
+def prune_temp_files(
+    state_dir: Path,
+    *,
+    max_files: int = DEFAULT_MAX_TEMP_FILES,
+    ttl_days: float = DEFAULT_TEMP_TTL_DAYS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune expired or excess managed temporary files (e.g. Simulator screenshots) under `<state_dir>/tmp`."""
+    tmp_dir = state_dir / "tmp"
+    if not tmp_dir.exists() or tmp_dir.is_symlink():
+        return {"scanned": 0, "deleted": 0, "kept": 0, "freed_bytes": 0, "deleted_files": [], "dry_run": dry_run}
+
+    now = time.time()
+    ttl_sec = max(0.0, float(ttl_days)) * 86400.0
+    cap = max(0, int(max_files))
+    items: list[tuple[float, Path]] = []
+
+    for root, _dirs, files in os.walk(tmp_dir, followlinks=False):
+        for fname in files:
+            p = Path(root) / fname
+            items.append((_safe_mtime(p), p))
+
+    scanned = len(items)
+    items.sort(key=lambda t: t[0], reverse=True)
+    freed = 0
+    deleted_files: list[str] = []
+
+    for rank, (mtime, path) in enumerate(items, start=1):
+        expired = ttl_sec > 0 and (now - mtime) > ttl_sec
+        over_cap = cap > 0 and rank > cap
+        if not (expired or over_cap):
+            continue
+        freed += _dir_size_bytes(path)
+        rel = os.path.relpath(str(path), str(tmp_dir))
+        if dry_run:
+            deleted_files.append(rel)
+            continue
+        try:
+            path.unlink()
+            deleted_files.append(rel)
+        except OSError:
+            pass
+
+    return {
+        "scanned": scanned,
+        "deleted": len(deleted_files),
+        "kept": max(0, scanned - len(deleted_files)),
+        "freed_bytes": freed,
+        "deleted_files": deleted_files[:25],
+        "dry_run": dry_run,
+    }
+
+
 def run_state_gc(
     state_dir: Path,
     *,
@@ -377,9 +437,11 @@ def run_state_gc(
     job_ttl_days: float = DEFAULT_JOB_TTL_DAYS,
     max_job_files: int = DEFAULT_MAX_JOB_FILES,
     index_ttl_days: float = DEFAULT_INDEX_TTL_DAYS,
+    temp_ttl_days: float = DEFAULT_TEMP_TTL_DAYS,
+    max_temp_files: int = DEFAULT_MAX_TEMP_FILES,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic garbage collection across checkpoints, job logs, and orphan SQLite indexes."""
+    """Run deterministic garbage collection across checkpoints, job logs, orphan SQLite indexes, and temp files."""
     cp_res = prune_checkpoints(
         state_dir,
         max_per_project=max_checkpoints_per_project,
@@ -398,8 +460,25 @@ def run_state_gc(
         ttl_days=index_ttl_days,
         dry_run=dry_run,
     )
-    total_deleted = int(cp_res["deleted"]) + int(job_res["deleted"]) + int(job_res.get("orphan_logs_deleted", 0)) + int(idx_res["deleted"])
-    total_freed = int(cp_res["freed_bytes"]) + int(job_res["freed_bytes"]) + int(idx_res["freed_bytes"])
+    tmp_res = prune_temp_files(
+        state_dir,
+        max_files=max_temp_files,
+        ttl_days=temp_ttl_days,
+        dry_run=dry_run,
+    )
+    total_deleted = (
+        int(cp_res["deleted"])
+        + int(job_res["deleted"])
+        + int(job_res.get("orphan_logs_deleted", 0))
+        + int(idx_res["deleted"])
+        + int(tmp_res["deleted"])
+    )
+    total_freed = (
+        int(cp_res["freed_bytes"])
+        + int(job_res["freed_bytes"])
+        + int(idx_res["freed_bytes"])
+        + int(tmp_res["freed_bytes"])
+    )
     return {
         "ok": True,
         "dry_run": dry_run,
@@ -408,4 +487,5 @@ def run_state_gc(
         "checkpoints": cp_res,
         "jobs": job_res,
         "indexes": idx_res,
+        "temp_files": tmp_res,
     }

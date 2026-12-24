@@ -30,7 +30,10 @@ from ..gc import (
     DEFAULT_JOB_TTL_DAYS,
     DEFAULT_MAX_CHECKPOINTS_PER_PROJECT,
     DEFAULT_MAX_JOB_FILES,
+    DEFAULT_MAX_TEMP_FILES,
+    DEFAULT_TEMP_TTL_DAYS,
     run_state_gc,
+    temp_screenshots_dir,
 )
 from ..lessons import LessonStore
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
@@ -523,9 +526,41 @@ def _maybe_resize_image_with_sips(
     return raw_bytes, width, height, False
 
 
+def _resolve_managed_temp_image(raw_path: str, state_dir: Path) -> str | None:
+    """Allow read_image to inspect regular image files strictly inside `<state_dir>/tmp/screenshots/`."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return None
+    shots_dir = temp_screenshots_dir(state_dir)
+    if not shots_dir.exists() or shots_dir.is_symlink():
+        return None
+    real_shots = os.path.realpath(str(shots_dir))
+    cand_abs = os.path.abspath(os.path.expanduser(cleaned))
+    parent_real = os.path.realpath(os.path.dirname(cand_abs))
+    if parent_real != real_shots and not parent_real.startswith(real_shots + os.sep):
+        return None
+    if os.path.islink(cand_abs):
+        raise PermissionError(f"Refusing to read symlink inside managed screenshots directory: {raw_path}")
+    real_cand = os.path.realpath(cand_abs)
+    if not real_cand.startswith(real_shots + os.sep):
+        raise PermissionError(f"Image path escapes managed screenshots directory: {raw_path}")
+    if not os.path.isfile(real_cand):
+        raise FileNotFoundError(f"File not found: {raw_path}")
+    return real_cand
+
+
 def _handle_read_image(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    base_dir = ctx.guard.resolve_dir(args["project_dir"]) if args.get("project_dir") else None
-    file_path = ctx.guard.resolve_file(args.get("file_path", ""), base_dir=base_dir)
+    raw_file = str(args.get("file_path") or "")
+    managed_path = (
+        _resolve_managed_temp_image(raw_file, ctx.config.audit_log_path.parent)
+        if not args.get("project_dir")
+        else None
+    )
+    if managed_path is not None:
+        file_path = managed_path
+    else:
+        base_dir = ctx.guard.resolve_dir(args["project_dir"]) if args.get("project_dir") else None
+        file_path = ctx.guard.resolve_file(raw_file, base_dir=base_dir)
     ext = Path(file_path).suffix.lower()
     if ext not in _ALLOWED_IMAGE_MIMES:
         raise ValueError(
@@ -734,6 +769,8 @@ def _handle_workspace_gc(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
     job_ttl_days = float(args.get("job_ttl_days", DEFAULT_JOB_TTL_DAYS))
     max_job_files = int(args.get("max_job_files", DEFAULT_MAX_JOB_FILES))
     index_ttl_days = float(args.get("index_ttl_days", DEFAULT_INDEX_TTL_DAYS))
+    temp_ttl_days = float(args.get("temp_ttl_days", DEFAULT_TEMP_TTL_DAYS))
+    max_temp_files = int(args.get("max_temp_files", DEFAULT_MAX_TEMP_FILES))
     jobs_mgr = getattr(ctx, "jobs", None)
     active_ids = jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else ()
     return run_state_gc(
@@ -744,6 +781,8 @@ def _handle_workspace_gc(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
         job_ttl_days=job_ttl_days,
         max_job_files=max_job_files,
         index_ttl_days=index_ttl_days,
+        temp_ttl_days=temp_ttl_days,
+        max_temp_files=max_temp_files,
         dry_run=dry_run,
     )
 
@@ -885,7 +924,8 @@ def register(registry: Registry) -> None:
         name="workspace_gc",
         description=(
             "Inspect or reclaim disk space in CodeLeash's state directory (expired/excess edit checkpoints, "
-            "completed job logs/metadata, and orphaned SQLite indexes from deleted worktrees). Defaults to dry_run=true."
+            "completed job logs/metadata, orphaned SQLite indexes from deleted worktrees, and managed temp screenshots). "
+            "Defaults to dry_run=true."
         ),
         input_schema={
             "type": "object",
@@ -896,6 +936,8 @@ def register(registry: Registry) -> None:
                 "job_ttl_days": {"type": "number", "default": DEFAULT_JOB_TTL_DAYS},
                 "max_job_files": {"type": "integer", "default": DEFAULT_MAX_JOB_FILES},
                 "index_ttl_days": {"type": "number", "default": DEFAULT_INDEX_TTL_DAYS},
+                "temp_ttl_days": {"type": "number", "default": DEFAULT_TEMP_TTL_DAYS},
+                "max_temp_files": {"type": "integer", "default": DEFAULT_MAX_TEMP_FILES},
             },
         },
         annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},

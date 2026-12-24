@@ -6,11 +6,12 @@ import fnmatch
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
 from ..config import MAX_READ_FILE_BYTES, redact_secrets, truncate_output
-from ..gc import delete_project_index
+from ..gc import delete_project_index, path_matches_prefix
 from ..registry import Registry, ToolContext
 from ..workflow import WorkflowStore, build_next_action
 from .editor import _validate_git_ref_name
@@ -232,7 +233,7 @@ def _is_worktree_dirty(wt_path: str, ctx: ToolContext) -> tuple[bool, list[str]]
     if not os.path.isdir(wt_path):
         return False, []
     st = ctx.runner.run(
-        ["git", "status", "--porcelain=v1"],
+        ["git", "--no-optional-locks", "status", "--porcelain=v1"],
         cwd=wt_path,
         timeout_sec=10,
         req_id=ctx.req_id,
@@ -609,9 +610,62 @@ def _handle_git_worktree_remove(args: dict[str, Any], ctx: ToolContext) -> dict[
     }
 
 
+def _worktree_last_activity_ts(wt_path: str) -> float:
+    """Estimate last activity timestamp for a managed worktree using its directory and gitdir metadata mtimes."""
+    candidates: list[str] = [wt_path]
+    git_pointer = os.path.join(wt_path, ".git")
+    if os.path.exists(git_pointer):
+        candidates.append(git_pointer)
+        if os.path.isfile(git_pointer):
+            try:
+                raw = Path(git_pointer).read_text(encoding="utf-8", errors="replace").strip()
+                if raw.startswith("gitdir:"):
+                    raw_dir = raw[len("gitdir:") :].strip()
+                    admin_dir = raw_dir if os.path.isabs(raw_dir) else os.path.join(wt_path, raw_dir)
+                    for fname in ("HEAD", "index"):
+                        fpath = os.path.join(admin_dir, fname)
+                        if os.path.exists(fpath):
+                            candidates.append(fpath)
+            except OSError:
+                pass
+    latest = 0.0
+    for path in candidates:
+        try:
+            mt = os.path.getmtime(path)
+            if mt > latest:
+                latest = mt
+        except OSError:
+            pass
+    return latest
+
+
+def _active_conversation_worktree_paths(state_dir: Path) -> list[str]:
+    """Collect project_dir and bound metadata.worktree_path values for all active conversations."""
+    paths: list[str] = []
+    try:
+        store = WorkflowStore(state_dir=state_dir)
+        listed = store.list_conversations(status="active", limit=50)
+        for conv in listed.get("conversations", []):
+            pdir = str(conv.get("project_dir") or "").strip()
+            if pdir:
+                paths.append(pdir)
+            meta = conv.get("metadata")
+            if isinstance(meta, dict):
+                wpath = str(meta.get("worktree_path") or "").strip()
+                if wpath:
+                    paths.append(wpath)
+    except Exception:
+        pass
+    return paths
+
+
 def _handle_git_worktree_prune(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args["project_dir"])
     dry_run = bool(args.get("dry_run", False))
+    detect_stale = bool(args.get("detect_stale", True))
+    stale_days = max(0.0, float(args.get("stale_days", 7)))
+    remove_stale = bool(args.get("remove_stale", False))
+    delete_stale_branches = bool(args.get("delete_stale_branches", False))
     main_root, common_dir = _resolve_repo_roots(project_dir, ctx)
 
     cmd = ["git", "worktree", "prune", "-v"]
@@ -621,10 +675,109 @@ def _handle_git_worktree_prune(args: dict[str, Any], ctx: ToolContext) -> dict[s
         res = ctx.runner.run(cmd, cwd=main_root, timeout_sec=30, req_id=ctx.req_id, serialize_dir=True)
     stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
     stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
+
+    stale_worktrees: list[dict[str, Any]] = []
+    removed_stale: list[dict[str, Any]] = []
+    remove_errors: list[dict[str, Any]] = []
+
+    if detect_stale and res.get("ok"):
+        listed = _handle_git_worktree_list({"project_dir": main_root, "include_status": False}, ctx)
+        now = time.time()
+        active_conv_paths = _active_conversation_worktree_paths(ctx.config.audit_log_path.parent)
+        services_mgr = getattr(ctx, "services", None)
+        jobs_mgr = getattr(ctx, "jobs", None)
+
+        for wt in listed.get("worktrees", []):
+            if not wt.get("is_managed") or wt.get("is_main") or wt.get("locked") or wt.get("prunable"):
+                continue
+            wt_path = str(wt.get("path") or "")
+            if not wt_path or not os.path.isdir(wt_path):
+                continue
+            last_ts = _worktree_last_activity_ts(wt_path)
+            age_days = max(0.0, (now - last_ts) / 86400.0) if last_ts > 0 else 0.0
+            if age_days < stale_days:
+                continue
+
+            branch = wt.get("branch")
+            is_dirty, dirty_lines = _is_worktree_dirty(wt_path, ctx)
+            unmerged = _count_unmerged_commits(main_root, branch, ctx)
+            active_services = (
+                services_mgr.find_matching(cwd_prefix=wt_path, running_only=True)
+                if services_mgr is not None and hasattr(services_mgr, "find_matching")
+                else []
+            )
+            active_jobs = (
+                jobs_mgr.find_matching(cwd_prefix=wt_path, running_only=True)
+                if jobs_mgr is not None and hasattr(jobs_mgr, "find_matching")
+                else []
+            )
+            has_active_conv = any(path_matches_prefix(cp, wt_path) for cp in active_conv_paths)
+
+            reasons: list[str] = []
+            if is_dirty:
+                reasons.append(f"dirty ({len(dirty_lines)} item(s))")
+            if unmerged > 0:
+                reasons.append(f"unmerged_commits ({unmerged})")
+            if active_services:
+                reasons.append(f"active_services ({len(active_services)})")
+            if active_jobs:
+                reasons.append(f"active_jobs ({len(active_jobs)})")
+            if has_active_conv:
+                reasons.append("active_conversation")
+
+            safe_to_remove = not reasons
+            stale_entry: dict[str, Any] = {
+                "name": wt.get("name"),
+                "path": wt_path,
+                "branch": branch,
+                "age_days": round(age_days, 2),
+                "safe_to_remove": safe_to_remove,
+                "protected_reasons": reasons,
+            }
+            stale_worktrees.append(stale_entry)
+
+            if remove_stale and safe_to_remove and not dry_run:
+                rm_res = _handle_git_worktree_remove(
+                    {
+                        "project_dir": main_root,
+                        "target": wt_path,
+                        "delete_branch": delete_stale_branches,
+                        "force": False,
+                        "stop_processes": False,
+                        "dry_run": False,
+                    },
+                    ctx,
+                )
+                if rm_res.get("ok"):
+                    removed_stale.append(
+                        {
+                            "name": wt.get("name"),
+                            "path": wt_path,
+                            "branch": branch,
+                            "branch_deleted": bool(rm_res.get("branch_deleted")),
+                            "index_deleted": bool((rm_res.get("index_cleanup") or {}).get("deleted")),
+                        }
+                    )
+                else:
+                    remove_errors.append(
+                        {
+                            "name": wt.get("name"),
+                            "path": wt_path,
+                            "error": rm_res.get("error") or "Failed to remove stale worktree.",
+                        }
+                    )
+
     return {
         "ok": bool(res.get("ok")),
         "main_worktree": main_root,
         "dry_run": dry_run,
+        "stale_days": stale_days,
+        "stale_worktrees": stale_worktrees,
+        "stale_count": len(stale_worktrees),
+        "safe_to_remove_count": sum(1 for item in stale_worktrees if item["safe_to_remove"]),
+        "removed_stale": removed_stale,
+        "removed_stale_count": len(removed_stale),
+        "remove_errors": remove_errors,
         "stdout": stdout,
         "stderr": stderr,
         "error": None if res.get("ok") else (stderr or res.get("error") or "git worktree prune failed."),
@@ -738,15 +891,39 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="git_worktree_prune",
-        description="Prune stale or orphaned Git worktree metadata in `.git/worktrees/` (supports dry_run=true).",
+        description=(
+            "Prune stale or orphaned Git worktree metadata in `.git/worktrees/` and detect abandoned managed "
+            "`.worktrees/*` directories older than `stale_days`. Clean, fully merged, unlocked worktrees with "
+            "no active processes or active conversations can optionally be removed with `remove_stale=true`."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string", "description": "Path to main repository or any linked worktree."},
-                "dry_run": {"type": "boolean", "default": False, "description": "Preview stale entries without pruning."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview prune and stale removal without deleting."},
+                "detect_stale": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Scan managed `.worktrees/*` for abandoned worktrees older than stale_days (default: true).",
+                },
+                "stale_days": {
+                    "type": "number",
+                    "default": 7,
+                    "description": "Inactivity threshold in days to classify a managed worktree as stale (default: 7).",
+                },
+                "remove_stale": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Opt-in: automatically remove stale worktrees that are clean, merged, unlocked, and idle (default: false).",
+                },
+                "delete_stale_branches": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When remove_stale=true, also safely delete merged branches with `git branch -d` (default: false).",
+                },
             },
             "required": ["project_dir"],
         },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_worktree_prune,
     )
