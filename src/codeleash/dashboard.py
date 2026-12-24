@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -16,7 +18,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import SERVER_NAME, __version__
-from .agent import check_agent_health
+from .agent import call_agent_job_cancel, check_agent_health
 from .config import ServerConfig, redact_secrets
 from .gc import run_state_gc
 from .quality_gate import QualityGateStore
@@ -85,6 +87,57 @@ def _read_job_log_tail(state_dir: Path, job_id: str, tail_lines: int = 80) -> di
         "total_lines": len(lines),
         "lines": [redact_secrets(ln) for ln in lines[-capped:]],
     }
+
+
+def _cancel_dashboard_job(cfg: ServerConfig, job_id: str) -> dict[str, Any]:
+    """Cancel a running background job via LaunchAgent or local job metadata + SIGTERM."""
+    clean_id = (job_id or "").strip()
+    if not _SAFE_JOB_ID_RE.match(clean_id):
+        return {"ok": False, "error": "Invalid job_id."}
+
+    if cfg.agent_mode != "off":
+        try:
+            agent_res = call_agent_job_cancel(cfg, clean_id)
+            if agent_res.get("ok"):
+                return agent_res
+        except Exception:
+            pass
+
+    meta_path = cfg.audit_log_path.parent / "jobs" / f"{clean_id}.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return {"ok": False, "error": f"Job not found: {clean_id}"}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": f"Failed to read job metadata: {exc}"}
+
+    if str(meta.get("status") or "") != "running":
+        return {"ok": True, "job_id": clean_id, "status": meta.get("status"), "already_finished": True}
+
+    pid = meta.get("pid")
+    terminated = False
+    if isinstance(pid, int) and pid > 1 and pid != os.getpid():
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            terminated = True
+        except ProcessLookupError:
+            terminated = True
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                terminated = True
+            except OSError:
+                pass
+
+    meta["status"] = "cancelled"
+    meta["finished_at"] = time.time()
+    tmp_path = meta_path.with_suffix(".json.tmp")
+    try:
+        tmp_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    except OSError:
+        pass
+    return {"ok": True, "job_id": clean_id, "status": "cancelled", "terminated": terminated}
 
 
 def _read_recent_audit(audit_log_path: Path, limit: int = 30) -> list[dict[str, Any]]:
@@ -291,6 +344,14 @@ DASHBOARD_HTML = """<!doctype html>
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
   .hidden { display: none; }
+  .btn-danger { background: rgba(244,63,94,.18); border-color: rgba(244,63,94,.45); color: #fda4af; }
+  .btn-danger:hover { background: rgba(244,63,94,.32); border-color: var(--red); }
+  .btn-gc { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.45); color: #6ee7b7; }
+  .btn-gc:hover { background: rgba(16,185,129,.28); border-color: var(--green); }
+  .svg-wrap { overflow-x: auto; background: #070b17; border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin: 8px 0 12px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--panel-2); border: 1px solid var(--cyan);
+    color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    z-index: 50; display: none; max-width: 380px; }
 </style>
 </head>
 <body>
@@ -302,11 +363,13 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
   <div class="controls">
     <input id="searchBox" type="search" placeholder="Lọc conversation, task, job..." />
+    <button id="btnGc" class="btn-gc" onclick="runGcNow()">Dọn State GC</button>
     <button id="btnAuto" class="active">Auto-refresh: ON (2s)</button>
     <button id="btnNow">Làm mới</button>
     <span id="clock" class="muted mono">--:--:--</span>
   </div>
 </header>
+<div id="toast" class="toast"></div>
 <main>
   <section class="kpis" id="kpiRow"></section>
   <nav class="tabs">
@@ -328,6 +391,10 @@ DASHBOARD_HTML = """<!doctype html>
   </section>
 
   <section id="tab-tasks" class="hidden">
+    <div class="card">
+      <h3>Biểu đồ DAG Tasks <span id="dagScopeBadge" class="badge b-slate">SVG</span></h3>
+      <div id="tasksDagSvg" class="svg-wrap"><span class="muted">Chưa có task nào để dựng biểu đồ DAG.</span></div>
+    </div>
     <div class="card">
       <h3>Danh sách Tasks & Dependencies <span id="taskCount" class="badge b-slate">0</span></h3>
       <div id="tasksTable"></div>
@@ -363,14 +430,133 @@ DASHBOARD_HTML = """<!doctype html>
   </section>
 </main>
 <script>
+const CSRF_TOKEN = "__CODELEASH_CSRF__";
 let state = null;
 let selectedConvId = null;
 let selectedJobId = null;
 let autoRefresh = true;
 let activeTab = 'lifecycle';
+let toastTimer = null;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const fmtBytes = (b) => b > 1048576 ? (b/1048576).toFixed(1)+' MB' : b > 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
+
+function showToast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? 'var(--red)' : 'var(--cyan)';
+  el.style.display = 'block';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+async function postAction(url, body = {}) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CodeLeash-CSRF': CSRF_TOKEN },
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+
+async function runGcNow() {
+  try {
+    const res = await postAction('/api/gc/run', { dry_run: false });
+    if (res.ok) {
+      showToast(`Đã dọn State GC: xóa ${res.total_deleted} mục, giải phóng ${fmtBytes(res.total_freed_bytes || 0)}.`);
+      fetchSnapshot();
+    } else {
+      showToast(res.error || 'Chạy State GC thất bại.', true);
+    }
+  } catch (e) { showToast('Lỗi gọi /api/gc/run', true); }
+}
+
+async function cancelJob(ev, jid) {
+  ev.stopPropagation();
+  try {
+    const res = await postAction('/api/jobs/' + encodeURIComponent(jid) + '/cancel', {});
+    if (res.ok) {
+      showToast(`Đã hủy job ${jid}.`);
+      fetchSnapshot();
+    } else {
+      showToast(res.error || 'Không thể hủy job.', true);
+    }
+  } catch (e) { showToast('Lỗi hủy job.', true); }
+}
+
+function renderDagSvg(items, idKey, labelKey) {
+  if (!items || !items.length) return '<span class="muted">Chưa có node nào.</span>';
+  const byId = {};
+  items.forEach(it => { byId[it[idKey]] = it; });
+  const depthMemo = {};
+  const calcDepth = (id, visiting = new Set()) => {
+    if (depthMemo[id] !== undefined) return depthMemo[id];
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const deps = (byId[id] && byId[id].depends_on) || [];
+    let d = 0;
+    for (const dep of deps) {
+      if (byId[dep]) d = Math.max(d, calcDepth(dep, visiting) + 1);
+    }
+    visiting.delete(id);
+    depthMemo[id] = d;
+    return d;
+  };
+  const cols = {};
+  items.forEach(it => {
+    const d = calcDepth(it[idKey]);
+    (cols[d] = cols[d] || []).push(it);
+  });
+  const colKeys = Object.keys(cols).map(Number).sort((a,b) => a - b);
+  const nodeW = 166, nodeH = 54, gapX = 56, gapY = 20, pad = 16;
+  const pos = {};
+  let maxRows = 1;
+  colKeys.forEach((ck, ci) => {
+    const list = cols[ck];
+    maxRows = Math.max(maxRows, list.length);
+    list.forEach((it, ri) => {
+      pos[it[idKey]] = { x: pad + ci * (nodeW + gapX), y: pad + ri * (nodeH + gapY) };
+    });
+  });
+  const width = Math.max(420, pad * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * gapX);
+  const height = Math.max(90, pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY);
+  const colorFor = (st) => {
+    const s = String(st || '').toLowerCase();
+    if (['done','skipped','completed','passed'].includes(s)) return { stroke: '#10b981', fill: 'rgba(16,185,129,0.14)' };
+    if (['in_progress','running','retrying','active'].includes(s)) return { stroke: '#22d3ee', fill: 'rgba(34,211,238,0.14)' };
+    if (['blocked','failed'].includes(s)) return { stroke: '#f43f5e', fill: 'rgba(244,63,94,0.15)' };
+    return { stroke: '#334155', fill: '#121931' };
+  };
+  let edgesSvg = '';
+  items.forEach(it => {
+    const dst = pos[it[idKey]];
+    (it.depends_on || []).forEach(dep => {
+      const src = pos[dep];
+      if (!src || !dst) return;
+      const x1 = src.x + nodeW, y1 = src.y + nodeH / 2;
+      const x2 = dst.x - 4, y2 = dst.y + nodeH / 2;
+      const mx = (x1 + x2) / 2;
+      edgesSvg += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="#4f639b" stroke-width="1.8" marker-end="url(#dag-arrow)" />`;
+    });
+  });
+  let nodesSvg = '';
+  items.forEach(it => {
+    const p = pos[it[idKey]];
+    const c = colorFor(it.status);
+    const title = String(it[labelKey] || it[idKey] || '').slice(0, 21);
+    const lock = it.gate_level === 'hard_gate' ? '🔒 ' : '';
+    const sub = `${it.status || 'pending'}${(it.done_when && it.done_when.length) ? ' · ' + it.done_when[0] : ''}`.slice(0, 25);
+    nodesSvg += `<g>
+      <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.6" />
+      <text x="${p.x + 10}" y="${p.y + 22}" fill="#e6ecff" font-size="12" font-weight="600">${esc(lock + title)}</text>
+      <text x="${p.x + 10}" y="${p.y + 40}" fill="#8fa1d1" font-size="10.5">${esc(sub)}</text>
+    </g>`;
+  });
+  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="dag-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#6366f1"/></marker></defs>
+    ${edgesSvg}${nodesSvg}
+  </svg>`;
+}
 const statusBadge = (st) => {
   const s = String(st || '').toLowerCase();
   if (['done','completed','passed','approved','verified','ok'].includes(s)) return `<span class="badge b-green">${esc(st)}</span>`;
@@ -439,10 +625,10 @@ async function fetchConversationDetail(cid) {
     }
     const wfs = d.workflows || [];
     if (wfs.length) {
-      html += `<h4 style="margin-top:12px">Workflows (${wfs.length})</h4>` + wfs.map(w => `
+      html += `<h4 style="margin-top:12px">Workflows DAG (${wfs.length})</h4>` + wfs.map(w => `
         <div style="margin-bottom:10px">
           <div class="row"><strong>${esc(w.goal)}</strong><span>${statusBadge(w.status)} <span class="badge b-slate">${esc(w.template)} / ${esc(w.mode)}</span></span></div>
-          <div class="dag-row">${(w.steps||[]).map(s => `<div class="dag-node ${esc(s.status)}"><div><strong>${esc(s.id)}</strong></div><div class="muted">${esc(s.status)} ${s.gate_level==='hard_gate'?'🔒':''}</div></div>`).join('')}</div>
+          <div class="svg-wrap">${renderDagSvg(w.steps || [], 'id', 'id')}</div>
         </div>`).join('');
     }
     const tasks = d.tasks || [];
@@ -490,6 +676,10 @@ function render() {
 
   const tasks = (state.tasks || []).filter(t => !q || JSON.stringify(t).toLowerCase().includes(q));
   document.getElementById('taskCount').textContent = tasks.length;
+  const scopedTasks = selectedConvId ? tasks.filter(t => t.conversation_id === selectedConvId) : tasks;
+  const dagNodes = scopedTasks.length ? scopedTasks : tasks;
+  document.getElementById('dagScopeBadge').textContent = selectedConvId && scopedTasks.length ? selectedConvId : `All (${dagNodes.length})`;
+  document.getElementById('tasksDagSvg').innerHTML = renderDagSvg(dagNodes.slice(0, 30), 'task_id', 'title');
   document.getElementById('tasksTable').innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Status</th><th>Gate</th><th>Depends On</th><th>Done When</th></tr></thead><tbody>` +
     tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="muted mono">${esc(t.task_id)}</div></td><td>${statusBadge(t.status)}</td><td>${t.gate_level==='hard_gate'?'🔒 hard_gate':'soft'}</td><td class="mono">${esc((t.depends_on||[]).join(', ')||'-')}</td><td class="mono">${esc((t.done_when||[]).join(', ')||'-')}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Không có task nào.</p>';
 
@@ -497,7 +687,7 @@ function render() {
   document.getElementById('jobCount').textContent = jobs.length;
   document.getElementById('jobsList').innerHTML = jobs.length ? jobs.map(j => `
     <div class="list-item ${selectedJobId===j.job_id?'selected':''}" onclick="fetchJobLog('${esc(j.job_id)}')">
-      <div class="row"><strong>${esc(j.name)}</strong><span>${statusBadge(j.status)} <span class="muted mono">${j.duration_sec}s</span></span></div>
+      <div class="row"><strong>${esc(j.name)}</strong><span>${statusBadge(j.status)} <span class="muted mono">${j.duration_sec}s</span>${j.status==='running' ? ` <button class="btn-danger" onclick="cancelJob(event, '${esc(j.job_id)}')">Hủy Job</button>` : ''}</span></div>
       <div class="muted mono" style="margin-top:3px">${esc(j.job_id)} · exit=${j.exit_code ?? '...'}</div>
     </div>`).join('') : '<p class="muted">Chưa có background job nào.</p>';
 
@@ -527,11 +717,13 @@ class DashboardServer:
     def __init__(self, cfg: ServerConfig, *, port: int = DEFAULT_DASHBOARD_PORT) -> None:
         self.cfg = cfg
         self.port = int(port)
+        self.csrf_token = secrets.token_urlsafe(24)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         cfg = self.cfg
+        csrf_token = self.csrf_token
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -555,11 +747,25 @@ class DashboardServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _verify_csrf(self) -> bool:
+                provided = str(self.headers.get("X-CodeLeash-CSRF") or "")
+                return bool(provided) and secrets.compare_digest(provided, csrf_token)
+
+            def _read_json_body(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 65536:
+                    return {}
+                try:
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                    return data if isinstance(data, dict) else {}
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    return {}
+
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path
                 if path in {"/", "/index.html"}:
-                    self._send_html(DASHBOARD_HTML)
+                    self._send_html(DASHBOARD_HTML.replace("__CODELEASH_CSRF__", csrf_token))
                     return
                 if path == "/api/snapshot":
                     self._send_json(HTTPStatus.OK, build_dashboard_snapshot(cfg))
@@ -578,6 +784,27 @@ class DashboardServer:
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND, res)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._verify_csrf():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or missing CSRF token."})
+                    return
+                parsed = urlparse(self.path)
+                path = parsed.path
+                if path == "/api/gc/run":
+                    body = self._read_json_body()
+                    dry_run = bool(body.get("dry_run", False))
+                    state_dir = cfg.audit_log_path.parent
+                    running_ids = [j["job_id"] for j in _read_recent_jobs(state_dir, limit=100) if j.get("status") == "running"]
+                    res = run_state_gc(state_dir, active_job_ids=running_ids, dry_run=dry_run)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                    jid = unquote(path[len("/api/jobs/") : -len("/cancel")]).strip()
+                    res = _cancel_dashboard_job(cfg, jid)
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND, res)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown POST route: {path}"})
 
         return _Handler
 

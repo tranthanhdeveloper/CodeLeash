@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from codeleash.config import ServerConfig
 from codeleash.dashboard import DashboardServer, build_dashboard_snapshot
+from codeleash.gc import temp_screenshots_dir
 from codeleash.workflow import WorkflowStore
 
 
@@ -70,6 +74,9 @@ class TestDashboard(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
                 self.assertIn("CodeLeash Mission Control", html)
+                self.assertIn("renderDagSvg", html)
+                self.assertIn("dag-arrow", html)
+                self.assertIn(srv.csrf_token, html)
 
             with urlopen(f"{url}/api/snapshot", timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -91,6 +98,71 @@ class TestDashboard(unittest.TestCase):
                 urlopen(f"{url}/api/jobs/..%2F..%2Fetc%2Fpasswd/logs", timeout=5)
             self.assertEqual(ctx.exception.code, 404)
         finally:
+            srv.stop()
+
+    def test_dashboard_post_actions_csrf_gc_and_job_cancel(self) -> None:
+        self.cfg.agent_mode = "off"
+        # Seed an expired temp screenshot for GC
+        shots = temp_screenshots_dir(self.state_dir)
+        shots.mkdir(parents=True, exist_ok=True)
+        old_shot = shots / "old.png"
+        old_shot.write_bytes(b"x" * 128)
+        old_ts = time.time() - (10 * 86400)
+        os.utime(old_shot, (old_ts, old_ts))
+
+        # Seed a real running subprocess job
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        jobs_dir = self.state_dir / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = jobs_dir / "job_cancel_test1.json"
+        meta_path.write_text(
+            json.dumps({"job_id": "job_cancel_test1", "name": "sleepy", "status": "running", "pid": proc.pid, "started_at": time.time()}),
+            encoding="utf-8",
+        )
+
+        srv = DashboardServer(self.cfg, port=0)
+        url, _port = srv.start_background()
+        try:
+            # Missing CSRF must fail with 403
+            req_no_csrf = Request(f"{url}/api/gc/run", data=b"{}", method="POST", headers={"Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as ctx_403:
+                urlopen(req_no_csrf, timeout=5)
+            self.assertEqual(ctx_403.exception.code, 403)
+
+            # Valid CSRF runs GC and reclaims old_shot
+            req_gc = Request(
+                f"{url}/api/gc/run",
+                data=json.dumps({"dry_run": False}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "X-CodeLeash-CSRF": srv.csrf_token},
+            )
+            with urlopen(req_gc, timeout=5) as resp:
+                gc_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(gc_res["ok"])
+                self.assertGreaterEqual(gc_res["total_deleted"], 1)
+            self.assertFalse(old_shot.exists())
+
+            # Valid CSRF cancels running job
+            req_cancel = Request(
+                f"{url}/api/jobs/job_cancel_test1/cancel",
+                data=b"{}",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-CodeLeash-CSRF": srv.csrf_token},
+            )
+            with urlopen(req_cancel, timeout=5) as resp:
+                cancel_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(cancel_res["ok"])
+                self.assertEqual(cancel_res["status"], "cancelled")
+            proc.wait(timeout=5)
+            updated_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_meta["status"], "cancelled")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
             srv.stop()
 
 
