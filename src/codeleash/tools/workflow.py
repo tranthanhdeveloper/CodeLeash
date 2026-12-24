@@ -82,7 +82,7 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     mode = str(args.get("mode", "linear")).strip()
     raw_enforce = args.get("enforce_gates")
     enforce_gates = bool(raw_enforce) if raw_enforce is not None else None
-    return _store(ctx).start(
+    res = _store(ctx).start(
         project_dir=project_dir,
         goal=goal,
         template=template,
@@ -92,6 +92,16 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         mode=mode,
         enforce_gates=enforce_gates,
     )
+    if res.get("ok"):
+        record_plan_validated(
+            ctx.config.audit_log_path.parent,
+            ctx.config,
+            project_dir,
+            [],
+            git_branch=_detect_git_branch(project_dir, ctx),
+            explicit_cid=conversation_id,
+        )
+    return res
 
 
 def _handle_workflow_advance(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

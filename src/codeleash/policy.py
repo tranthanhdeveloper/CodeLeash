@@ -62,6 +62,11 @@ def default_policy() -> dict[str, Any]:
         },
         "repo_checks": [],
         "pipelines": {},
+        "operational_guards": {
+            "blocked_commands": [],
+            "protected_paths": [],
+            "required_preconditions": [],
+        },
     }
 
 
@@ -119,6 +124,23 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
         merged["repo_checks"] = _merge_rules_by_id(parent.get("repo_checks") or [], child["repo_checks"])
     if "pipelines" in child and isinstance(child["pipelines"], dict):
         merged["pipelines"] = {**(parent.get("pipelines") or {}), **child["pipelines"]}
+    if "operational_guards" in child and isinstance(child["operational_guards"], dict):
+        parent_og = parent.get("operational_guards") or {}
+        child_og = child["operational_guards"]
+        merged["operational_guards"] = {
+            "blocked_commands": _merge_rules_by_id(
+                parent_og.get("blocked_commands") or [],
+                child_og.get("blocked_commands") or [],
+            ),
+            "protected_paths": _merge_rules_by_id(
+                parent_og.get("protected_paths") or [],
+                child_og.get("protected_paths") or [],
+            ),
+            "required_preconditions": _merge_rules_by_id(
+                parent_og.get("required_preconditions") or [],
+                child_og.get("required_preconditions") or [],
+            ),
+        }
     return merged
 
 
@@ -226,6 +248,20 @@ def _scope_nested_policy(raw: dict[str, Any], prefix: str) -> dict[str, Any]:
             ne["glob"] = _prefix_glob(str(ne.get("glob", "**/*")), prefix)
             new_scoped.append(ne)
         scoped["scoped_rules"] = new_scoped
+    if isinstance(raw.get("operational_guards"), dict):
+        og = dict(raw["operational_guards"])
+        if isinstance(og.get("protected_paths"), list):
+            new_pp = []
+            for item in og["protected_paths"]:
+                if not isinstance(item, dict):
+                    continue
+                ni = dict(item)
+                globs = ni.get("globs")
+                if isinstance(globs, list) and globs:
+                    ni["globs"] = [_prefix_glob(str(g), prefix) for g in globs]
+                new_pp.append(ni)
+            og["protected_paths"] = new_pp
+        scoped["operational_guards"] = og
     return scoped
 
 

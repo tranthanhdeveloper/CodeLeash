@@ -39,6 +39,7 @@ _ORDERED_CORE_MODULES = (
     "codeleash.workflow",
     "codeleash.indexer",
     "codeleash.policy",
+    "codeleash.repo_context",
     "codeleash.prompts",
     "codeleash.resources",
 )

@@ -288,6 +288,7 @@ def _handle_project_overview(args: dict[str, Any], ctx: ToolContext) -> dict[str
     root = Path(project_dir)
 
     manifest_names = [
+        ".codeleash/context.md",
         "AGENTS.md",
         "CLAUDE.md",
         "ARCHITECTURE.md",
