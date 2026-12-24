@@ -12,9 +12,14 @@ from ..policy import get_scoped_rules_for_file, load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..workflow import (
+    AC_STATUSES,
     CONVERSATION_STATUSES,
+    CRITIQUE_DECISIONS,
+    CRITIQUE_FINDING_STATUSES,
+    CRITIQUE_SEVERITIES,
     DONE_WHEN_CHECKS,
     GATE_LEVELS,
+    SPEC_STATUSES,
     TASK_PRIORITIES,
     TASK_STATUSES,
     WORKFLOW_MODES,
@@ -595,6 +600,58 @@ def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     )
 
 
+def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    if not conversation_id:
+        raise ValueError("Missing required parameter: conversation_id.")
+    return _store(ctx).upsert_spec(
+        project_dir=project_dir,
+        conversation_id=conversation_id,
+        problem_statement=args.get("problem_statement"),
+        goals=args.get("goals") if isinstance(args.get("goals"), list) else None,
+        non_goals=args.get("non_goals") if isinstance(args.get("non_goals"), list) else None,
+        constraints=args.get("constraints") if isinstance(args.get("constraints"), list) else None,
+        acceptance_criteria=args.get("acceptance_criteria") if isinstance(args.get("acceptance_criteria"), list) else None,
+        status=args.get("status"),
+        approved_by=args.get("approved_by"),
+    )
+
+
+def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    if not conversation_id:
+        raise ValueError("Missing required parameter: conversation_id.")
+    return _store(ctx).record_critique(
+        project_dir=project_dir,
+        conversation_id=conversation_id,
+        summary=args.get("summary"),
+        architecture_notes=args.get("architecture_notes"),
+        alternatives=args.get("alternatives") if isinstance(args.get("alternatives"), list) else None,
+        findings=args.get("findings") if isinstance(args.get("findings"), list) else None,
+        decision=args.get("decision"),
+    )
+
+
+def _handle_acceptance_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    if not conversation_id:
+        raise ValueError("Missing required parameter: conversation_id.")
+    require_qg = bool(args.get("require_quality_gate", True))
+    gate_status = _current_gate_status(project_dir, ctx) if require_qg else None
+    return _store(ctx).verify_acceptance(
+        project_dir=project_dir,
+        conversation_id=conversation_id,
+        criteria_updates=args.get("criteria_updates") if isinstance(args.get("criteria_updates"), list) else None,
+        summary=str(args.get("summary") or ""),
+        signed_off_by=str(args.get("signed_off_by") or ""),
+        require_quality_gate=require_qg,
+        gate_status=gate_status,
+    )
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="workflow_start",
@@ -850,4 +907,110 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_plan_validate,
+    )
+    registry.register_tool(
+        name="spec_upsert",
+        description=(
+            "Create or update the Requirements Spec & Acceptance Criteria for a conversation (Phase 1 governance). "
+            "Blocks status='approved' unless at least one testable Acceptance Criterion is defined."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string", "description": "Conversation ID (falls back to _meta.conversationId)."},
+                "problem_statement": {"type": "string"},
+                "goals": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "verification": {"type": "string"},
+                            "status": {"type": "string", "enum": list(AC_STATUSES), "default": "pending"},
+                            "evidence": {"type": "string"},
+                            "required": {"type": "boolean", "default": True},
+                        },
+                        "required": ["title"],
+                    },
+                },
+                "status": {"type": "string", "enum": list(SPEC_STATUSES)},
+                "approved_by": {"type": "string"},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_spec_upsert,
+    )
+    registry.register_tool(
+        name="critique_record",
+        description=(
+            "Record an adversarial Technical Critique & risk review before coding (Phase 2 governance). "
+            "Fail-closed: refuses decision='approved' while any severity='blocker' finding remains status='open'."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "architecture_notes": {"type": "string"},
+                "alternatives": {"type": "array", "items": {"type": "string"}},
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "category": {"type": "string"},
+                            "severity": {"type": "string", "enum": list(CRITIQUE_SEVERITIES)},
+                            "description": {"type": "string"},
+                            "mitigation": {"type": "string"},
+                            "status": {"type": "string", "enum": list(CRITIQUE_FINDING_STATUSES)},
+                        },
+                        "required": ["description"],
+                    },
+                },
+                "decision": {"type": "string", "enum": list(CRITIQUE_DECISIONS)},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_critique_record,
+    )
+    registry.register_tool(
+        name="acceptance_verify",
+        description=(
+            "Verify Acceptance Criteria against concrete evidence and fresh Quality Gate stamps (Phase 4 sign-off). "
+            "Fail-closed if any required criterion is unverified, critique blockers remain open, or Quality Gate is stale."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string"},
+                "criteria_updates": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "status": {"type": "string", "enum": list(AC_STATUSES)},
+                            "evidence": {"type": "string"},
+                        },
+                        "required": ["id", "status"],
+                    },
+                },
+                "summary": {"type": "string"},
+                "signed_off_by": {"type": "string"},
+                "require_quality_gate": {"type": "boolean", "default": True},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_acceptance_verify,
     )
