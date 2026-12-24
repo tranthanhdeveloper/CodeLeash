@@ -55,6 +55,72 @@ def _discover_git_changed_files(project_dir: str, ctx: ToolContext) -> list[str]
     return files
 
 
+def _discover_head_commit_files(project_dir: str, ctx: ToolContext) -> list[str]:
+    """Fallback for clean working trees: inspect files modified in HEAD (or @{u}..HEAD) for compliance."""
+    res = ctx.runner.run(
+        ["git", "diff", "--name-only", "@{u}..HEAD"],
+        cwd=project_dir,
+        timeout_sec=15,
+        req_id=ctx.req_id,
+    )
+    if not res.get("ok") or not (res.get("stdout") or "").strip():
+        res = ctx.runner.run(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+            cwd=project_dir,
+            timeout_sec=15,
+            req_id=ctx.req_id,
+        )
+    if not res.get("ok"):
+        return []
+    files: list[str] = []
+    for line in (res.get("stdout") or "").splitlines():
+        rel = line.strip().strip('"')
+        if not rel:
+            continue
+        full = os.path.join(project_dir, rel)
+        if os.path.isfile(full) and not is_blocked_sensitive_path(full):
+            files.append(rel.replace(os.sep, "/"))
+    return files
+
+
+def ensure_quality_gate_for_write(
+    project_dir: str,
+    ctx: ToolContext,
+    *,
+    fp: dict[str, Any],
+    gate_store: QualityGateStore,
+    files: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Fail-closed Quality Gate check with automatic scoped compliance when tests are already verified.
+
+    - Never skips or fabricates test verification: if `tests_verified` is False, returns immediately so caller blocks.
+    - If `tests_verified` is True and ONLY `compliance` is missing/stale, runs full `check_compliance`
+      (including duplicate check & repo rules) on the target files. If 0 errors, refreshes the stamp;
+      if >= 1 error, remains fail-closed and returns the compliance result so the caller blocks with exact errors.
+    """
+    gate_status = gate_store.check(project_dir, fp["fingerprint"])
+    if gate_status["ready_to_push"] or not gate_status["tests_verified"]:
+        return gate_status, None
+    if gate_status["compliance_verified"]:
+        return gate_status, None
+
+    comp_args: dict[str, Any] = {
+        "project_dir": project_dir,
+        "check_duplicates": True,
+        "run_repo_rules": True,
+    }
+    if files:
+        existing_files = [
+            f for f in files if os.path.isfile(os.path.join(project_dir, f)) and not is_blocked_sensitive_path(os.path.join(project_dir, f))
+        ]
+        if existing_files:
+            comp_args["files"] = existing_files
+
+    comp_res = _handle_check_compliance(comp_args, ctx)
+    updated_gate = gate_store.check(project_dir, fp["fingerprint"])
+    return updated_gate, comp_res
+
+
 def _handle_list_policies(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     raw_file = args.get("file_path")
@@ -311,17 +377,46 @@ def _handle_check_compliance(args: dict[str, Any], ctx: ToolContext) -> dict[str
             target_rels.append(os.path.relpath(full, project_dir).replace(os.sep, "/"))
     else:
         target_rels = _discover_git_changed_files(project_dir, ctx)
+        if not target_rels:
+            target_rels = _discover_head_commit_files(project_dir, ctx)
 
     if not target_rels:
+        root_pol = load_policy(project_dir)
+        repo_rules_res: dict[str, Any] = {"detected": False, "passed": True, "checks": []}
+        all_errors: list[dict[str, Any]] = []
+        all_warnings: list[dict[str, Any]] = []
+        if run_repo_rules:
+            repo_rules_res, repo_findings = _run_repo_rules_check(
+                project_dir,
+                ctx,
+                target_rels=[],
+                policy=root_pol,
+            )
+            for rf in repo_findings:
+                if rf.get("severity") == "error":
+                    all_errors.append(rf)
+                else:
+                    all_warnings.append(rf)
+        passed = len(all_errors) == 0
+        fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+        QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+            project_dir=project_dir,
+            kind="compliance",
+            fingerprint=fp["fingerprint"],
+            passed=passed,
+            detail=f"checked=0 errors={len(all_errors)} warnings={len(all_warnings)}",
+        )
         return {
-            "ok": True,
+            "ok": passed,
             "project_dir": project_dir,
             "checked_files": 0,
-            "error_count": 0,
-            "warning_count": 0,
-            "errors": [],
-            "warnings": [],
-            "note": "No changed files found in git status. Pass 'files' explicitly to audit specific files.",
+            "error_count": len(all_errors),
+            "warning_count": len(all_warnings),
+            "errors": all_errors,
+            "warnings": all_warnings,
+            "repo_rules": repo_rules_res,
+            "quality_gate_stamped": passed,
+            "note": "No changed files found in git status or HEAD. Pass 'files' explicitly to audit specific files.",
         }
 
     indexer = _indexer_for(ctx)

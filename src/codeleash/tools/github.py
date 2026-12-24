@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -76,6 +77,38 @@ def _validate_str_list(raw: Any, field_name: str) -> list[str]:
     return out
 
 
+def _validate_diff_pattern_list(raw: Any, field_name: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"'{field_name}' must be an array of strings.")
+    if len(raw) > 100:
+        raise ValueError(f"'{field_name}' supports at most 100 patterns.")
+    out: list[str] = []
+    for item in raw:
+        s = _validate_safe_option(item, field_name)
+        if len(s) > 256:
+            raise ValueError(f"Pattern in '{field_name}' exceeds 256 characters.")
+        out.append(s)
+    return out
+
+
+def _matches_diff_pattern(path: str, patterns: list[str]) -> bool:
+    norm = path.replace("\\", "/").lstrip("./")
+    base = os.path.basename(norm)
+    for raw_pat in patterns:
+        pat = raw_pat.replace("\\", "/").lstrip("./")
+        if not pat:
+            continue
+        if norm == pat or norm.startswith(pat.rstrip("/") + "/"):
+            return True
+        if fnmatch.fnmatch(norm, pat):
+            return True
+        if "/" not in pat and fnmatch.fnmatch(base, pat):
+            return True
+    return False
+
+
 def _classify_gh_error(res: dict[str, Any]) -> dict[str, Any]:
     stderr = redact_secrets(res.get("stderr") or "")
     stdout = redact_secrets(res.get("stdout") or "")
@@ -114,13 +147,25 @@ def _parse_json_stdout(res: dict[str, Any]) -> Any:
     return json.loads(raw)
 
 
-def _filter_noisy_pr_diff(raw_diff: str, max_chars: int = 16_000) -> dict[str, Any]:
-    """Strip noisy lockfiles and generated files from a unified PR diff."""
+def _filter_noisy_pr_diff(
+    raw_diff: str,
+    max_chars: int = 16_000,
+    *,
+    file_paths: list[str] | None = None,
+    exclude_globs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Strip noisy lockfiles/generated files and apply optional file_paths / exclude_globs filters."""
     if not raw_diff:
-        return {"diff": "", "filtered_files": [], "truncated": False}
+        out: dict[str, Any] = {"diff": "", "filtered_files": [], "truncated": False}
+        if file_paths or exclude_globs:
+            out["matched_files"] = []
+            out["excluded_by_filter"] = []
+        return out
 
     kept_chunks: list[str] = []
     filtered_files: list[str] = []
+    matched_files: list[str] = []
+    excluded_by_filter: list[str] = []
     sections = re.split(r"(?m)(?=^diff --git )", raw_diff)
 
     for sec in sections:
@@ -129,20 +174,36 @@ def _filter_noisy_pr_diff(raw_diff: str, max_chars: int = 16_000) -> dict[str, A
         first_line = sec.splitlines()[0] if sec else ""
         m = re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
         if m:
+            a_path = m.group(1).strip()
             b_path = m.group(2).strip()
             base = os.path.basename(b_path)
             if base in _NOISY_DIFF_FILES or any(b_path.endswith(ext) for ext in _NOISY_DIFF_EXTS):
                 filtered_files.append(b_path)
                 continue
+            if file_paths and not (
+                _matches_diff_pattern(b_path, file_paths) or _matches_diff_pattern(a_path, file_paths)
+            ):
+                excluded_by_filter.append(b_path)
+                continue
+            if exclude_globs and (
+                _matches_diff_pattern(b_path, exclude_globs) or _matches_diff_pattern(a_path, exclude_globs)
+            ):
+                excluded_by_filter.append(b_path)
+                continue
+            matched_files.append(b_path)
         kept_chunks.append(sec)
 
     joined = redact_secrets("".join(kept_chunks))
     truncated = len(joined) > max_chars
-    return {
+    out = {
         "diff": truncate_output(joined, limit=max_chars),
         "filtered_files": filtered_files,
         "truncated": truncated,
     }
+    if file_paths or exclude_globs:
+        out["matched_files"] = matched_files
+        out["excluded_by_filter"] = excluded_by_filter
+    return out
 
 
 def _handle_github_auth_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -265,6 +326,8 @@ def _handle_github_pr_diff(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     pr_number = _validate_positive_int(args.get("pr_number"), "pr_number")
     repo = _validate_repo_arg(args.get("repo"))
     max_chars = max(1000, min(int(args.get("max_chars", 16_000)), 40_000))
+    file_paths = _validate_diff_pattern_list(args.get("file_paths"), "file_paths")
+    exclude_globs = _validate_diff_pattern_list(args.get("exclude_globs"), "exclude_globs")
 
     cmd = ["gh", "pr", "diff", str(pr_number)]
     if repo:
@@ -273,7 +336,12 @@ def _handle_github_pr_diff(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=30, req_id=ctx.req_id)
     if not res.get("ok"):
         return _classify_gh_error(res)
-    filtered = _filter_noisy_pr_diff(res.get("stdout") or "", max_chars=max_chars)
+    filtered = _filter_noisy_pr_diff(
+        res.get("stdout") or "",
+        max_chars=max_chars,
+        file_paths=file_paths or None,
+        exclude_globs=exclude_globs or None,
+    )
     return {
         "ok": True,
         "project_dir": project_dir,
@@ -323,13 +391,25 @@ def _handle_github_pr_create(args: dict[str, Any], ctx: ToolContext) -> dict[str
             f"Creating a PR from protected branch '{resolved_head}' is blocked. Checkout a feature branch first."
         )
 
-    # Stateful Quality Gate check (same enforcement model as git_push)
+    # Stateful Quality Gate check (fail-closed; auto-runs full compliance only when tests are already verified)
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
-    gate_status = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    if skip_quality_gate:
+        gate_status = gate_store.check(project_dir, fp["fingerprint"])
+        auto_compliance: dict[str, Any] | None = None
+    else:
+        from .compliance import ensure_quality_gate_for_write
+
+        gate_status, auto_compliance = ensure_quality_gate_for_write(
+            project_dir,
+            ctx,
+            fp=fp,
+            gate_store=gate_store,
+        )
     if not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
         next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
-        return {
+        blocked_res: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
             "project_dir": project_dir,
@@ -348,6 +428,15 @@ def _handle_github_pr_create(args: dict[str, Any], ctx: ToolContext) -> dict[str
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry github_pr_create.",
             ),
         }
+        if auto_compliance is not None and not auto_compliance.get("ok"):
+            blocked_res["auto_compliance_failed"] = True
+            blocked_res["compliance_errors"] = auto_compliance.get("errors", [])
+            blocked_res["error"] = (
+                f"Stateful Quality Gate blocked github_pr_create: automatic check_compliance found "
+                f"{auto_compliance.get('error_count', len(auto_compliance.get('errors', [])))} error(s). "
+                "Fix all compliance violations and re-verify before creating the PR."
+            )
+        return blocked_res
 
     cmd = ["gh", "pr", "create", "--title", title, "--body", body]
     if draft:
@@ -750,7 +839,10 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="github_pr_diff",
-        description="Fetch a token-efficient unified diff for a GitHub Pull Request (filters lockfiles and generated noise).",
+        description=(
+            "Fetch a token-efficient unified diff for a GitHub Pull Request (filters lockfiles/generated noise; "
+            "supports optional file_paths and exclude_globs filters for large PRs)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -758,6 +850,16 @@ def register(registry: Registry) -> None:
                 "pr_number": {"type": "integer"},
                 "repo": {"type": "string"},
                 "max_chars": {"type": "integer", "default": 16000},
+                "file_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of file paths, directory prefixes, or glob patterns to include exclusively.",
+                },
+                "exclude_globs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of file paths or glob patterns (e.g. '*.txt', 'data/*') to exclude from the diff.",
+                },
             },
             "required": ["project_dir", "pr_number"],
         },

@@ -43,7 +43,7 @@ from ..workflow import build_next_action
 # Note: docker compose mutations are intentionally excluded here so they always go through docker.py guardrails.
 ALLOWED_VERIFIERS: dict[str, list[str] | None] = {
     "pytest": None,
-    "python3": ["-m"],
+    "python3": None,  # Validated strictly below: -m <allowed_module> OR verified .agent/rules/**/*.py script
     "swift": ["test", "build", "package"],
     "swiftc": None,
     "npm": ["test", "run"],
@@ -705,10 +705,32 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                 f"Subcommand for '{binary}' must be one of {allowed_subs}."
             )
     if binary == "python3":
-        if len(cmd_args) < 2 or cmd_args[1] not in ALLOWED_PYTHON_MODULES:
+        if not cmd_args:
             raise PermissionError(
-                f"python3 -m module must be one of {sorted(ALLOWED_PYTHON_MODULES)}."
+                "python3 requires '-m <module>' or a repo-local check script under '.agent/rules/'."
             )
+        if cmd_args[0] == "-m":
+            if len(cmd_args) < 2 or cmd_args[1] not in ALLOWED_PYTHON_MODULES:
+                raise PermissionError(
+                    f"python3 -m module must be one of {sorted(ALLOWED_PYTHON_MODULES)}."
+                )
+        elif cmd_args[0].startswith("-"):
+            raise PermissionError(
+                "python3 flags like '-c' are blocked in run_verify. Use '-m <module>' or a '.agent/rules/*.py' script."
+            )
+        else:
+            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=project_dir)
+            rules_root = os.path.realpath(os.path.join(project_dir, ".agent", "rules"))
+            real_script = os.path.realpath(script_path)
+            in_rules_dir = (
+                real_script.startswith(rules_root + os.sep)
+                and real_script.lower().endswith(".py")
+            )
+            if not in_rules_dir:
+                raise PermissionError(
+                    "In run_verify, direct python3 scripts must be '.py' files strictly inside '.agent/rules/'. "
+                    "Use '-m <module>' or run longer/other repo scripts asynchronously via 'job_start'."
+                )
 
     safe_args = ctx.guard.validate_args(cmd_args, project_dir)
     res = ctx.runner.run(
@@ -906,7 +928,11 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="run_verify",
-        description="Run an allowlisted verification command (pytest, swift, npm, pnpm, yarn, bun, npx, go, cargo, ruff, docker read-only) in an approved folder.",
+        description=(
+            "Run a fast allowlisted verification command (pytest, python3 -m <unittest|pytest|py_compile|mypy|ruff> "
+            "or python3 .agent/rules/*.py check scripts, swift, npm, pnpm, yarn, bun, npx, go, cargo, ruff, docker read-only) "
+            "in an approved folder. For long builds/tests or other repo scripts, use job_start."
+        ),
         input_schema={
             "type": "object",
             "properties": {

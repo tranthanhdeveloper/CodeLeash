@@ -612,6 +612,74 @@ class JobManager:
 
         raise ValueError(f"Unknown job_id: {job_id}")
 
+    def status_multi(
+        self,
+        job_ids: list[str],
+        *,
+        wait_sec: int = DEFAULT_POLL_WAIT_SEC,
+        tail_lines: int = 80,
+    ) -> dict[str, Any]:
+        """Poll multiple background jobs in a single bounded RPC, returning early as soon as ANY job finishes."""
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in job_ids:
+            jid = str(raw or "").strip()
+            if jid and jid not in seen:
+                seen.add(jid)
+                clean_ids.append(jid)
+        if not clean_ids:
+            raise ValueError("job_ids must contain at least one non-empty job_id.")
+        if len(clean_ids) > 16:
+            raise ValueError("job_ids supports at most 16 jobs per poll.")
+
+        eff_wait = max(0, min(int(wait_sec), MAX_POLL_WAIT_SEC))
+        deadline = time.monotonic() + eff_wait
+
+        while True:
+            results: list[dict[str, Any]] = []
+            any_done = False
+            for jid in clean_ids:
+                try:
+                    st = self.status(jid, wait_sec=0, tail_lines=tail_lines)
+                except ValueError as exc:
+                    st = {"ok": False, "job_id": jid, "status": "not_found", "error": str(exc)}
+                results.append(st)
+                if st.get("status") != "running":
+                    any_done = True
+
+            if any_done or eff_wait <= 0:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            # Wake immediately if a local job finishes; otherwise bound poll slice to 0.2s
+            slice_sec = min(0.2, remaining)
+            first_local: BackgroundJob | None = None
+            with self._lock:
+                for jid in clean_ids:
+                    j = self._jobs.get(jid)
+                    if j is not None and not j.done_event.is_set():
+                        first_local = j
+                        break
+            if first_local is not None:
+                first_local.done_event.wait(timeout=slice_sec)
+            else:
+                time.sleep(slice_sec)
+
+        running_ids = [r["job_id"] for r in results if r.get("status") == "running"]
+        completed_ids = [r["job_id"] for r in results if r.get("status") != "running"]
+        return {
+            "ok": all(bool(r.get("ok")) for r in results),
+            "job_ids": clean_ids,
+            "count": len(results),
+            "all_done": len(running_ids) == 0,
+            "any_done": len(completed_ids) > 0,
+            "running_job_ids": running_ids,
+            "completed_job_ids": completed_ids,
+            "jobs": results,
+        }
+
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)

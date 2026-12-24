@@ -968,14 +968,26 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             ),
         }
 
-    # Stateful Quality Gate: ensure current workspace fingerprint passed compliance + tests before pushing
+    # Stateful Quality Gate: fail-closed; auto-runs full compliance only when tests are already verified
     skip_quality_gate = bool(args.get("skip_quality_gate", False))
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
-    gate_status = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    if dry_run or skip_quality_gate:
+        gate_status = gate_store.check(project_dir, fp["fingerprint"])
+        auto_compliance: dict[str, Any] | None = None
+    else:
+        from .compliance import ensure_quality_gate_for_write
+
+        gate_status, auto_compliance = ensure_quality_gate_for_write(
+            project_dir,
+            ctx,
+            fp=fp,
+            gate_store=gate_store,
+        )
     if not dry_run and not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
         next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
-        return {
+        blocked_res: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
             "project_dir": project_dir,
@@ -994,6 +1006,15 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_push.",
             ),
         }
+        if auto_compliance is not None and not auto_compliance.get("ok"):
+            blocked_res["auto_compliance_failed"] = True
+            blocked_res["compliance_errors"] = auto_compliance.get("errors", [])
+            blocked_res["error"] = (
+                f"Stateful Quality Gate blocked git_push: automatic check_compliance found "
+                f"{auto_compliance.get('error_count', len(auto_compliance.get('errors', [])))} error(s). "
+                "Fix all compliance violations and re-verify before pushing."
+            )
+        return blocked_res
 
     cmd = ["git", "push", "--verify"]
     if set_upstream:
@@ -1253,13 +1274,26 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                 ),
             }
 
-    # Stateful Quality Gate (matching git_push)
+    # Stateful Quality Gate (fail-closed; auto-runs full compliance only when tests are already verified)
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
-    gate_status = QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    if skip_quality_gate:
+        gate_status = gate_store.check(project_dir, fp["fingerprint"])
+        auto_compliance_commit: dict[str, Any] | None = None
+    else:
+        from .compliance import ensure_quality_gate_for_write
+
+        gate_status, auto_compliance_commit = ensure_quality_gate_for_write(
+            project_dir,
+            ctx,
+            fp=fp,
+            gate_store=gate_store,
+            files=rel_files,
+        )
     if not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
         next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
-        return {
+        blocked_commit: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
             "project_dir": project_dir,
@@ -1278,6 +1312,15 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_commit.",
             ),
         }
+        if auto_compliance_commit is not None and not auto_compliance_commit.get("ok"):
+            blocked_commit["auto_compliance_failed"] = True
+            blocked_commit["compliance_errors"] = auto_compliance_commit.get("errors", [])
+            blocked_commit["error"] = (
+                f"Stateful Quality Gate blocked git_commit: automatic check_compliance found "
+                f"{auto_compliance_commit.get('error_count', len(auto_compliance_commit.get('errors', [])))} error(s). "
+                "Fix all compliance violations and re-verify before committing."
+            )
+        return blocked_commit
 
     # Stage existing paths and tracked deletions; skip paths already removed from index (e.g. by git_mv)
     add_targets: list[str] = []

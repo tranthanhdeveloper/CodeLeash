@@ -9,6 +9,9 @@ from .config import redact_secrets
 
 # ANSI escape sequence stripper
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Docker BuildKit step prefix: "#39 206.5 FAILED tests/..." or "#12 [builder 3/5] 0.42 ..."
+# Matches at most one trailing space so inner indentation (go test, unittest, cargo) is preserved.
+_BUILDKIT_PREFIX_RE = re.compile(r"^#\d+\s+(?:\[[^\]]+\]\s+)?\d+(?:\.\d+)?(?: |$)")
 
 # pytest: "FAILED tests/test_foo.py::TestA::test_bar - AssertionError: boom"
 _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+([^\s:]+)(?:::([^\s]+))?(?:\s+-\s+(.+))?$")
@@ -52,7 +55,7 @@ def parse_test_failures(raw_text: str, *, max_items: int = 30) -> dict[str, Any]
         return {"total_failures": 0, "detected_runners": [], "truncated": False, "failures": []}
 
     cleaned = _ANSI_RE.sub("", redact_secrets(raw_text))
-    lines = cleaned.splitlines()
+    lines = [_BUILDKIT_PREFIX_RE.sub("", ln) for ln in cleaned.splitlines()]
     failures: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, int | None, str]] = set()
     runners: set[str] = set()

@@ -63,6 +63,15 @@ def _validate_job_command(binary: str, cmd_args: list[str], project_dir: str, ct
             raise PermissionError(f"Subcommand for '{binary}' must be one of {allowed_subs}.")
 
     if binary == "docker" and len(cmd_args) >= 2 and cmd_args[0] == "compose":
+        if cmd_args[1] == "down":
+            raise PermissionError(
+                "Destructive 'docker compose down' is intentionally blocked in job_start to enforce volume-protection guardrails. "
+                "Use the dedicated 'docker_compose_down' tool instead."
+            )
+        if cmd_args[1] == "restart":
+            raise PermissionError(
+                "'docker compose restart' is not allowed in job_start. Use the dedicated 'docker_compose_restart' tool instead."
+            )
         if cmd_args[1] not in {"build", "up", "run", "ps", "logs"}:
             raise PermissionError("For async 'docker compose', allowed subcommands are build, up, run, ps, logs.")
 
@@ -199,11 +208,33 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
 
 
 def _handle_job_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    job_id = str(args.get("job_id", "")).strip()
-    if not job_id:
-        raise ValueError("Missing required parameter: job_id.")
+    raw_ids = args.get("job_ids")
+    job_id = str(args.get("job_id") or "").strip()
     wait_sec = int(args.get("wait_sec", DEFAULT_POLL_WAIT_SEC))
     tail_lines = int(args.get("tail_lines", 80))
+
+    if isinstance(raw_ids, list) and raw_ids:
+        multi = _jobs_for(ctx).status_multi(raw_ids, wait_sec=wait_sec, tail_lines=tail_lines)
+        processed: list[dict[str, Any]] = []
+        for item in multi["jobs"]:
+            if item.get("status") == "not_found":
+                processed.append(item)
+            else:
+                processed.append(_attach_job_postprocessing(item, ctx))
+        multi["jobs"] = processed
+        multi["ok"] = all(bool(r.get("ok")) for r in processed)
+        if multi["running_job_ids"]:
+            multi["next_action"] = build_next_action(
+                action="poll",
+                ask_user=False,
+                tool="job_status",
+                args={"job_ids": multi["running_job_ids"], "wait_sec": DEFAULT_POLL_WAIT_SEC},
+                reason="One or more jobs are still running; poll all remaining jobs together in a single job_status(job_ids=...) call.",
+            )
+        return multi
+
+    if not job_id:
+        raise ValueError("Missing required parameter: provide 'job_id' or non-empty 'job_ids'.")
     res = _jobs_for(ctx).status(job_id, wait_sec=wait_sec, tail_lines=tail_lines)
     return _attach_job_postprocessing(res, ctx)
 
@@ -387,13 +418,19 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="job_status",
         description=(
-            f"Wait up to {MAX_POLL_WAIT_SEC}s (default {DEFAULT_POLL_WAIT_SEC}s, hard-capped under desktop MCP client RPC timeouts) for a background job "
-            "started with job_start, returning status, duration, error highlights, and tail logs."
+            f"Wait up to {MAX_POLL_WAIT_SEC}s (default {DEFAULT_POLL_WAIT_SEC}s, hard-capped under desktop MCP client RPC timeouts) "
+            "for one background job ('job_id') or multiple parallel jobs ('job_ids', returning early as soon as ANY finishes) "
+            "started with job_start, returning status, duration, error highlights, parsed failures, and tail logs."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "job_id": {"type": "string"},
+                "job_id": {"type": "string", "description": "Single job_id to poll (mutually optional with job_ids)."},
+                "job_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Multiple job_ids to wait on together in 1 RPC (returns early as soon as ANY finishes, avoiding parallel MCP timeout stacking).",
+                },
                 "wait_sec": {
                     "type": "integer",
                     "default": DEFAULT_POLL_WAIT_SEC,
@@ -401,7 +438,6 @@ def register(registry: Registry) -> None:
                 },
                 "tail_lines": {"type": "integer", "default": 80},
             },
-            "required": ["job_id"],
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_job_status,
