@@ -456,6 +456,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--list-tools", action="store_true", help="List all registered MCP tools and exit")
     parser.add_argument("--feedback-report", action="store_true", help="Print prioritized open AI tool feedback report and exit")
     parser.add_argument("--watch", action="store_true", help="Auto hot-reload when codeleash .py files or config.json change")
+    parser.add_argument("--dashboard", action="store_true", help="Start the local Mission Control web dashboard on 127.0.0.1")
+    parser.add_argument("--dashboard-port", type=int, default=47822, help="Port for --dashboard (default: 47822)")
+    parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser when starting --dashboard")
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args = parser.parse_args(argv)
 
@@ -494,6 +497,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_diagnose(cfg, tail_lines=args.tail)
     if args.smoke_test:
         return run_smoke_test(cfg, cwd_hint=args.cwd)
+    if args.dashboard:
+        from .dashboard import serve_dashboard
+
+        return serve_dashboard(cfg, port=args.dashboard_port, open_browser=not args.no_open)
 
     registry = build_registry()
     if args.list_tools:
