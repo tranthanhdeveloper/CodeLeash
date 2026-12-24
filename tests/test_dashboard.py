@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,14 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from codeleash.config import ServerConfig
-from codeleash.dashboard import DashboardServer, build_dashboard_snapshot
+from codeleash.dashboard import (
+    DASHBOARD_HTML,
+    DashboardServer,
+    build_dashboard_snapshot,
+    dashboard_status,
+    start_dashboard_daemon,
+    stop_dashboard_daemon,
+)
 from codeleash.gc import temp_screenshots_dir
 from codeleash.workflow import WorkflowStore
 
@@ -56,7 +64,17 @@ class TestDashboard(unittest.TestCase):
         jobs_dir = self.state_dir / "jobs"
         jobs_dir.mkdir(parents=True, exist_ok=True)
         (jobs_dir / "job_12345_abc.json").write_text(
-            json.dumps({"job_id": "job_12345_abc", "name": "unit-suite", "status": "done", "exit_code": 0, "started_at": 100.0, "finished_at": 105.0}),
+            json.dumps(
+                {
+                    "job_id": "job_12345_abc",
+                    "name": "unit-suite",
+                    "cmd": ["python3", "-m", "unittest"],
+                    "status": "done",
+                    "exit_code": 0,
+                    "started_at": 100.0,
+                    "finished_at": 105.0,
+                }
+            ),
             encoding="utf-8",
         )
         (jobs_dir / "job_12345_abc.log").write_text("line 1\nALL TESTS OK\n", encoding="utf-8")
@@ -78,17 +96,28 @@ class TestDashboard(unittest.TestCase):
                 self.assertIn("dag-arrow", html)
                 self.assertIn(srv.csrf_token, html)
 
+            with urlopen(f"{url}/api/health", timeout=5) as resp:
+                hdata = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(hdata["ok"])
+                self.assertEqual(hdata["pid"], os.getpid())
+
             with urlopen(f"{url}/api/snapshot", timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(data["ok"])
                 self.assertEqual(len(data["jobs"]), 1)
+                self.assertEqual(data["jobs"][0]["command"], ["python3", "-m", "unittest"])
 
             with urlopen(f"{url}/api/conversations/conv_dash_1", timeout=5) as resp:
                 conv_data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(conv_data["ok"])
                 self.assertEqual(conv_data["lifecycle"]["phase"], "critique")
 
-            with urlopen(f"{url}/api/jobs/job_12345_abc/logs", timeout=5) as resp:
+            # Verify JS log join uses actual newline escape (not double-escaped '\\n')
+            self.assertIn(".join('\\n')", DASHBOARD_HTML)
+            self.assertNotIn(".join('\\\\n')", DASHBOARD_HTML)
+
+            # Invalid ?tail= must safely fall back instead of 500
+            with urlopen(f"{url}/api/jobs/job_12345_abc/logs?tail=notanint", timeout=5) as resp:
                 log_data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(log_data["ok"])
                 self.assertIn("ALL TESTS OK", log_data["lines"])
@@ -164,6 +193,50 @@ class TestDashboard(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=3)
             srv.stop()
+
+    def test_dashboard_background_daemon_start_idempotent_status_and_stop(self) -> None:
+        # Pick an ephemeral free localhost port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        cfg_file = self.root / "config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "allowed_roots": [str(self.repo)],
+                    "audit_log_path": str(self.state_dir / "audit.jsonl"),
+                    "agent_mode": "off",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cfg.config_path = cfg_file
+        try:
+            started = start_dashboard_daemon(self.cfg, port=port, open_browser=False, config_path=str(cfg_file))
+            self.assertTrue(started["ok"], msg=str(started))
+            self.assertTrue(started["running"])
+            self.assertFalse(started["already_running"])
+            pid = started["pid"]
+
+            st = dashboard_status(self.cfg, port=port)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["pid"], pid)
+
+            # Calling start again must be idempotent (reuse existing daemon, same PID)
+            again = start_dashboard_daemon(self.cfg, port=port, open_browser=False, config_path=str(cfg_file))
+            self.assertTrue(again["ok"])
+            self.assertTrue(again["already_running"])
+            self.assertEqual(again["pid"], pid)
+
+            stopped = stop_dashboard_daemon(self.cfg, port=port)
+            self.assertTrue(stopped["ok"])
+            self.assertTrue(stopped["stopped"])
+
+            after = dashboard_status(self.cfg, port=port)
+            self.assertFalse(after["running"])
+        finally:
+            stop_dashboard_daemon(self.cfg, port=port)
 
 
 if __name__ == "__main__":

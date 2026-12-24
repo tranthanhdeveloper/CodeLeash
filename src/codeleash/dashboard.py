@@ -8,8 +8,11 @@ import re
 import secrets
 import signal
 import subprocess
+import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +29,34 @@ from .workflow import WorkflowStore
 
 DEFAULT_DASHBOARD_PORT = 47822
 _SAFE_JOB_ID_RE = re.compile(r"^job_[A-Za-z0-9_-]{4,64}$")
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_SLOW_CACHE_LOCK = threading.Lock()
+_SLOW_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def _cache_get(key: str, ttl_sec: float) -> tuple[bool, Any]:
+    now = time.monotonic()
+    with _SLOW_CACHE_LOCK:
+        entry = _SLOW_CACHE.get(key)
+        if entry is not None and (now - entry[0]) < ttl_sec:
+            return True, entry[1]
+    return False, None
+
+
+def _cache_set(key: str, val: Any) -> None:
+    with _SLOW_CACHE_LOCK:
+        _SLOW_CACHE[key] = (time.monotonic(), val)
+
+
+def _cache_invalidate_prefix(prefix: str) -> None:
+    with _SLOW_CACHE_LOCK:
+        for k in [k for k in _SLOW_CACHE if k.startswith(prefix)]:
+            _SLOW_CACHE.pop(k, None)
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 def _read_recent_jobs(state_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
@@ -59,7 +90,7 @@ def _read_recent_jobs(state_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
                         "started_at": started,
                         "finished_at": finished,
                         "duration_sec": duration,
-                        "command": data.get("command") or [],
+                        "command": data.get("cmd") or data.get("command") or [],
                     },
                 )
             )
@@ -235,10 +266,26 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
     tasks = tasks_res.get("tasks", [])
     jobs = _read_recent_jobs(state_dir, limit=40)
     stamps = qg_store.list_all(limit=30)
-    worktrees = _scan_worktrees_quick(cfg.allowed_roots)
+    cache_scope = f"{state_dir}:{','.join(cfg.allowed_roots)}"
+    hit_wt, worktrees = _cache_get(f"wt:{cache_scope}", ttl_sec=10.0)
+    if not hit_wt:
+        worktrees = _scan_worktrees_quick(cfg.allowed_roots)
+        _cache_set(f"wt:{cache_scope}", worktrees)
+
     audit_recent = _read_recent_audit(cfg.audit_log_path, limit=25)
-    gc_preview = run_state_gc(state_dir, dry_run=True)
-    agent_info = check_agent_health(cfg, timeout_sec=0.5) if include_agent_health else {"reachable": False}
+
+    hit_gc, gc_preview = _cache_get(f"gc:{state_dir}", ttl_sec=10.0)
+    if not hit_gc:
+        gc_preview = run_state_gc(state_dir, dry_run=True)
+        _cache_set(f"gc:{state_dir}", gc_preview)
+
+    if include_agent_health:
+        hit_ag, agent_info = _cache_get(f"ag:{cfg.agent_url}", ttl_sec=5.0)
+        if not hit_ag:
+            agent_info = check_agent_health(cfg, timeout_sec=0.5)
+            _cache_set(f"ag:{cfg.agent_url}", agent_info)
+    else:
+        agent_info = {"reachable": False}
 
     running_jobs = sum(1 for j in jobs if j.get("status") == "running")
     active_convs = sum(1 for c in conversations if c.get("status") == "active")
@@ -731,28 +778,37 @@ class DashboardServer:
 
             def _send_json(self, code: int, payload: dict[str, Any]) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _send_html(self, html: str) -> None:
                 body = html.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _verify_csrf(self) -> bool:
                 provided = str(self.headers.get("X-CodeLeash-CSRF") or "")
                 return bool(provided) and secrets.compare_digest(provided, csrf_token)
 
             def _read_json_body(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length") or "0")
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return {}
                 if length <= 0 or length > 65536:
                     return {}
                 try:
@@ -764,6 +820,18 @@ class DashboardServer:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path
+                if path == "/api/health":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "server": SERVER_NAME,
+                            "version": __version__,
+                            "pid": os.getpid(),
+                            "port": int(self.server.server_address[1]),
+                        },
+                    )
+                    return
                 if path in {"/", "/index.html"}:
                     self._send_html(DASHBOARD_HTML.replace("__CODELEASH_CSRF__", csrf_token))
                     return
@@ -779,7 +847,10 @@ class DashboardServer:
                 if path.startswith("/api/jobs/") and path.endswith("/logs"):
                     jid = unquote(path[len("/api/jobs/") : -len("/logs")]).strip()
                     qs = parse_qs(parsed.query)
-                    tail = int((qs.get("tail") or ["80"])[0])
+                    try:
+                        tail = int((qs.get("tail") or ["80"])[0])
+                    except (ValueError, TypeError):
+                        tail = 80
                     res = _read_job_log_tail(cfg.audit_log_path.parent, jid, tail_lines=tail)
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND, res)
                     return
@@ -797,6 +868,7 @@ class DashboardServer:
                     state_dir = cfg.audit_log_path.parent
                     running_ids = [j["job_id"] for j in _read_recent_jobs(state_dir, limit=100) if j.get("status") == "running"]
                     res = run_state_gc(state_dir, active_job_ids=running_ids, dry_run=dry_run)
+                    _cache_invalidate_prefix(f"gc:{state_dir}")
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path.startswith("/api/jobs/") and path.endswith("/cancel"):
@@ -809,7 +881,7 @@ class DashboardServer:
         return _Handler
 
     def start_background(self) -> tuple[str, int]:
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
+        self._httpd = _ReusableThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
         actual_port = int(self._httpd.server_address[1])
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="codeleash-dashboard")
         self._thread.start()
@@ -822,19 +894,303 @@ class DashboardServer:
             self._httpd = None
 
 
+def _dashboard_state_path(cfg: ServerConfig) -> Path:
+    return cfg.audit_log_path.parent / "dashboard.json"
+
+
+def _dashboard_log_path(cfg: ServerConfig) -> Path:
+    return cfg.audit_log_path.parent / "dashboard.log"
+
+
+_SPAWNED_DAEMON_PROCS: dict[int, subprocess.Popen[Any]] = {}
+
+
+def _is_pid_running(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    # Reap direct child daemons spawned in-process (prevents zombie false-positives & ResourceWarning)
+    proc = _SPAWNED_DAEMON_PROCS.get(pid)
+    if proc is not None:
+        if proc.poll() is not None:
+            _SPAWNED_DAEMON_PROCS.pop(pid, None)
+            return False
+        return True
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _probe_dashboard_health(port: int, timeout_sec: float = 0.8) -> dict[str, Any] | None:
+    url = f"http://127.0.0.1:{int(port)}/api/health"
+    try:
+        with _NO_PROXY_OPENER.open(url, timeout=timeout_sec) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok") and data.get("server") == SERVER_NAME:
+                return data
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return None
+    return None
+
+
+def _write_dashboard_state(cfg: ServerConfig, payload: dict[str, Any]) -> None:
+    sp = _dashboard_state_path(cfg)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sp.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, sp)
+    except OSError:
+        pass
+
+
+def _read_dashboard_state(cfg: ServerConfig) -> dict[str, Any] | None:
+    sp = _dashboard_state_path(cfg)
+    if not sp.is_file():
+        return None
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _clear_dashboard_state(cfg: ServerConfig, *, expected_pid: int | None = None) -> None:
+    sp = _dashboard_state_path(cfg)
+    if not sp.is_file():
+        return
+    if expected_pid is not None:
+        cur = _read_dashboard_state(cfg)
+        if cur and cur.get("pid") != expected_pid:
+            return
+    try:
+        sp.unlink()
+    except OSError:
+        pass
+
+
+def dashboard_status(cfg: ServerConfig, *, port: int = DEFAULT_DASHBOARD_PORT) -> dict[str, Any]:
+    """Return running status of the background Mission Control dashboard daemon."""
+    state = _read_dashboard_state(cfg)
+    target_port = int(state.get("port") or port) if state else int(port)
+    pid = state.get("pid") if state else None
+    health = _probe_dashboard_health(target_port)
+
+    if health is not None:
+        live_pid = int(health.get("pid") or pid or 0)
+        return {
+            "ok": True,
+            "running": True,
+            "pid": live_pid,
+            "port": int(health.get("port") or target_port),
+            "url": f"http://127.0.0.1:{int(health.get('port') or target_port)}",
+            "version": health.get("version"),
+            "log_path": str(_dashboard_log_path(cfg)),
+        }
+
+    # Clean up stale state file if the recorded process is dead
+    if state is not None and not _is_pid_running(pid):
+        _clear_dashboard_state(cfg, expected_pid=pid)
+
+    return {
+        "ok": True,
+        "running": False,
+        "pid": None,
+        "port": int(port),
+        "url": f"http://127.0.0.1:{int(port)}",
+        "log_path": str(_dashboard_log_path(cfg)),
+    }
+
+
+def stop_dashboard_daemon(cfg: ServerConfig, *, port: int = DEFAULT_DASHBOARD_PORT) -> dict[str, Any]:
+    """Gracefully stop the background Mission Control dashboard via SIGTERM."""
+    st = dashboard_status(cfg, port=port)
+    pid = st.get("pid")
+    if not st.get("running") or not isinstance(pid, int) or pid <= 1:
+        _clear_dashboard_state(cfg)
+        return {"ok": True, "stopped": False, "was_running": False, "message": "Dashboard is not running."}
+
+    if pid == os.getpid():
+        return {"ok": False, "stopped": False, "error": "Refusing to stop current process."}
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        _clear_dashboard_state(cfg, expected_pid=pid)
+        return {"ok": True, "stopped": True, "was_running": True, "pid": pid}
+    except OSError as exc:
+        return {"ok": False, "stopped": False, "pid": pid, "error": str(exc)}
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _is_pid_running(pid):
+            break
+        time.sleep(0.1)
+
+    still_alive = _is_pid_running(pid)
+    if not still_alive:
+        _clear_dashboard_state(cfg, expected_pid=pid)
+    return {
+        "ok": not still_alive,
+        "stopped": not still_alive,
+        "was_running": True,
+        "pid": pid,
+        "port": st.get("port"),
+    }
+
+
+def start_dashboard_daemon(
+    cfg: ServerConfig,
+    *,
+    port: int = DEFAULT_DASHBOARD_PORT,
+    open_browser: bool = True,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """Start the Mission Control dashboard detached in the background (idempotent if already running)."""
+    existing = dashboard_status(cfg, port=port)
+    if existing.get("running") and int(existing.get("port") or 0) == int(port):
+        url = str(existing["url"])
+        if open_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        return {
+            **existing,
+            "already_running": True,
+            "stop_command": "codeleash --dashboard-stop",
+        }
+
+    log_path = _dashboard_log_path(cfg)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "codeleash",
+        "--dashboard",
+        "--foreground",
+        "--no-open",
+        "--dashboard-port",
+        str(int(port)),
+    ]
+    if config_path:
+        cmd.extend(["--config", str(config_path)])
+    elif cfg.config_path.is_file():
+        cmd.extend(["--config", str(cfg.config_path)])
+
+    env = os.environ.copy()
+    src_dir = str(Path(__file__).resolve().parent.parent)
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_dir not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+
+    with open(log_path, "a", encoding="utf-8") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    _SPAWNED_DAEMON_PROCS[proc.pid] = proc
+
+    deadline = time.monotonic() + 4.0
+    health: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        health = _probe_dashboard_health(port, timeout_sec=0.4)
+        if health is not None:
+            break
+        time.sleep(0.1)
+
+    if health is None:
+        tail = ""
+        try:
+            tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:])
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "running": False,
+            "pid": proc.pid,
+            "port": int(port),
+            "log_path": str(log_path),
+            "error": f"Dashboard failed to become healthy on port {port} within 4s.",
+            "log_tail": tail,
+        }
+
+    actual_port = int(health.get("port") or port)
+    url = f"http://127.0.0.1:{actual_port}"
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "running": True,
+        "already_running": False,
+        "pid": int(health.get("pid") or proc.pid),
+        "port": actual_port,
+        "url": url,
+        "log_path": str(log_path),
+        "stop_command": "codeleash --dashboard-stop",
+    }
+
+
 def serve_dashboard(cfg: ServerConfig, *, port: int = DEFAULT_DASHBOARD_PORT, open_browser: bool = True) -> int:
     srv = DashboardServer(cfg, port=port)
     url, actual_port = srv.start_background()
-    print(f"CodeLeash Mission Control running at {url} (Ctrl+C to stop)")
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    prev_term = signal.signal(signal.SIGTERM, _handle_stop)
+    prev_int = signal.signal(signal.SIGINT, _handle_stop)
+
+    _write_dashboard_state(
+        cfg,
+        {
+            "pid": os.getpid(),
+            "port": actual_port,
+            "url": url,
+            "version": __version__,
+            "log_path": str(_dashboard_log_path(cfg)),
+            "started_at": time.time(),
+        },
+    )
+    print(f"CodeLeash Mission Control running at {url} (PID {os.getpid()})", flush=True)
     if open_browser:
         try:
             webbrowser.open(url)
         except Exception:
             pass
     try:
-        while True:
-            time.sleep(0.5)
+        while not stop_event.is_set():
+            stop_event.wait(timeout=0.5)
     except KeyboardInterrupt:
-        print(f"\nStopping dashboard on port {actual_port}...")
+        pass
+    finally:
+        print(f"Stopping dashboard on port {actual_port}...", flush=True)
         srv.stop()
-        return 0
+        _clear_dashboard_state(cfg, expected_pid=os.getpid())
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+    return 0
