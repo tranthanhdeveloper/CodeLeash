@@ -213,6 +213,7 @@ class QualityGateStore:
 
         compliance_ok = bool(by_kind.get("compliance", {}).get("matches_current_tree"))
         verify_ok = bool(by_kind.get("verify", {}).get("matches_current_tree"))
+        subagent_review_ok = bool(by_kind.get("subagent_review", {}).get("matches_current_tree"))
         missing: list[str] = []
         if not compliance_ok:
             missing.append("check_compliance")
@@ -224,6 +225,7 @@ class QualityGateStore:
             "fingerprint": current_fingerprint,
             "compliance_verified": compliance_ok,
             "tests_verified": verify_ok,
+            "subagent_review_verified": subagent_review_ok,
             "missing_checks": missing,
             "stamps": by_kind,
         }

@@ -20,6 +20,7 @@ from .config import open_sqlite_wal, redact_secrets
 from .policy import load_policy
 from .quality_gate import QualityGateStore, compute_workspace_fingerprint
 from .registry import Registry, ToolContext, ToolHandler
+from .workflow import WorkflowStore
 
 DEFAULT_REPO_MEMORY_DIR = Path.home() / ".local" / "state" / "codeleash" / "repo_memory"
 DEFAULT_MAX_DIGEST_CHARS = 3200
@@ -83,6 +84,8 @@ _GUARD_EXEMPT_TOOLS = frozenset({
     "repo_memory_list",
     "repo_memory_delete",
     "promote_memory_to_guard",
+    "subagent_review_prepare",
+    "subagent_review_record",
     "conversation_list",
     "conversation_get",
     "conversation_upsert",
@@ -105,6 +108,8 @@ _BOOTSTRAP_SKIP_TOOLS = frozenset({
     "repo_memory_list",
     "repo_memory_delete",
     "promote_memory_to_guard",
+    "subagent_review_prepare",
+    "subagent_review_record",
     "submit_tool_feedback",
     "review_tool_feedback",
     "update_feedback_status",
@@ -1173,6 +1178,27 @@ def evaluate_operational_guards(
                     project_dir=norm_dir,
                 )
 
+        if bool(rule.get("require_subagent_review", False)):
+            fp = compute_workspace_fingerprint(norm_dir, ctx.runner)
+            gate_store = QualityGateStore(state_dir=_state_base_dir(ctx))
+            status = gate_store.check(norm_dir, fp["fingerprint"])
+            if not status.get("subagent_review_verified"):
+                return _guard_block_response(
+                    guard_id=gid,
+                    tool_name=tool_name,
+                    message=custom_msg
+                    or (
+                        f"Precondition '{gid}' blocked '{tool_name}': an independent subagent code review is required "
+                        "for the current workspace diff before proceeding."
+                    ),
+                    instead_do=instead_do
+                    or (
+                        f"Call subagent_review_prepare(project_dir='{norm_dir}'), spawn a fresh read-only review subagent "
+                        "to audit the diff, then record its verdict via subagent_review_record(reviewer_type='subagent')."
+                    ),
+                    project_dir=norm_dir,
+                )
+
     return None
 
 
@@ -1208,6 +1234,28 @@ def wrap_registry_with_repo_context(registry: Registry) -> None:
                         return blocked
 
                 result = fn(args, ctx)
+
+                # Auto-progress active workflow DAG steps based on real tool execution (even on failing reproduce tests)
+                if resolved_dir is not None and isinstance(result, dict):
+                    try:
+                        cid_hint = ""
+                        if isinstance(args, dict) and isinstance(args.get("conversation_id"), str):
+                            cid_hint = args["conversation_id"]
+                        elif isinstance(ctx.meta, dict):
+                            for k in ("conversationId", "conversation_id"):
+                                if isinstance(ctx.meta.get(k), str) and ctx.meta[k].strip():
+                                    cid_hint = ctx.meta[k].strip()
+                                    break
+                        wf_store = WorkflowStore(state_dir=_state_base_dir(ctx))
+                        wf_store.auto_progress_for_tool(
+                            project_dir=resolved_dir,
+                            tool_name=tname,
+                            ok=bool(result.get("ok", True)),
+                            conversation_id=cid_hint,
+                            result=result,
+                        )
+                    except Exception:
+                        pass
 
                 # Post-hook: Anti-Compaction Repo Context Auto-Bootstrap + Glob-Scoped Rule Injection
                 if resolved_dir is None or not isinstance(result, dict) or not result.get("ok", True):

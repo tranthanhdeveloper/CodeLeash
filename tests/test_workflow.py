@@ -64,7 +64,7 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         wf = started["workflow"]
         wf_id = wf["workflow_id"]
         self.assertEqual(wf["status"], "active")
-        self.assertEqual(wf["progress"], "0/6")
+        self.assertEqual(wf["progress"], "0/7")
         self.assertFalse(wf["requires_user_decision"])
         self.assertEqual(wf["next_action"]["action"], "execute_step")
         self.assertFalse(wf["next_action"]["ask_user"])
@@ -75,8 +75,16 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         self.assertEqual(res_data["count"], 1)
         self.assertEqual(res_data["workflows"][0]["workflow_id"], wf_id)
 
-        # Advance through all 6 steps
-        for expected_step in ("discover", "reuse_check", "implement_patch", "verify", "compliance_audit", "final_review"):
+        # Advance through all 7 steps (including independent subagent_review)
+        for expected_step in (
+            "discover",
+            "reuse_check",
+            "implement_patch",
+            "verify",
+            "compliance_audit",
+            "subagent_review",
+            "final_review",
+        ):
             adv = self._call(
                 "workflow_advance",
                 {"workflow_id": wf_id, "step_id": expected_step, "outcome": "done", "note": f"Finished {expected_step}"},
@@ -85,7 +93,7 @@ class TestWorkflowAndNextAction(unittest.TestCase):
             wf = adv["workflow"]
 
         self.assertEqual(wf["status"], "completed")
-        self.assertEqual(wf["progress"], "6/6")
+        self.assertEqual(wf["progress"], "7/7")
         self.assertEqual(wf["next_action"]["action"], "report_to_user")
 
         # Completed workflow no longer appears in active resource
@@ -619,12 +627,23 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         )
         self.assertTrue(comp_done["ok"])
 
-        # Complete verify with explicit user_override, then final_review -> completed
+        # Complete verify and subagent_review, then final_review -> completed
         ver_done = self._call(
             "workflow_advance",
             {"workflow_id": wf_id, "step_id": "verify", "outcome": "done", "user_override": True},
         )
         self.assertTrue(ver_done["ok"])
+        sub_rev = self._call(
+            "subagent_review_record",
+            {
+                "project_dir": str(self.root),
+                "reviewer_type": "subagent",
+                "verdict": "approved",
+                "summary": "Independent review passed.",
+                "reviewed_files": ["app.py"],
+            },
+        )
+        self.assertTrue(sub_rev["ok"])
         final = self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "final_review", "outcome": "done"})
         self.assertTrue(final["ok"])
         self.assertEqual(final["workflow"]["status"], "completed")

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..policy import POLICY_FILENAME, load_policy
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..repo_context import (
     DEFAULT_MAX_DIGEST_CHARS,
@@ -19,6 +20,7 @@ from ..repo_context import (
     discover_runbooks,
     match_scoped_rules,
 )
+from ..workflow import WorkflowStore
 
 
 def _store(ctx: ToolContext) -> RepoMemoryStore:
@@ -222,6 +224,7 @@ def _handle_promote_memory_to_guard(args: dict[str, Any], ctx: ToolContext) -> d
             "command_pattern": str(args.get("command_pattern") or "").strip(),
             "require_runbook": str(args.get("require_runbook") or "").strip(),
             "require_quality_gate": bool(args.get("require_quality_gate", False)),
+            "require_subagent_review": bool(args.get("require_subagent_review", False)),
             "allowed_branches": list(args.get("allowed_branches") or []),
             "blocked_branches": list(args.get("blocked_branches") or []),
             "message": message or f"Precondition required before {tools}.",
@@ -246,6 +249,118 @@ def _handle_promote_memory_to_guard(args: dict[str, Any], ctx: ToolContext) -> d
         "guard_id": rule_id,
         "updated": updated,
         "rule": entry,
+    }
+
+
+def _handle_subagent_review_prepare(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Package git diff, changed files, scoped rules, and repo memories into a ready-to-launch independent review subagent prompt."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    focus_areas = args.get("focus_areas") or [
+        "Logic bugs & edge cases",
+        "Security & secret handling",
+        "Regressions & missing tests",
+        "Adherence to repo deploy/workflow rules",
+    ]
+    status_res = ctx.runner.run(["git", "status", "--porcelain=v1"], cwd=project_dir, timeout_sec=10)
+    changed_files: list[str] = []
+    if status_res.get("ok"):
+        for line in (status_res.get("stdout") or "").splitlines():
+            if len(line) > 3:
+                changed_files.append(line[3:].strip().strip('"'))
+
+    diff_res = ctx.runner.run(["git", "diff", "HEAD"], cwd=project_dir, timeout_sec=15)
+    diff_text = (diff_res.get("stdout") or "") if diff_res.get("ok") else ""
+    if len(diff_text) > 12000:
+        diff_text = diff_text[:12000] + "\n... [diff truncated; inspect remaining files via read_file]"
+
+    store = _store(ctx)
+    scoped_rules = match_scoped_rules(project_dir, rel_paths=changed_files, store=store)
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+
+    rules_block = "\n".join(
+        f"- [{r['source']}] {r['name']}: {r['content'][:240]}" for r in scoped_rules[:8]
+    ) or "(None matched)"
+    focus_block = "\n".join(f"- {f}" for f in focus_areas)
+
+    review_prompt = (
+        f"You are an independent read-only Code Reviewer auditing changes in `{project_dir}`.\n"
+        f"Changed files ({len(changed_files)}): {', '.join(changed_files) or '(clean tree / inspect recent commit)'}\n\n"
+        f"Focus areas:\n{focus_block}\n\n"
+        f"Active repo rules for these files:\n{rules_block}\n\n"
+        "Instructions:\n"
+        "1. Audit the diff below (and inspect surrounding code via read_file if needed) WITHOUT modifying any files.\n"
+        "2. Classify every finding as `blocker`, `major`, `minor`, or `info` with exact `file:line` references.\n"
+        "3. Return a clear verdict: `approved`, `approved_with_notes`, or `changes_requested`.\n\n"
+        f"```diff\n{diff_text}\n```"
+    )
+    return {
+        "ok": True,
+        "project_dir": project_dir,
+        "workspace_fingerprint": fp["fingerprint"],
+        "changed_files": changed_files,
+        "scoped_rules_count": len(scoped_rules),
+        "review_prompt": review_prompt,
+        "next_action": {
+            "action": "spawn_review_subagent",
+            "reason": (
+                "Launch a fresh read-only review subagent with `review_prompt`, then call "
+                "`subagent_review_record(project_dir=..., reviewer_type='subagent', verdict=..., summary=..., reviewed_files=...)`."
+            ),
+        },
+    }
+
+
+def _handle_subagent_review_record(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Record an independent subagent code review verdict and stamp QualityGate for the current workspace fingerprint."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    reviewer_type = str(args.get("reviewer_type") or "").strip().lower()
+    verdict = str(args.get("verdict") or "").strip().lower()
+    summary = str(args.get("summary") or "").strip()
+    reviewed_files = [str(f).strip() for f in (args.get("reviewed_files") or []) if str(f).strip()]
+    findings = args.get("findings") if isinstance(args.get("findings"), list) else []
+
+    if reviewer_type != "subagent":
+        return {
+            "ok": False,
+            "error_code": "SUBAGENT_REVIEW_REQUIRED",
+            "error": (
+                "Independent subagent review required: reviewer_type must be 'subagent' "
+                "(self-review by the author agent is rejected)."
+            ),
+        }
+    if verdict not in ("approved", "approved_with_notes", "changes_requested"):
+        raise ValueError("verdict must be one of: approved, approved_with_notes, changes_requested.")
+    if not summary:
+        raise ValueError("summary is required.")
+
+    open_blockers = [
+        f for f in findings
+        if isinstance(f, dict)
+        and str(f.get("severity") or "").lower() == "blocker"
+        and str(f.get("status") or "open").lower() not in ("resolved", "mitigated")
+    ]
+    review_passed = verdict in ("approved", "approved_with_notes") and len(open_blockers) == 0
+
+    fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+    qstore = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+    qstore.record(
+        project_dir=project_dir,
+        kind="subagent_review",
+        fingerprint=fp["fingerprint"],
+        passed=review_passed,
+        detail=f"{verdict} by subagent ({len(reviewed_files)} files, {len(open_blockers)} blockers): {summary[:160]}",
+    )
+
+    return {
+        "ok": True,
+        "project_dir": project_dir,
+        "workspace_fingerprint": fp["fingerprint"],
+        "reviewer_type": reviewer_type,
+        "verdict": verdict,
+        "review_passed": review_passed,
+        "open_blockers": len(open_blockers),
+        "reviewed_files": reviewed_files,
+        "summary": summary,
     }
 
 
@@ -373,6 +488,7 @@ def register(registry: Registry) -> None:
                 "command_pattern": {"type": "string"},
                 "require_runbook": {"type": "string"},
                 "require_quality_gate": {"type": "boolean", "default": False},
+                "require_subagent_review": {"type": "boolean", "default": False},
                 "block_direct_edit": {"type": "boolean", "default": False},
                 "allowed_branches": {"type": "array", "items": {"type": "string"}},
                 "blocked_branches": {"type": "array", "items": {"type": "string"}},
@@ -383,4 +499,55 @@ def register(registry: Registry) -> None:
         },
         annotations=rw,
         handler=_handle_promote_memory_to_guard,
+    )
+    registry.register_tool(
+        name="subagent_review_prepare",
+        description=(
+            "Build a self-contained diff + scoped-rules review brief (`review_prompt`) to spawn an independent "
+            "fresh-context read-only Code Reviewer subagent before committing or merging."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "focus_areas": {"type": "array", "items": {"type": "string"}},
+                "conversation_id": {"type": "string"},
+            },
+            "required": ["project_dir"],
+        },
+        annotations=ro,
+        handler=_handle_subagent_review_prepare,
+    )
+    registry.register_tool(
+        name="subagent_review_record",
+        description=(
+            "Record an independent subagent code review verdict (rejects self-review), stamp QualityGate "
+            "`subagent_review` for the current workspace fingerprint, and auto-advance the `subagent_review` workflow gate."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "reviewer_type": {"type": "string", "enum": ["subagent"], "default": "subagent"},
+                "verdict": {"type": "string", "enum": ["approved", "approved_with_notes", "changes_requested"]},
+                "summary": {"type": "string"},
+                "reviewed_files": {"type": "array", "items": {"type": "string"}},
+                "findings": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "severity": {"type": "string", "enum": ["blocker", "major", "minor", "info"]},
+                            "file": {"type": "string"},
+                            "description": {"type": "string"},
+                            "status": {"type": "string"},
+                        },
+                    },
+                },
+                "conversation_id": {"type": "string"},
+            },
+            "required": ["project_dir", "reviewer_type", "verdict", "summary"],
+        },
+        annotations=rw,
+        handler=_handle_subagent_review_record,
     )

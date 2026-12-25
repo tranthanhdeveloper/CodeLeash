@@ -21,6 +21,7 @@ DONE_WHEN_CHECKS = (
     "tests_pass",
     "verify_pass",
     "quality_gate_pass",
+    "subagent_review_pass",
     "spec_approved",
     "critique_passed",
     "acceptance_passed",
@@ -85,11 +86,24 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "instruction": "Call check_compliance on changed files and auto-fix any errors.",
         },
         {
+            "id": "subagent_review",
+            "title": "Independent subagent code review",
+            "recommended_tools": ["subagent_review_prepare", "subagent_review_record"],
+            "ask_user": False,
+            "depends_on": ["verify", "compliance_audit"],
+            "gate_level": "hard_gate",
+            "done_when": ["subagent_review_pass"],
+            "instruction": (
+                "Call subagent_review_prepare, spawn a fresh read-only review subagent to audit the diff for logic bugs, "
+                "regressions, and security issues, then record the verdict via subagent_review_record(reviewer_type='subagent')."
+            ),
+        },
+        {
             "id": "final_review",
             "title": "Inspect git diff and prepare concise report",
             "recommended_tools": ["git_inspect"],
             "ask_user": False,
-            "depends_on": ["verify", "compliance_audit"],
+            "depends_on": ["subagent_review"],
             "gate_level": "soft",
             "done_when": [],
             "instruction": "Call git_inspect to verify clean diff, then report results to the user.",
@@ -137,11 +151,24 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "instruction": "Re-run failing tests plus check_compliance until green.",
         },
         {
+            "id": "subagent_review",
+            "title": "Independent subagent code review",
+            "recommended_tools": ["subagent_review_prepare", "subagent_review_record"],
+            "ask_user": False,
+            "depends_on": ["verify_fix"],
+            "gate_level": "hard_gate",
+            "done_when": ["subagent_review_pass"],
+            "instruction": (
+                "Call subagent_review_prepare, spawn a fresh read-only review subagent to audit the fix for regressions "
+                "and edge cases, then record the verdict via subagent_review_record(reviewer_type='subagent')."
+            ),
+        },
+        {
             "id": "final_review",
             "title": "Inspect git diff and summarize",
             "recommended_tools": ["git_inspect"],
             "ask_user": False,
-            "depends_on": ["verify_fix"],
+            "depends_on": ["subagent_review"],
             "gate_level": "soft",
             "done_when": [],
             "instruction": "Verify clean diff with git_inspect and report to the user.",
@@ -547,6 +574,7 @@ def evaluate_done_when(
     compliance_ok = bool(status.get("compliance_verified"))
     tests_ok = bool(status.get("tests_verified"))
     ready_to_push = bool(status.get("ready_to_push"))
+    subagent_review_ok = bool(status.get("subagent_review_verified"))
     spec_ok = bool(lc.get("spec_approved"))
     critique_ok = bool(lc.get("critique_passed"))
     acceptance_ok = bool(lc.get("acceptance_passed"))
@@ -568,6 +596,11 @@ def evaluate_done_when(
                 rec_tools.append("check_compliance")
             if not tests_ok and "run_verify" not in rec_tools:
                 rec_tools.append("run_verify")
+        elif check == "subagent_review_pass" and not subagent_review_ok:
+            missing.append("subagent_review_pass")
+            for t in ("subagent_review_prepare", "subagent_review_record"):
+                if t not in rec_tools:
+                    rec_tools.append(t)
         elif check == "spec_approved" and not spec_ok:
             missing.append("spec_approved")
             if "spec_upsert" not in rec_tools:
@@ -956,6 +989,13 @@ class WorkflowStore:
                         "workflow": self._format_workflow(row),
                     }
                 cur = steps[target_idx]
+                if cur.get("status") == "done" and clean_outcome == "done":
+                    return {
+                        "ok": True,
+                        "already_done": True,
+                        "ready_steps": ready_steps,
+                        "workflow": self._format_workflow(row),
+                    }
                 if cur.get("status") in {"done", "skipped"} and clean_outcome != "reset":
                     return {
                         "ok": False,
@@ -1879,11 +1919,47 @@ class WorkflowStore:
         ac_total = len(ac_list)
         ac_verified = sum(1 for c in ac_list if isinstance(c, dict) and c.get("status") in {"verified", "waived"})
 
-        if acceptance_passed:
+        # Observe actual workflow DAG & conversation execution so Mission Control never stays frozen on 'Pending'
+        conv_row = conn.execute(
+            "SELECT status FROM conversations WHERE conversation_id = ?", (cid,)
+        ).fetchone()
+        conv_completed = bool(conv_row and conv_row["status"] == "completed")
+        wf_rows = conn.execute(
+            "SELECT status, steps_json FROM workflows WHERE conversation_id = ? ORDER BY updated_at DESC",
+            (cid,),
+        ).fetchall()
+        has_workflow = bool(wf_rows)
+        done_step_ids: set[str] = set()
+        any_wf_completed = False
+        for wr in wf_rows:
+            if wr["status"] == "completed":
+                any_wf_completed = True
+            try:
+                for st in json.loads(wr["steps_json"] or "[]"):
+                    if isinstance(st, dict) and st.get("status") == "done":
+                        done_step_ids.add(str(st.get("id") or ""))
+            except Exception:
+                pass
+
+        subagent_review_passed = "subagent_review" in done_step_ids
+        code_started = bool(done_step_ids & {"implement_patch", "patch", "localize", "reproduce", "discover"})
+        code_verify_passed = bool(
+            acceptance_passed
+            or any_wf_completed
+            or ({"verify", "compliance_audit"} <= done_step_ids)
+            or ("verify_fix" in done_step_ids)
+        )
+        requirements_ok = bool(spec_approved or has_workflow or code_started or conv_completed)
+        critique_or_review_ok = bool(critique_passed or subagent_review_passed)
+        acceptance_or_done_ok = bool(acceptance_passed or (conv_completed and (code_verify_passed or any_wf_completed)))
+
+        if acceptance_or_done_ok:
             phase = "accepted"
-        elif critique_passed:
+        elif code_verify_passed or code_started:
             phase = "delivery"
-        elif spec_approved:
+        elif critique_or_review_ok:
+            phase = "delivery"
+        elif requirements_ok:
             phase = "critique"
         else:
             phase = "requirements"
@@ -1893,6 +1969,11 @@ class WorkflowStore:
             "spec_approved": spec_approved,
             "critique_passed": critique_passed,
             "acceptance_passed": acceptance_passed,
+            "requirements_ok": requirements_ok,
+            "critique_or_review_ok": critique_or_review_ok,
+            "code_verify_passed": code_verify_passed,
+            "subagent_review_passed": subagent_review_passed,
+            "acceptance_or_done_ok": acceptance_or_done_ok,
             "open_blockers": open_blockers,
             "ac_verified": ac_verified,
             "ac_total": ac_total,
@@ -1900,6 +1981,135 @@ class WorkflowStore:
             "critique": crit,
             "acceptance": acc,
         }
+
+    def auto_progress_for_tool(
+        self,
+        *,
+        project_dir: str,
+        tool_name: str,
+        ok: bool,
+        conversation_id: str = "",
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Automatically advance active workflow DAG steps based on real tool execution so nodes never stay stuck on 'pending'."""
+        tool_to_steps: dict[str, tuple[str, ...]] = {
+            "detect_project": ("discover",),
+            "list_policies": ("discover",),
+            "project_overview": ("discover",),
+            "repo_context_get": ("discover",),
+            "find_reusable": ("reuse_check",),
+            "read_file": ("localize",),
+            "get_file_outline": ("localize",),
+            "grep_code": ("localize",),
+            "find_files": ("localize",),
+            "apply_patch": ("implement_patch", "patch"),
+            "apply_batch_patch": ("implement_patch", "patch"),
+            "run_verify": ("verify", "verify_fix", "reproduce"),
+            "node_test": ("verify", "verify_fix", "reproduce"),
+            "xcode_test": ("verify", "verify_fix", "reproduce"),
+            "swift_test": ("verify", "verify_fix", "reproduce"),
+            "verify_pipeline": ("verify", "verify_fix"),
+            "job_status": ("verify", "verify_fix"),
+            "check_compliance": ("compliance_audit", "verify_fix"),
+            "subagent_review_record": ("subagent_review",),
+            "git_inspect": ("inspect_diff",),
+            "git_commit": ("final_review",),
+            "git_push": ("final_review",),
+            "github_pr_create": ("final_review",),
+        }
+        candidate_step_ids = tool_to_steps.get(tool_name)
+        if not candidate_step_ids:
+            return None
+
+        res = result or {}
+        if tool_name == "job_status":
+            if res.get("status") != "done" or res.get("exit_code") != 0:
+                return None
+        if tool_name == "check_compliance" and int(res.get("error_count", 0) or 0) > 0:
+            return None
+        if tool_name == "subagent_review_record":
+            if not res.get("review_passed"):
+                return None
+
+        norm_dir = os.path.realpath(project_dir)
+        cid = (conversation_id or "").strip()
+        conn = self._connect()
+        try:
+            row = None
+            if cid:
+                row = conn.execute(
+                    "SELECT * FROM workflows WHERE conversation_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM workflows WHERE project_dir = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1",
+                    (norm_dir,),
+                ).fetchone()
+            if row is None:
+                return None
+
+            steps: list[dict[str, Any]] = json.loads(row["steps_json"] or "[]")
+            if not steps:
+                return None
+
+            by_id = {str(s.get("id") or ""): s for s in steps if isinstance(s, dict)}
+            changed = False
+            now = time.time()
+
+            # For bugfix 'reproduce', a failing test BEFORE patch still marks reproduce done
+            if not ok:
+                if tool_name in ("run_verify", "node_test", "xcode_test", "swift_test") and "reproduce" in by_id:
+                    if by_id["reproduce"].get("status") == "pending":
+                        by_id["reproduce"]["status"] = "done"
+                        by_id["reproduce"]["note"] = f"Auto-marked via {tool_name} failure reproduction"
+                        changed = True
+                if not changed:
+                    return None
+            else:
+                for sid in candidate_step_ids:
+                    if sid not in by_id:
+                        continue
+                    step = by_id[sid]
+                    # Do not mark reproduce done after patch is already done
+                    if sid == "reproduce" and by_id.get("patch", {}).get("status") == "done":
+                        continue
+                    # For verify_fix, require patch to be done before marking verify_fix done
+                    if sid == "verify_fix" and by_id.get("patch", {}).get("status") != "done":
+                        continue
+                    # For final_review, only mark done if subagent_review is done or absent
+                    if sid == "final_review" and "subagent_review" in by_id and by_id["subagent_review"].get("status") != "done":
+                        continue
+                    if step.get("status") != "done":
+                        step["status"] = "done"
+                        step["note"] = f"Auto-progressed via {tool_name}"
+                        changed = True
+                    # Also auto-mark soft prerequisite steps (discover, localize, reproduce, reuse_check) done
+                    # when downstream work (like patch/implement_patch) has already completed
+                    if sid in ("implement_patch", "patch"):
+                        for pre in ("discover", "reuse_check", "reproduce", "localize"):
+                            if pre in by_id and by_id[pre].get("status") == "pending":
+                                by_id[pre]["status"] = "done"
+                                by_id[pre]["note"] = f"Auto-completed prerequisite before {sid}"
+                                changed = True
+
+            if not changed:
+                return None
+
+            next_idx = len(steps)
+            for idx, st in enumerate(steps):
+                if st.get("status") not in ("done", "skipped"):
+                    next_idx = idx
+                    break
+            new_status = "completed" if next_idx >= len(steps) else row["status"]
+            conn.execute(
+                "UPDATE workflows SET steps_json = ?, current_index = ?, status = ?, updated_at = ? WHERE workflow_id = ?",
+                (json.dumps(steps), min(next_idx, max(0, len(steps) - 1)), new_status, now, row["workflow_id"]),
+            )
+            conn.commit()
+            return {"workflow_id": row["workflow_id"], "status": new_status, "current_index": next_idx}
+        finally:
+            conn.close()
 
     def get_lifecycle(self, *, conversation_id: str) -> dict[str, Any]:
         conn = self._connect()

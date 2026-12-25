@@ -432,6 +432,161 @@ Never run wrangler r2 directly.
         self.assertEqual(pp[0]["globs"], ["services/billing/migrations/**"])
         self.assertEqual(len(pol["operational_guards"]["blocked_commands"]), 1)
 
+    def test_auto_progress_workflow_dag_and_lifecycle_phases(self) -> None:
+        from codeleash.workflow import WorkflowStore
+
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+        state_dir = self.tmp_path / "state"
+        ctx = _make_ctx(repo, state_dir, meta={"conversationId": "conv-auto"})
+        reg = Registry()
+        register_all_tools(reg)
+
+        conv_tool = reg.get_tool("conversation_upsert")
+        wf_tool = reg.get_tool("workflow_start")
+        read_tool = reg.get_tool("read_file")
+        patch_tool = reg.get_tool("apply_patch")
+        comp_tool = reg.get_tool("check_compliance")
+        rev_tool = reg.get_tool("subagent_review_record")
+        assert all([conv_tool, wf_tool, read_tool, patch_tool, comp_tool, rev_tool])
+
+        conv_tool.handler({"project_dir": str(repo), "conversation_id": "conv-auto", "title": "Fix bug"}, ctx)
+        wf_res = wf_tool.handler(
+            {"project_dir": str(repo), "conversation_id": "conv-auto", "goal": "Fix app", "template": "bugfix"},
+            ctx,
+        )
+        wf_id = wf_res["workflow"]["workflow_id"]
+
+        read_tool.handler({"project_dir": str(repo), "file_path": "app.py"}, ctx)
+        patch_tool.handler(
+            {
+                "project_dir": str(repo),
+                "file_path": "app.py",
+                "edits": [{"old_text": "x = 1", "new_text": "x = 2"}],
+            },
+            ctx,
+        )
+        comp_tool.handler({"project_dir": str(repo), "files": ["app.py"]}, ctx)
+        rev_res = rev_tool.handler(
+            {
+                "project_dir": str(repo),
+                "reviewer_type": "subagent",
+                "verdict": "approved",
+                "summary": "Clean minimal fix verified.",
+                "reviewed_files": ["app.py"],
+            },
+            ctx,
+        )
+        self.assertTrue(rev_res["ok"])
+        self.assertTrue(rev_res["review_passed"])
+
+        wf_store = WorkflowStore(state_dir=state_dir)
+        status = wf_store.status(workflow_id=wf_id)["workflow"]
+        step_map = {s["id"]: s["status"] for s in status["steps"]}
+        self.assertEqual(step_map["reproduce"], "done")
+        self.assertEqual(step_map["localize"], "done")
+        self.assertEqual(step_map["patch"], "done")
+        self.assertEqual(step_map["verify_fix"], "done")
+        self.assertEqual(step_map["subagent_review"], "done")
+
+        lc = wf_store.get_lifecycle(conversation_id="conv-auto")["lifecycle"]
+        self.assertTrue(lc["requirements_ok"])
+        self.assertTrue(lc["critique_or_review_ok"])
+        self.assertTrue(lc["code_verify_passed"])
+        self.assertTrue(lc["subagent_review_passed"])
+
+    def test_subagent_review_gate_rejects_self_review_and_invalidates_on_edit(self) -> None:
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        (repo / "main.py").write_text("val = 1\n", encoding="utf-8")
+        (repo / ".mcp-policy.json").write_text(
+            json.dumps({
+                "version": "1.0",
+                "operational_guards": {
+                    "required_preconditions": [
+                        {
+                            "id": "push-needs-subagent-review",
+                            "tools": ["git_push"],
+                            "require_subagent_review": True,
+                        }
+                    ]
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        state_dir = self.tmp_path / "state"
+        ctx = _make_ctx(repo, state_dir, meta={"conversationId": "conv-rev"})
+        reg = Registry()
+        register_all_tools(reg)
+
+        store = RepoMemoryStore(state_dir / "repo_memory")
+        blocked = evaluate_operational_guards(
+            tool_name="git_push",
+            args={"project_dir": str(repo), "branch": "feat/x"},
+            project_dir=str(repo),
+            ctx=ctx,
+            store=store,
+            session_key="meta:conv-rev",
+        )
+        self.assertIsNotNone(blocked)
+        assert blocked is not None
+        self.assertEqual(blocked["guard_id"], "push-needs-subagent-review")
+
+        # Self-review must be rejected
+        rev_tool = reg.get_tool("subagent_review_record")
+        assert rev_tool is not None
+        self_rev = rev_tool.handler(
+            {
+                "project_dir": str(repo),
+                "reviewer_type": "self",
+                "verdict": "approved",
+                "summary": "Looks good to me",
+            },
+            ctx,
+        )
+        self.assertFalse(self_rev["ok"])
+        self.assertEqual(self_rev["error_code"], "SUBAGENT_REVIEW_REQUIRED")
+
+        # Independent subagent review passes -> unlocks git_push
+        ok_rev = rev_tool.handler(
+            {
+                "project_dir": str(repo),
+                "reviewer_type": "subagent",
+                "verdict": "approved",
+                "summary": "Audited logic and edge cases.",
+                "reviewed_files": ["main.py"],
+            },
+            ctx,
+        )
+        self.assertTrue(ok_rev["ok"])
+        self.assertIsNone(
+            evaluate_operational_guards(
+                tool_name="git_push",
+                args={"project_dir": str(repo), "branch": "feat/x"},
+                project_dir=str(repo),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-rev",
+            )
+        )
+
+        # Editing file after review invalidates fingerprint -> re-blocks git_push!
+        (repo / "main.py").write_text("val = 999\n", encoding="utf-8")
+        reblocked = evaluate_operational_guards(
+            tool_name="git_push",
+            args={"project_dir": str(repo), "branch": "feat/x"},
+            project_dir=str(repo),
+            ctx=ctx,
+            store=store,
+            session_key="meta:conv-rev",
+        )
+        self.assertIsNotNone(reblocked)
+        assert reblocked is not None
+        self.assertEqual(reblocked["guard_id"], "push-needs-subagent-review")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -657,10 +657,10 @@ async function fetchConversationDetail(cid) {
     if (!d.ok) { document.getElementById('convDetail').innerHTML = `<p class="muted">${esc(d.error)}</p>`; return; }
     const lc = d.lifecycle || {};
     const phases = [
-      { key: 'requirements', label: '1. Requirements Spec', ok: lc.spec_approved },
-      { key: 'critique', label: '2. Technical Critique', ok: lc.critique_passed },
-      { key: 'delivery', label: '3. Code & Verify', ok: lc.acceptance_passed },
-      { key: 'accepted', label: '4. Acceptance Gate', ok: lc.acceptance_passed }
+      { key: 'requirements', label: '1. Requirements Spec', ok: Boolean(lc.requirements_ok || lc.spec_approved) },
+      { key: 'critique', label: '2. Critique & Subagent Review', ok: Boolean(lc.critique_or_review_ok || lc.critique_passed) },
+      { key: 'delivery', label: '3. Code & Verify', ok: Boolean(lc.code_verify_passed || lc.acceptance_passed) },
+      { key: 'accepted', label: '4. Acceptance Gate', ok: Boolean(lc.acceptance_or_done_ok || lc.acceptance_passed) }
     ];
     let html = `<div class="stepper">${phases.map(p => {
       const cls = p.ok ? 'done' : (lc.phase === p.key ? 'active' : '');
