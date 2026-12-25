@@ -769,6 +769,7 @@ def compile_repo_context(
     session_key: str | None = None,
     max_digest_chars: int = DEFAULT_MAX_DIGEST_CHARS,
     include_full: bool = False,
+    subagent_review_gate: str | None = None,
 ) -> dict[str, Any]:
     """Compile a concise, token-budgeted, hierarchical Per-Repo Context Digest (Lớp 1-4)."""
     norm_dir = _norm_project_dir(project_dir)
@@ -874,11 +875,14 @@ def compile_repo_context(
                 "tools": g.get("tools", []),
                 "require_runbook": g.get("require_runbook", ""),
                 "require_quality_gate": bool(g.get("require_quality_gate", False)),
+                "require_subagent_review": bool(g.get("require_subagent_review", False)),
             }
             for g in (op_guards.get("required_preconditions") or [])
             if isinstance(g, dict)
         ],
     }
+    if subagent_review_gate is not None:
+        guards_summary["subagent_review_gate"] = subagent_review_gate
 
     digest_text = "\n\n".join(digest_sections)
     hash_input = json.dumps(
@@ -1199,6 +1203,26 @@ def evaluate_operational_guards(
                     project_dir=norm_dir,
                 )
 
+    # 5. Global default subagent code review gate (enabled by default for all repos via load_config)
+    if tool_name in ("git_push", "github_pr_create") and ctx.config.subagent_review_gate_for(norm_dir) == "on":
+        fp = compute_workspace_fingerprint(norm_dir, ctx.runner)
+        gate_store = QualityGateStore(state_dir=_state_base_dir(ctx))
+        status = gate_store.check(norm_dir, fp["fingerprint"])
+        if not status.get("subagent_review_verified"):
+            return _guard_block_response(
+                guard_id="default-subagent-review-gate",
+                tool_name=tool_name,
+                message=(
+                    f"Blocked '{tool_name}': independent subagent code review is enabled by default for all repos "
+                    "and has not passed for the current workspace diff."
+                ),
+                instead_do=(
+                    f"Call subagent_review_prepare(project_dir='{norm_dir}'), spawn a fresh read-only review subagent "
+                    "to audit the diff, then record its verdict via subagent_review_record(reviewer_type='subagent')."
+                ),
+                project_dir=norm_dir,
+            )
+
     return None
 
 
@@ -1271,6 +1295,7 @@ def wrap_registry_with_repo_context(registry: Registry) -> None:
                             rel_path=target_paths[0] if target_paths else None,
                             store=store,
                             session_key=session_key,
+                            subagent_review_gate=ctx.config.subagent_review_gate_for(resolved_dir),
                         )
                         if compiled["has_context"] and (
                             tname in _ALWAYS_REFRESH_TOOLS

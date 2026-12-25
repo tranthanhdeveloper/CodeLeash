@@ -587,6 +587,96 @@ Never run wrangler r2 directly.
         assert reblocked is not None
         self.assertEqual(reblocked["guard_id"], "push-needs-subagent-review")
 
+    def test_subagent_review_gate_enabled_by_default_for_all_repos_and_overridable(self) -> None:
+        from codeleash.config import load_config
+
+        repo_a = self.tmp_path / "repo_a"
+        repo_b = self.tmp_path / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        (repo_a / "app.py").write_text("a = 1\n", encoding="utf-8")
+        (repo_b / "app.py").write_text("b = 1\n", encoding="utf-8")
+
+        cfg_path = self.tmp_path / "config.json"
+        cfg_path.write_text(
+            json.dumps({
+                "allowed_roots": [str(repo_a), str(repo_b)],
+                "subagent_review_gate_overrides": {str(repo_b): "off"},
+            }),
+            encoding="utf-8",
+        )
+        cfg = load_config(config_path_override=str(cfg_path))
+        self.assertEqual(cfg.subagent_review_gate, "on")
+        self.assertEqual(cfg.subagent_review_gate_for(str(repo_a)), "on")
+        self.assertEqual(cfg.subagent_review_gate_for(str(repo_b)), "off")
+
+        state_dir = self.tmp_path / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        cfg.audit_log_path = state_dir / "audit.jsonl"
+        ctx = ToolContext(
+            config=cfg,
+            guard=RootGuard(cfg),
+            runner=CommandRunner(cfg),
+            services=ServiceManager(cfg),
+            client_name="test-client",
+            meta={"conversationId": "conv-default-gate"},
+        )
+        reg = Registry()
+        register_all_tools(reg)
+        store = RepoMemoryStore(state_dir / "repo_memory")
+
+        # Repo A has NO .mcp-policy.json, yet both git_push and github_pr_create are blocked by default
+        for tname in ("git_push", "github_pr_create"):
+            blocked = evaluate_operational_guards(
+                tool_name=tname,
+                args={"project_dir": str(repo_a)},
+                project_dir=str(repo_a),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-default-gate",
+            )
+            self.assertIsNotNone(blocked)
+            assert blocked is not None
+            self.assertEqual(blocked["guard_id"], "default-subagent-review-gate")
+
+        # Repo B explicitly opted out via override -> allowed
+        self.assertIsNone(
+            evaluate_operational_guards(
+                tool_name="git_push",
+                args={"project_dir": str(repo_b)},
+                project_dir=str(repo_b),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-default-gate",
+            )
+        )
+
+        # Recording independent subagent review unlocks Repo A for both git_push & github_pr_create
+        rev_tool = reg.get_tool("subagent_review_record")
+        assert rev_tool is not None
+        res_rev = rev_tool.handler(
+            {
+                "project_dir": str(repo_a),
+                "reviewer_type": "subagent",
+                "verdict": "approved",
+                "summary": "Independent subagent review passed.",
+                "reviewed_files": ["app.py"],
+            },
+            ctx,
+        )
+        self.assertTrue(res_rev["ok"])
+        for tname in ("git_push", "github_pr_create"):
+            self.assertIsNone(
+                evaluate_operational_guards(
+                    tool_name=tname,
+                    args={"project_dir": str(repo_a)},
+                    project_dir=str(repo_a),
+                    ctx=ctx,
+                    store=store,
+                    session_key="meta:conv-default-gate",
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

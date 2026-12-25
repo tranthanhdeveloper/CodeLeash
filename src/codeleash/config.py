@@ -31,6 +31,7 @@ MAX_READ_FILE_LINES = 400
 MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5 MB guard against reading huge logs/dumps
 MAX_CONCURRENT_SERVICES = 5
 LIFECYCLE_GATE_MODES = frozenset({"off", "tiered", "strict"})
+SUBAGENT_REVIEW_GATE_MODES = frozenset({"off", "on"})
 
 IGNORED_DIRS = frozenset({
     ".git",
@@ -93,6 +94,8 @@ class ServerConfig:
     cli_roots: list[str] = field(default_factory=list)
     lifecycle_gate: str = "off"  # "off" | "tiered" | "strict" (load_config defaults to "tiered")
     lifecycle_gate_overrides: dict[str, str] = field(default_factory=dict)
+    subagent_review_gate: str = "off"  # "off" | "on" (load_config defaults to "on" for all repos)
+    subagent_review_gate_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
     def agent_url(self) -> str:
@@ -107,6 +110,16 @@ class ServerConfig:
                 return override.lower()
         mode = str(self.lifecycle_gate or "off").strip().lower()
         return mode if mode in LIFECYCLE_GATE_MODES else "off"
+
+    def subagent_review_gate_for(self, project_dir: str | None = None) -> str:
+        """Resolve effective subagent code review gate mode for a project_dir (per-repo override > global)."""
+        if project_dir and self.subagent_review_gate_overrides:
+            norm = os.path.realpath(os.path.expanduser(project_dir))
+            override = self.subagent_review_gate_overrides.get(norm) or self.subagent_review_gate_overrides.get(project_dir)
+            if isinstance(override, str) and override.lower() in SUBAGENT_REVIEW_GATE_MODES:
+                return override.lower()
+        mode = str(self.subagent_review_gate or "off").strip().lower()
+        return mode if mode in SUBAGENT_REVIEW_GATE_MODES else "off"
 
 
 def redact_secrets(text: str) -> str:
@@ -325,6 +338,23 @@ def load_config(
             if v_norm in LIFECYCLE_GATE_MODES and raw_k.strip():
                 lifecycle_gate_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
 
+    subagent_review_gate = str(
+        os.environ.get("CODELEASH_SUBAGENT_REVIEW_GATE")
+        or file_data.get("subagent_review_gate", "on")
+    ).strip().lower()
+    if subagent_review_gate not in SUBAGENT_REVIEW_GATE_MODES:
+        subagent_review_gate = "on"
+
+    raw_sr_overrides = file_data.get("subagent_review_gate_overrides")
+    subagent_review_gate_overrides: dict[str, str] = {}
+    if isinstance(raw_sr_overrides, dict):
+        for raw_k, raw_v in raw_sr_overrides.items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+                continue
+            v_norm = raw_v.strip().lower()
+            if v_norm in SUBAGENT_REVIEW_GATE_MODES and raw_k.strip():
+                subagent_review_gate_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
+
     return ServerConfig(
         allowed_roots=unique_roots,
         developer_dir=detect_developer_dir(file_data.get("developer_dir")),
@@ -344,6 +374,8 @@ def load_config(
         cli_roots=list(cli_roots or []),
         lifecycle_gate=lifecycle_gate,
         lifecycle_gate_overrides=lifecycle_gate_overrides,
+        subagent_review_gate=subagent_review_gate,
+        subagent_review_gate_overrides=subagent_review_gate_overrides,
     )
 
 
