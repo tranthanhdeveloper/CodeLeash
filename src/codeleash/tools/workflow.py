@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 from ..gc import run_state_gc
@@ -52,11 +53,74 @@ def _extract_meta_conversation_id(ctx: ToolContext) -> str:
     return ""
 
 
-def _resolve_conversation_id(raw: Any, ctx: ToolContext) -> str:
+_SESSION_CONV_LOCK = threading.Lock()
+_SESSION_CONV_BINDINGS: dict[tuple[str, str], str] = {}
+
+
+def _session_binding_key(ctx: ToolContext, project_dir: str) -> tuple[str, str]:
+    return (str(ctx.config.audit_log_path.parent), os.path.realpath(project_dir))
+
+
+def _remember_session_conversation(ctx: ToolContext, project_dir: str, conversation_id: str) -> None:
+    if not project_dir or not conversation_id:
+        return
+    key = _session_binding_key(ctx, project_dir)
+    with _SESSION_CONV_LOCK:
+        _SESSION_CONV_BINDINGS[key] = conversation_id
+
+
+def _forget_session_conversation(ctx: ToolContext, project_dir: str) -> None:
+    if not project_dir:
+        return
+    key = _session_binding_key(ctx, project_dir)
+    with _SESSION_CONV_LOCK:
+        _SESSION_CONV_BINDINGS.pop(key, None)
+
+
+def _get_session_conversation(ctx: ToolContext, project_dir: str) -> str:
+    if not project_dir:
+        return ""
+    key = _session_binding_key(ctx, project_dir)
+    with _SESSION_CONV_LOCK:
+        return _SESSION_CONV_BINDINGS.get(key, "")
+
+
+def _resolve_conversation_id(
+    raw: Any,
+    ctx: ToolContext,
+    *,
+    project_dir: str | None = None,
+    git_branch: str = "",
+    allow_reusable_lookup: bool = True,
+) -> str:
     explicit = str(raw or "").strip()
     if explicit:
-        return explicit[:128]
-    return _extract_meta_conversation_id(ctx)
+        cid = explicit[:128]
+        if project_dir:
+            _remember_session_conversation(ctx, project_dir, cid)
+        return cid
+    meta_cid = _extract_meta_conversation_id(ctx)
+    if meta_cid:
+        if project_dir:
+            _remember_session_conversation(ctx, project_dir, meta_cid)
+        return meta_cid
+    if project_dir:
+        bound = _get_session_conversation(ctx, project_dir)
+        if bound:
+            return bound
+        if allow_reusable_lookup:
+            client_name = str(getattr(ctx, "client_name", "") or "").strip()
+            branch = git_branch or _detect_git_branch(project_dir, ctx)
+            found = _store(ctx).find_reusable_conversation(
+                project_dir=project_dir,
+                git_branch=branch,
+                client_name=client_name,
+                mcp_pid=os.getpid(),
+            )
+            if found:
+                _remember_session_conversation(ctx, project_dir, found)
+                return found
+    return ""
 
 
 def _detect_git_branch(project_dir: str, ctx: ToolContext) -> str:
@@ -78,7 +142,7 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
     template = str(args.get("template", "implement")).strip()
     max_retries = int(args.get("max_retries", 3))
     custom_steps = args.get("steps")
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
     mode = str(args.get("mode", "linear")).strip()
     raw_enforce = args.get("enforce_gates")
     enforce_gates = bool(raw_enforce) if raw_enforce is not None else None
@@ -164,17 +228,26 @@ def _handle_workflow_status(args: dict[str, Any], ctx: ToolContext) -> dict[str,
 def _handle_conversation_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     raw_meta = args.get("metadata")
-    merged_meta: dict[str, Any] | None = dict(raw_meta) if isinstance(raw_meta, dict) else None
+    merged_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
     client_name = str(getattr(ctx, "client_name", "") or "").strip()
-    if client_name:
-        if merged_meta is None:
-            merged_meta = {"client": client_name}
-        elif "client" not in merged_meta:
-            merged_meta["client"] = client_name
+    if client_name and "client" not in merged_meta:
+        merged_meta["client"] = client_name
+    merged_meta.setdefault("mcp_pid", os.getpid())
     raw_branch = args.get("git_branch")
     git_branch = str(raw_branch).strip() if (raw_branch is not None and str(raw_branch).strip()) else _detect_git_branch(project_dir, ctx)
-    cid = _resolve_conversation_id(args.get("conversation_id"), ctx) or None
-    return _store(ctx).upsert_conversation(
+    force_new = bool(args.get("force_new", False))
+    explicit_cid = str(args.get("conversation_id") or "").strip()[:128]
+    if force_new:
+        cid: str | None = explicit_cid or None
+    else:
+        cid = _resolve_conversation_id(
+            explicit_cid,
+            ctx,
+            project_dir=project_dir,
+            git_branch=git_branch,
+            allow_reusable_lookup=True,
+        ) or None
+    res = _store(ctx).upsert_conversation(
         project_dir=project_dir,
         conversation_id=cid,
         title=args.get("title"),
@@ -183,6 +256,12 @@ def _handle_conversation_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[
         git_branch=git_branch,
         metadata=merged_meta,
     )
+    conv = res.get("conversation") if isinstance(res, dict) else None
+    if isinstance(conv, dict) and conv.get("conversation_id"):
+        _remember_session_conversation(ctx, project_dir, str(conv["conversation_id"]))
+        if not res.get("created") and not explicit_cid and not force_new:
+            res["reused_session_conversation"] = True
+    return res
 
 
 def _handle_conversation_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -206,7 +285,7 @@ def _handle_conversation_get(args: dict[str, Any], ctx: ToolContext) -> dict[str
 
 def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
     if not cid:
         raise ValueError("Missing required parameter: conversation_id.")
     raw_order = args.get("order_index")
@@ -380,6 +459,9 @@ def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[s
         if linked_worktree
         else {"closed_cleanly": True},
     )
+
+    if target_status == "archived":
+        _forget_session_conversation(ctx, conv_project_dir)
 
     gc_result = (
         run_state_gc(
@@ -622,7 +704,7 @@ def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
 def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
     if not conversation_id:
         raise ValueError("Missing required parameter: conversation_id.")
     return _store(ctx).upsert_spec(
@@ -640,7 +722,7 @@ def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
 def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
     if not conversation_id:
         raise ValueError("Missing required parameter: conversation_id.")
     return _store(ctx).record_critique(
@@ -656,7 +738,7 @@ def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str,
 
 def _handle_acceptance_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
     if not conversation_id:
         raise ValueError("Missing required parameter: conversation_id.")
     require_qg = bool(args.get("require_quality_gate", True))
@@ -786,6 +868,11 @@ def register(registry: Registry) -> None:
                 "status": {"type": "string", "enum": list(CONVERSATION_STATUSES), "default": "active"},
                 "git_branch": {"type": "string", "description": "Optional git branch (auto-detected from HEAD if omitted)."},
                 "metadata": {"type": "object", "description": "Optional key/value metadata (pr_number, tags, client)."},
+                "force_new": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set to true to force creating a brand-new conversation instead of reusing the current session/branch conversation.",
+                },
             },
             "required": ["project_dir"],
         },

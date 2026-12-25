@@ -1234,6 +1234,78 @@ class WorkflowStore:
             out["task_summary"] = _summarize_task_counts(task_statuses)
         return out
 
+    def find_reusable_conversation(
+        self,
+        *,
+        project_dir: str,
+        git_branch: str = "",
+        client_name: str = "",
+        mcp_pid: int | None = None,
+        max_age_sec: float = 86400.0,
+    ) -> str:
+        """Find an existing non-archived conversation to reuse for the same host chat/branch.
+
+        Prevents duplicate conversations when an MCP client (e.g. Gemini Desktop) omits
+        _meta.conversationId across turns, compactions, or hot-reloads.
+        """
+        norm_dir = os.path.realpath(project_dir)
+        clean_branch = (git_branch or "").strip()
+        clean_client = (client_name or "").strip()
+        now = time.time()
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT conversation_id, git_branch, status, metadata_json, updated_at
+                FROM conversations
+                WHERE project_dir = ? AND status != 'archived'
+                ORDER BY updated_at DESC
+                LIMIT 20
+                """,
+                (norm_dir,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        def _parse_meta(raw: Any) -> dict[str, Any]:
+            try:
+                parsed = json.loads(raw or "{}")
+                return parsed if isinstance(parsed, dict) else {}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return {}
+
+        # Priority 1: Same MCP stdio process (survives reload_server & compaction even with empty client_name)
+        if mcp_pid is not None and mcp_pid > 0:
+            for row in rows:
+                meta = _parse_meta(row["metadata_json"])
+                if meta.get("mcp_pid") == mcp_pid:
+                    return str(row["conversation_id"])
+
+        # Priority 2: Exact host-chat client match within max_age_sec
+        if clean_client:
+            for row in rows:
+                meta = _parse_meta(row["metadata_json"])
+                if str(meta.get("client") or "").strip() != clean_client:
+                    continue
+                row_status = str(row["status"] or "")
+                updated_at = float(row["updated_at"] or 0.0)
+                if row_status in {"active", "paused"} or (now - updated_at) <= max_age_sec:
+                    return str(row["conversation_id"])
+
+        # Priority 3: Active or paused conversation on the exact same (project_dir, git_branch)
+        for row in rows:
+            row_status = str(row["status"] or "")
+            if row_status not in {"active", "paused"}:
+                continue
+            row_branch = str(row["git_branch"] or "").strip()
+            if clean_branch and row_branch == clean_branch:
+                return str(row["conversation_id"])
+            if not clean_branch and not row_branch:
+                return str(row["conversation_id"])
+
+        return ""
+
     def upsert_conversation(
         self,
         *,

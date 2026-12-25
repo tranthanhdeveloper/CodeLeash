@@ -951,6 +951,57 @@ class TestWorkflowAndNextAction(unittest.TestCase):
         # consumer.py was included via absolute path, so no false-positive missing_impact_files
         self.assertEqual(res["missing_impact_files"], [])
 
+    def test_conversation_upsert_reuses_single_conversation_per_session_and_supports_force_new(self) -> None:
+        from codeleash.tools.workflow import _SESSION_CONV_BINDINGS, _SESSION_CONV_LOCK
+
+        # 1. First upsert without conversation_id creates one conversation
+        c1 = self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "First task in Gemini chat", "status": "active"},
+        )
+        self.assertTrue(c1["ok"])
+        self.assertTrue(c1["created"])
+        cid1 = c1["conversation"]["conversation_id"]
+
+        # 2. Second upsert in the SAME session without conversation_id MUST reuse cid1 (no duplicate)
+        c2 = self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "Follow-up task in same chat", "summary": "Updated"},
+        )
+        self.assertTrue(c2["ok"])
+        self.assertFalse(c2["created"])
+        self.assertTrue(c2.get("reused_session_conversation"))
+        self.assertEqual(c2["conversation"]["conversation_id"], cid1)
+
+        # 3. Even after marking completed + simulating reload/reconnect (clearing in-memory binding),
+        #    same client_name still reuses cid1 instead of spawning a duplicate
+        self._call("conversation_upsert", {"project_dir": str(self.root), "status": "completed"})
+        with _SESSION_CONV_LOCK:
+            _SESSION_CONV_BINDINGS.clear()
+        c3 = self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "Third prompt after reload", "status": "active"},
+        )
+        self.assertTrue(c3["ok"])
+        self.assertFalse(c3["created"])
+        self.assertEqual(c3["conversation"]["conversation_id"], cid1)
+
+        # 4. workflow_start without conversation_id automatically binds to cid1
+        wf = self._call("workflow_start", {"project_dir": str(self.root), "goal": "Auto-linked workflow"})
+        self.assertEqual(wf["workflow"]["conversation_id"], cid1)
+
+        listed_before = self._call("conversation_list", {"project_dir": str(self.root), "status": "all"})
+        self.assertEqual(listed_before["count"], 1)
+
+        # 5. force_new=True explicitly creates a separate conversation when requested
+        c_new = self._call(
+            "conversation_upsert",
+            {"project_dir": str(self.root), "title": "Explicitly separate conversation", "force_new": True},
+        )
+        self.assertTrue(c_new["ok"])
+        self.assertTrue(c_new["created"])
+        self.assertNotEqual(c_new["conversation"]["conversation_id"], cid1)
+
 
 if __name__ == "__main__":
     unittest.main()
