@@ -231,13 +231,27 @@ def _run_repo_rules_check(
     legacy_meta: dict[str, Any] | None = None
     if script_path.is_file():
         ctx.guard.resolve_file(rel_script, base_dir=project_dir)
-        res = ctx.runner.run(["python3", rel_script], cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
+        raw_args = pol.get("repo_rules_args")
+        script_args = [str(a) for a in raw_args if isinstance(a, str) and a.strip()] if isinstance(raw_args, list) else []
+        cmd = ["python3", rel_script, *script_args]
+        res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
+        err_raw = (res.get("stderr") or res.get("error") or "").strip()
+        if (
+            not res.get("ok")
+            and not script_args
+            and res.get("exit_code") == 2
+            and "usage:" in err_raw.lower()
+            and "repo" in err_raw
+        ):
+            cmd = ["python3", rel_script, "repo"]
+            res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=20, req_id=ctx.req_id)
         out_txt = redact_secrets(truncate_output((res.get("stdout") or "").strip(), limit=3000))
         err_txt = redact_secrets(truncate_output((res.get("stderr") or res.get("error") or "").strip(), limit=3000))
         passed = bool(res.get("ok"))
         legacy_meta = {
             "id": "agent-rules-run-checks",
             "script": rel_script,
+            "args": cmd[2:],
             "passed": passed,
             "exit_code": res.get("exit_code"),
             "stdout": out_txt,

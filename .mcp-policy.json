@@ -46,13 +46,17 @@
     "compileall"
   ],
   "pipelines": {
-    "unit_tests": [
-      {
-        "name": "unittest-suite",
-        "binary": "python3",
-        "args": ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
-      }
-    ]
+    "unit_tests": {
+      "description": "Run full CodeLeash unittest suite",
+      "stages": [
+        {
+          "name": "unittest-suite",
+          "binary": "python3",
+          "args": ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+          "pythonpath": ["src"]
+        }
+      ]
+    }
   },
   "sandbox": {
     "enabled": false,

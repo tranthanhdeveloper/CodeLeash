@@ -382,6 +382,38 @@ class TestComplianceAndEditor(unittest.TestCase):
         gate_ok = QualityGateStore(state_dir=self.state_dir).check(str(self.project), pass_res["quality_gate_fingerprint"])
         self.assertTrue(gate_ok["compliance_verified"])
 
+        # 3. Stage-based run_checks.py (exit 2 with usage mentioning 'repo') auto-retries with 'repo'
+        rules_script.write_text(
+            "import sys\n"
+            "stage = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+            "if stage not in ('pre-commit', 'repo'):\n"
+            "    print('usage: run_checks.py pre-commit|repo [args]', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "print(f'STAGE OK: {stage}')\n",
+            encoding="utf-8",
+        )
+        stage_res = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": False},
+        )
+        self.assertTrue(stage_res["ok"], stage_res)
+        self.assertTrue(stage_res["repo_rules"]["passed"])
+        self.assertIn("STAGE OK: repo", stage_res["repo_rules"]["stdout"])
+        self.assertEqual(stage_res["repo_rules"]["checks"][0]["args"], ["repo"])
+
+        # 4. Explicit repo_rules_args in .mcp-policy.json overrides default invocation
+        policy_path = self.project / ".mcp-policy.json"
+        pol = json.loads(policy_path.read_text(encoding="utf-8"))
+        pol["repo_rules_args"] = ["pre-commit"]
+        policy_path.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+        explicit_res = self._call_tool(
+            "check_compliance",
+            {"project_dir": str(self.project), "files": ["src/ui/simple.py"], "check_duplicates": False},
+        )
+        self.assertTrue(explicit_res["ok"], explicit_res)
+        self.assertIn("STAGE OK: pre-commit", explicit_res["repo_rules"]["stdout"])
+        self.assertEqual(explicit_res["repo_rules"]["checks"][0]["args"], ["pre-commit"])
+
     def test_size_limits_file_and_function_warn_error_and_exclude_globs(self) -> None:
         policy_path = self.project / ".mcp-policy.json"
         pol = json.loads(policy_path.read_text(encoding="utf-8"))
