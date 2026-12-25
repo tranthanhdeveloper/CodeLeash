@@ -238,6 +238,28 @@ class TestDashboard(unittest.TestCase):
         finally:
             stop_dashboard_daemon(self.cfg, port=port)
 
+    def test_dashboard_tail_audit_and_repo_context_overview(self) -> None:
+        # Write a >70KB audit.jsonl to verify O(1) tail-seek reads latest entries accurately
+        audit_path = self.state_dir / "audit.jsonl"
+        filler = json.dumps({"tool": "old_tool", "exit_code": 0, "duration_sec": 0.1, "pad": "x" * 200}) + "\n"
+        latest = json.dumps({"tool": "latest_verified_tool", "exit_code": 0, "duration_sec": 0.42}) + "\n"
+        audit_path.write_text(filler * 400 + latest, encoding="utf-8")
+
+        (self.repo / ".codeleash" / "runbooks").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".codeleash" / "runbooks" / "deploy.md").write_text("---\nname: deploy\n---\nCheck staging first.\n", encoding="utf-8")
+        self.cfg.subagent_review_gate = "on"
+
+        snap = build_dashboard_snapshot(self.cfg, include_agent_health=False)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["server"]["subagent_review_gate"], "on")
+        self.assertEqual(snap["audit_recent"][0]["tool"], "latest_verified_tool")
+        self.assertEqual(len(snap["repo_contexts"]), 1)
+        rc = snap["repo_contexts"][0]
+        self.assertEqual(rc["subagent_review_gate"], "on")
+        self.assertEqual(rc["runbooks_count"], 1)
+        self.assertIn("visibilitychange", DASHBOARD_HTML)
+        self.assertIn("repoContextsBox", DASHBOARD_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

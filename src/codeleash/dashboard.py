@@ -24,7 +24,9 @@ from . import SERVER_NAME, __version__
 from .agent import call_agent_job_cancel, check_agent_health
 from .config import ServerConfig, redact_secrets
 from .gc import run_state_gc
+from .policy import load_policy
 from .quality_gate import QualityGateStore
+from .repo_context import RepoMemoryStore, discover_runbooks, discover_scoped_rules
 from .telemetry import compute_gate_telemetry_summary
 from .workflow import WorkflowStore
 
@@ -101,6 +103,20 @@ def _read_recent_jobs(state_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
     return [item for _, item in entries[:limit]]
 
 
+def _read_tail_lines(path: Path, *, max_bytes: int = 131072) -> tuple[list[str], bool]:
+    """Read tail lines in O(1) memory/time by seeking from EOF for large log/audit files."""
+    size = path.stat().st_size
+    truncated = size > max_bytes
+    with path.open("rb") as fh:
+        if truncated:
+            fh.seek(-max_bytes, os.SEEK_END)
+        raw = fh.read()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if truncated and lines:
+        lines = lines[1:]  # Drop potentially partial leading line
+    return lines, truncated
+
+
 def _read_job_log_tail(state_dir: Path, job_id: str, tail_lines: int = 80) -> dict[str, Any]:
     clean_id = (job_id or "").strip()
     if not _SAFE_JOB_ID_RE.match(clean_id):
@@ -109,7 +125,7 @@ def _read_job_log_tail(state_dir: Path, job_id: str, tail_lines: int = 80) -> di
     if not log_path.is_file() or log_path.is_symlink():
         return {"ok": False, "error": f"Log file not found for {clean_id}."}
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines, truncated = _read_tail_lines(log_path, max_bytes=262144)
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
     capped = max(10, min(int(tail_lines), 300))
@@ -117,6 +133,7 @@ def _read_job_log_tail(state_dir: Path, job_id: str, tail_lines: int = 80) -> di
         "ok": True,
         "job_id": clean_id,
         "total_lines": len(lines),
+        "truncated_head": truncated,
         "lines": [redact_secrets(ln) for ln in lines[-capped:]],
     }
 
@@ -176,7 +193,7 @@ def _read_recent_audit(audit_log_path: Path, limit: int = 30) -> list[dict[str, 
     if not audit_log_path.is_file():
         return []
     try:
-        raw_lines = audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_lines, _ = _read_tail_lines(audit_log_path, max_bytes=65536)
     except OSError:
         return []
     out: list[dict[str, Any]] = []
@@ -186,6 +203,41 @@ def _read_recent_audit(audit_log_path: Path, limit: int = 30) -> list[dict[str, 
             if isinstance(item, dict):
                 out.append(item)
         except json.JSONDecodeError:
+            continue
+    return out
+
+
+def _collect_repo_context_overview(cfg: ServerConfig, state_dir: Path) -> list[dict[str, Any]]:
+    """Summarize Per-Repo Context Engine, Operational Guards, and Gate modes for each approved root."""
+    mem_store = RepoMemoryStore(state_dir / "repo_memory")
+    out: list[dict[str, Any]] = []
+    for root in cfg.allowed_roots[:12]:
+        if not os.path.isdir(root):
+            continue
+        try:
+            memories = mem_store.list_memories(root)
+            runbooks = discover_runbooks(root)
+            scoped_rules = discover_scoped_rules(root)
+            policy = load_policy(root)
+            op_guards = policy.get("operational_guards") or {}
+            guards_count = (
+                len(op_guards.get("blocked_commands") or [])
+                + len(op_guards.get("protected_paths") or [])
+                + len(op_guards.get("required_preconditions") or [])
+            )
+            out.append(
+                {
+                    "repo": root,
+                    "name": Path(root).name,
+                    "lifecycle_gate": cfg.lifecycle_gate_for(root),
+                    "subagent_review_gate": cfg.subagent_review_gate_for(root),
+                    "memories_count": len(memories),
+                    "runbooks_count": len(runbooks),
+                    "scoped_rules_count": len(scoped_rules),
+                    "guards_count": guards_count,
+                }
+            )
+        except Exception:
             continue
     return out
 
@@ -256,6 +308,8 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
         enriched["spec_approved"] = bool(lc.get("spec_approved"))
         enriched["critique_passed"] = bool(lc.get("critique_passed"))
         enriched["acceptance_passed"] = bool(lc.get("acceptance_passed"))
+        enriched["code_verify_passed"] = bool(lc.get("code_verify_passed"))
+        enriched["subagent_review_passed"] = bool(lc.get("subagent_review_passed"))
         enriched["open_blockers"] = int(lc.get("open_blockers", 0))
         enriched["ac_verified"] = int(lc.get("ac_verified", 0))
         enriched["ac_total"] = int(lc.get("ac_total", 0))
@@ -267,8 +321,17 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
     tasks = tasks_res.get("tasks", [])
     jobs = _read_recent_jobs(state_dir, limit=40)
     stamps = qg_store.list_all(limit=30)
-    gate_telemetry = compute_gate_telemetry_summary(state_dir, cfg, window_days=14)
     cache_scope = f"{state_dir}:{','.join(cfg.allowed_roots)}"
+    hit_tel, gate_telemetry = _cache_get(f"tel:{cache_scope}", ttl_sec=15.0)
+    if not hit_tel:
+        gate_telemetry = compute_gate_telemetry_summary(state_dir, cfg, window_days=14)
+        _cache_set(f"tel:{cache_scope}", gate_telemetry)
+
+    hit_ctx, repo_contexts = _cache_get(f"rctx:{cache_scope}", ttl_sec=10.0)
+    if not hit_ctx:
+        repo_contexts = _collect_repo_context_overview(cfg, state_dir)
+        _cache_set(f"rctx:{cache_scope}", repo_contexts)
+
     hit_wt, worktrees = _cache_get(f"wt:{cache_scope}", ttl_sec=10.0)
     if not hit_wt:
         worktrees = _scan_worktrees_quick(cfg.allowed_roots)
@@ -294,6 +357,8 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
     open_tasks = sum(1 for t in tasks if t.get("status") in {"pending", "in_progress", "blocked"})
     blocked_tasks = sum(1 for t in tasks if t.get("status") == "blocked")
     total_worktrees = sum(len(r.get("worktrees", [])) for r in worktrees)
+    repo_memories_total = sum(int(r.get("memories_count", 0)) for r in repo_contexts)
+    runbooks_total = sum(int(r.get("runbooks_count", 0)) for r in repo_contexts)
 
     return {
         "ok": True,
@@ -304,6 +369,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
             "allowed_roots": cfg.allowed_roots,
             "state_dir": str(state_dir),
             "lifecycle_gate": cfg.lifecycle_gate_for(None),
+            "subagent_review_gate": cfg.subagent_review_gate_for(None),
             "agent": agent_info,
         },
         "kpis": {
@@ -315,6 +381,9 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
             "running_jobs": running_jobs,
             "total_jobs": len(jobs),
             "total_worktrees": total_worktrees,
+            "repo_memories_total": repo_memories_total,
+            "runbooks_total": runbooks_total,
+            "subagent_review_gate": cfg.subagent_review_gate_for(None),
             "reclaimable_bytes": int(gc_preview.get("total_freed_bytes", 0)),
             "reclaimable_items": int(gc_preview.get("total_deleted", 0)),
         },
@@ -324,6 +393,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
         "jobs": jobs,
         "quality_stamps": stamps,
         "worktrees": worktrees,
+        "repo_contexts": repo_contexts,
         "audit_recent": audit_recent,
         "gc_preview": gc_preview,
         "gate_telemetry": gate_telemetry,
@@ -359,10 +429,14 @@ DASHBOARD_HTML = """<!doctype html>
   button.active { background: var(--accent); border-color: var(--accent); }
   main { max-width: 1440px; margin: 0 auto; padding: 18px 22px 40px; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .kpi { background: linear-gradient(180deg, var(--panel) 0%, rgba(24,34,66,0.72) 100%);
+    border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; transition: border-color .15s, transform .15s; }
+  .kpi:hover { border-color: rgba(99,102,241,.65); transform: translateY(-1px); }
   .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+  .kpi-val { font-size: 23px; font-weight: 700; margin-top: 4px; }
   .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .progress-track { height: 6px; border-radius: 999px; background: rgba(143,161,209,.16); overflow: hidden; margin: 6px 0 8px; }
+  .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--cyan), var(--green)); transition: width .25s ease; }
   .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
   .grid-2 { display: grid; grid-template-columns: 1.05fr 1.25fr; gap: 16px; }
   @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -408,15 +482,16 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <header>
   <div class="brand">
-    <span id="agentDot" class="dot"></span>
+    <span id="agentDot" class="dot" title="LaunchAgent status"></span>
     <span>CodeLeash Mission Control</span>
     <span id="verBadge" class="badge b-blue">v...</span>
+    <span id="srGateBadge" class="badge b-green" title="Global Independent Subagent Code Review Gate">Review Gate: ...</span>
   </div>
   <div class="controls">
-    <input id="searchBox" type="search" placeholder="Lọc conversation, task, job..." />
+    <input id="searchBox" type="search" placeholder="Lọc conversation, task, job... (phím /)" />
     <button id="btnGc" class="btn-gc" onclick="runGcNow()">Dọn State GC</button>
     <button id="btnAuto" class="active">Auto-refresh: ON (2s)</button>
-    <button id="btnNow">Làm mới</button>
+    <button id="btnNow" title="Làm mới ngay (phím r)">Làm mới</button>
     <span id="clock" class="muted mono">--:--:--</span>
   </div>
 </header>
@@ -427,7 +502,7 @@ DASHBOARD_HTML = """<!doctype html>
     <button class="active" data-tab="lifecycle">Vòng đời & Conversations</button>
     <button data-tab="tasks">Tasks & DAG</button>
     <button data-tab="jobs">Background Jobs & Logs</button>
-    <button data-tab="infra">Worktrees, Telemetry &amp; Audit</button>
+    <button data-tab="infra">Guards, Telemetry &amp; Audit</button>
   </nav>
 
   <section id="tab-lifecycle" class="grid-2">
@@ -458,12 +533,16 @@ DASHBOARD_HTML = """<!doctype html>
       <div id="jobsList"></div>
     </div>
     <div class="card">
-      <h3>Live Log Tail <span id="logJobBadge" class="badge b-slate">Chọn job</span></h3>
+      <h3>Live Log Tail <span><button onclick="copyJobLog()" style="margin-right:6px">Copy Log</button><span id="logJobBadge" class="badge b-slate">Chọn job</span></span></h3>
       <pre id="logOutput" class="logbox">Chọn một job bên trái để xem log trực tiếp...</pre>
     </div>
   </section>
 
   <section id="tab-infra" class="hidden">
+    <div class="card">
+      <h3>Per-Repo Context, Operational Guards &amp; Review Gate <span id="repoCtxCount" class="badge b-blue">0 repos</span></h3>
+      <div id="repoContextsBox"></div>
+    </div>
     <div class="card">
       <h3>Gate Telemetry &amp; Tuning (14 ngày) <span id="gateModeBadge" class="badge b-blue">tiered</span></h3>
       <div id="telemetryBox"></div>
@@ -492,9 +571,29 @@ let selectedJobId = null;
 let autoRefresh = true;
 let activeTab = 'lifecycle';
 let toastTimer = null;
+const renderCache = {};
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const fmtBytes = (b) => b > 1048576 ? (b/1048576).toFixed(1)+' MB' : b > 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
+const fmtAgo = (ts) => {
+  if (!ts) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
+  if (diff < 60) return 'vừa xong';
+  if (diff < 3600) return Math.floor(diff / 60) + 'p trước';
+  if (diff < 86400) return Math.floor(diff / 3600) + 'g trước';
+  return Math.floor(diff / 86400) + 'n trước';
+};
+function setHtmlIfChanged(id, html) {
+  if (renderCache[id] === html) return;
+  renderCache[id] = html;
+  const el = document.getElementById(id);
+  if (el) el.innerHTML = html;
+}
+function copyJobLog() {
+  const txt = document.getElementById('logOutput').textContent || '';
+  if (!navigator.clipboard) { showToast('Trình duyệt không hỗ trợ clipboard.', true); return; }
+  navigator.clipboard.writeText(txt).then(() => showToast('Đã copy log vào clipboard.')).catch(() => showToast('Copy thất bại.', true));
+}
 
 function showToast(msg, isErr = false) {
   const el = document.getElementById('toast');
@@ -626,6 +725,8 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
     activeTab = btn.dataset.tab;
     document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b === btn));
     ['lifecycle','tasks','jobs','infra'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hidden', t !== activeTab));
+    if (activeTab === 'lifecycle' && selectedConvId) fetchConversationDetail(selectedConvId);
+    if (activeTab === 'jobs' && selectedJobId) fetchJobLog(selectedJobId);
   };
 });
 document.getElementById('btnAuto').onclick = () => {
@@ -636,6 +737,23 @@ document.getElementById('btnAuto').onclick = () => {
 };
 document.getElementById('btnNow').onclick = () => fetchSnapshot();
 document.getElementById('searchBox').oninput = () => render();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && autoRefresh) fetchSnapshot();
+});
+document.addEventListener('keydown', (ev) => {
+  const tag = (ev.target && ev.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    if (ev.key === 'Escape') ev.target.blur();
+    return;
+  }
+  if (ev.key === '/') { ev.preventDefault(); document.getElementById('searchBox').focus(); }
+  else if (ev.key === 'r' || ev.key === 'R') { fetchSnapshot(); }
+  else if (['1','2','3','4'].includes(ev.key)) {
+    const btns = document.querySelectorAll('nav.tabs button');
+    const idx = Number(ev.key) - 1;
+    if (btns[idx]) btns[idx].click();
+  }
+});
 
 async function fetchSnapshot() {
   try {
@@ -643,7 +761,7 @@ async function fetchSnapshot() {
     state = await r.json();
     document.getElementById('clock').textContent = new Date().toLocaleTimeString();
     render();
-    if (selectedConvId) fetchConversationDetail(selectedConvId);
+    if (selectedConvId && activeTab === 'lifecycle') fetchConversationDetail(selectedConvId);
     if (selectedJobId && activeTab === 'jobs') fetchJobLog(selectedJobId);
   } catch (e) { console.error(e); }
 }
@@ -680,17 +798,22 @@ async function fetchConversationDetail(cid) {
     }
     const wfs = d.workflows || [];
     if (wfs.length) {
-      html += `<h4 style="margin-top:12px">Workflows DAG (${wfs.length})</h4>` + wfs.map(w => `
-        <div style="margin-bottom:10px">
-          <div class="row"><strong>${esc(w.goal)}</strong><span>${statusBadge(w.status)} <span class="badge b-slate">${esc(w.template)} / ${esc(w.mode)}</span></span></div>
-          <div class="svg-wrap">${renderDagSvg(w.steps || [], 'id', 'id')}</div>
-        </div>`).join('');
+      html += `<h4 style="margin-top:12px">Workflows DAG (${wfs.length})</h4>` + wfs.map(w => {
+        const steps = w.steps || [];
+        const doneN = steps.filter(st => ['done','skipped'].includes(String(st.status||'').toLowerCase())).length;
+        const pct = steps.length ? Math.round((doneN / steps.length) * 100) : 0;
+        return `<div style="margin-bottom:10px">
+          <div class="row"><strong>${esc(w.goal)}</strong><span>${statusBadge(w.status)} <span class="badge b-slate">${esc(w.template)} · ${doneN}/${steps.length} (${pct}%)</span></span></div>
+          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="svg-wrap">${renderDagSvg(steps, 'id', 'id')}</div>
+        </div>`;
+      }).join('');
     }
     const tasks = d.tasks || [];
     html += `<h4 style="margin-top:12px">Tasks (${tasks.length})</h4>` + (tasks.length ? tasks.map(t =>
       `<div class="row" style="margin:5px 0"><span>${esc(t.title)} ${t.gate_level==='hard_gate'?'🔒':''}</span><span>${statusBadge(t.priority)} ${statusBadge(t.status)}</span></div>`
     ).join('') : '<p class="muted">Chưa có task nào.</p>');
-    document.getElementById('convDetail').innerHTML = html;
+    setHtmlIfChanged('convDetail', html);
   } catch (e) { console.error(e); }
 }
 
@@ -711,22 +834,27 @@ function render() {
   const k = state.kpis || {};
   document.getElementById('verBadge').textContent = 'v' + (s.version || '?');
   document.getElementById('agentDot').classList.toggle('off', !(s.agent && s.agent.reachable));
+  const srMode = String(s.subagent_review_gate || 'off').toUpperCase();
+  const srEl = document.getElementById('srGateBadge');
+  srEl.textContent = 'Subagent Review: ' + srMode;
+  srEl.className = 'badge ' + (srMode === 'ON' ? 'b-green' : 'b-amber');
 
-  document.getElementById('kpiRow').innerHTML = [
+  setHtmlIfChanged('kpiRow', [
     ['Conversations', k.active_conversations, `tổng ${k.total_conversations}`],
     ['Open Tasks', k.open_tasks, `${k.blocked_tasks} blocked / ${k.total_tasks} tổng`],
     ['Running Jobs', k.running_jobs, `${k.total_jobs} jobs gần đây`],
-    ['Worktrees', k.total_worktrees, `${(s.allowed_roots||[]).length} roots`],
+    ['Repo Context', `${k.repo_memories_total || 0} mem`, `${k.runbooks_total || 0} runbooks · ${(s.allowed_roots||[]).length} roots`],
+    ['Worktrees', k.total_worktrees, `Review Gate: ${srMode}`],
     ['State GC Preview', fmtBytes(k.reclaimable_bytes || 0), `${k.reclaimable_items || 0} mục hết hạn`],
-  ].map(([l,v,sub]) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-val">${v}</div><div class="kpi-sub">${sub}</div></div>`).join('');
+  ].map(([l,v,sub]) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-val">${v}</div><div class="kpi-sub">${sub}</div></div>`).join(''));
 
   const convs = (state.conversations || []).filter(c => !q || JSON.stringify(c).toLowerCase().includes(q));
   document.getElementById('convCount').textContent = convs.length;
-  document.getElementById('convList').innerHTML = convs.length ? convs.map(c => `
+  setHtmlIfChanged('convList', convs.length ? convs.map(c => `
     <div class="list-item ${selectedConvId===c.conversation_id?'selected':''}" onclick="fetchConversationDetail('${esc(c.conversation_id)}')">
-      <div class="row"><strong>${esc(c.title || c.conversation_id)}</strong><span>${statusBadge(c.lifecycle_phase)} ${statusBadge(c.status)}</span></div>
-      <div class="row muted" style="margin-top:4px"><span class="mono">${esc(c.git_branch || 'no-branch')}</span><span>AC: ${c.ac_verified}/${c.ac_total} · Tasks: ${(c.task_summary||{}).progress || '0/0'}</span></div>
-    </div>`).join('') : '<p class="muted">Không có conversation nào.</p>';
+      <div class="row"><strong>${esc(c.title || c.conversation_id)}</strong><span>${c.subagent_review_passed?'<span class="badge b-green" title="Subagent Review Passed">✓ review</span> ':''}${statusBadge(c.lifecycle_phase)} ${statusBadge(c.status)}</span></div>
+      <div class="row muted" style="margin-top:4px"><span class="mono">${esc(c.git_branch || 'no-branch')} · ${fmtAgo(c.updated_at)}</span><span>AC: ${c.ac_verified}/${c.ac_total} · Tasks: ${(c.task_summary||{}).progress || '0/0'}</span></div>
+    </div>`).join('') : '<p class="muted">Không có conversation nào.</p>');
   if (!selectedConvId && convs.length) fetchConversationDetail(convs[0].conversation_id);
 
   const tasks = (state.tasks || []).filter(t => !q || JSON.stringify(t).toLowerCase().includes(q));
@@ -734,17 +862,22 @@ function render() {
   const scopedTasks = selectedConvId ? tasks.filter(t => t.conversation_id === selectedConvId) : tasks;
   const dagNodes = scopedTasks.length ? scopedTasks : tasks;
   document.getElementById('dagScopeBadge').textContent = selectedConvId && scopedTasks.length ? selectedConvId : `All (${dagNodes.length})`;
-  document.getElementById('tasksDagSvg').innerHTML = renderDagSvg(dagNodes.slice(0, 30), 'task_id', 'title');
-  document.getElementById('tasksTable').innerHTML = tasks.length ? `<table><thead><tr><th>Task</th><th>Status</th><th>Gate</th><th>Depends On</th><th>Done When</th></tr></thead><tbody>` +
-    tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="muted mono">${esc(t.task_id)}</div></td><td>${statusBadge(t.status)}</td><td>${t.gate_level==='hard_gate'?'🔒 hard_gate':'soft'}</td><td class="mono">${esc((t.depends_on||[]).join(', ')||'-')}</td><td class="mono">${esc((t.done_when||[]).join(', ')||'-')}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Không có task nào.</p>';
+  setHtmlIfChanged('tasksDagSvg', renderDagSvg(dagNodes.slice(0, 30), 'task_id', 'title'));
+  setHtmlIfChanged('tasksTable', tasks.length ? `<table><thead><tr><th>Task</th><th>Status</th><th>Gate</th><th>Depends On</th><th>Done When</th></tr></thead><tbody>` +
+    tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="muted mono">${esc(t.task_id)}</div></td><td>${statusBadge(t.status)}</td><td>${t.gate_level==='hard_gate'?'🔒 hard_gate':'soft'}</td><td class="mono">${esc((t.depends_on||[]).join(', ')||'-')}</td><td class="mono">${esc((t.done_when||[]).join(', ')||'-')}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Không có task nào.</p>');
 
   const jobs = (state.jobs || []).filter(j => !q || JSON.stringify(j).toLowerCase().includes(q));
   document.getElementById('jobCount').textContent = jobs.length;
-  document.getElementById('jobsList').innerHTML = jobs.length ? jobs.map(j => `
+  setHtmlIfChanged('jobsList', jobs.length ? jobs.map(j => `
     <div class="list-item ${selectedJobId===j.job_id?'selected':''}" onclick="fetchJobLog('${esc(j.job_id)}')">
       <div class="row"><strong>${esc(j.name)}</strong><span>${statusBadge(j.status)} <span class="muted mono">${j.duration_sec}s</span>${j.status==='running' ? ` <button class="btn-danger" onclick="cancelJob(event, '${esc(j.job_id)}')">Hủy Job</button>` : ''}</span></div>
-      <div class="muted mono" style="margin-top:3px">${esc(j.job_id)} · exit=${j.exit_code ?? '...'}</div>
-    </div>`).join('') : '<p class="muted">Chưa có background job nào.</p>';
+      <div class="muted mono" style="margin-top:3px">${esc(j.job_id)} · exit=${j.exit_code ?? '...'} · ${fmtAgo(j.finished_at || j.started_at)}</div>
+    </div>`).join('') : '<p class="muted">Chưa có background job nào.</p>');
+
+  const rctxs = state.repo_contexts || [];
+  document.getElementById('repoCtxCount').textContent = rctxs.length + ' repos';
+  setHtmlIfChanged('repoContextsBox', rctxs.length ? `<table><thead><tr><th>Repo</th><th>Lifecycle Gate</th><th>Subagent Review</th><th>Memories</th><th>Runbooks</th><th>Scoped Rules</th><th>Op Guards</th></tr></thead><tbody>` +
+    rctxs.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.lifecycle_gate)}</td><td>${statusBadge(r.subagent_review_gate==='on'?'ok':'paused').replace('>ok<','>ON<').replace('>paused<','>OFF<')}</td><td class="mono">${r.memories_count}</td><td class="mono">${r.runbooks_count}</td><td class="mono">${r.scoped_rules_count}</td><td class="mono">${r.guards_count}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có repo nào được cấu hình.</p>');
 
   const tel = state.gate_telemetry || {};
   document.getElementById('gateModeBadge').textContent = 'global: ' + (tel.global_gate_mode || 'off');
@@ -754,23 +887,23 @@ function render() {
     const cls = dec.severity === 'danger' ? 'b-red' : dec.severity === 'warn' ? 'b-amber' : dec.severity === 'ok' ? 'b-green' : 'b-slate';
     return `<span class="badge ${cls}" title="${esc(dec.reason || '')}">${esc(dec.label || dec.recommendation)}</span>`;
   };
-  document.getElementById('telemetryBox').innerHTML = telRepos.length ? `<table><thead><tr><th>Repo</th><th>Mode</th><th>Convs</th><th>Fixup 72h</th><th>Churn</th><th>Loops</th><th>Scope Drift</th><th>Overhead</th><th>Khuyến nghị</th></tr></thead><tbody>` +
-    telRepos.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.gate_mode)}</td><td class="mono">${r.conversations_count}</td><td class="mono">${(r.post_commit_fixup_rate*100).toFixed(1)}%</td><td class="mono">${r.patch_churn_ratio}x</td><td class="mono">${r.avg_test_fix_loops}</td><td class="mono">${(r.unplanned_scope_drift*100).toFixed(1)}%</td><td class="mono">${(r.gate_overhead_rate*100).toFixed(1)}%</td><td>${recBadge(r.decision)}<div class="muted" style="font-size:11px;margin-top:2px">${esc((r.decision||{}).reason || '')}</div></td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có dữ liệu telemetry.</p>';
+  setHtmlIfChanged('telemetryBox', telRepos.length ? `<table><thead><tr><th>Repo</th><th>Mode</th><th>Convs</th><th>Fixup 72h</th><th>Churn</th><th>Loops</th><th>Scope Drift</th><th>Overhead</th><th>Khuyến nghị</th></tr></thead><tbody>` +
+    telRepos.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.gate_mode)}</td><td class="mono">${r.conversations_count}</td><td class="mono">${(r.post_commit_fixup_rate*100).toFixed(1)}%</td><td class="mono">${r.patch_churn_ratio}x</td><td class="mono">${r.avg_test_fix_loops}</td><td class="mono">${(r.unplanned_scope_drift*100).toFixed(1)}%</td><td class="mono">${(r.gate_overhead_rate*100).toFixed(1)}%</td><td>${recBadge(r.decision)}<div class="muted" style="font-size:11px;margin-top:2px">${esc((r.decision||{}).reason || '')}</div></td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có dữ liệu telemetry.</p>');
 
-  document.getElementById('worktreesBox').innerHTML = (state.worktrees || []).map(r => `
+  setHtmlIfChanged('worktreesBox', (state.worktrees || []).map(r => `
     <div style="margin-bottom:10px"><strong>${esc(r.name)}</strong>
     ${(r.worktrees||[]).map(w => `<div class="row muted mono" style="margin:3px 0"><span>${w.is_main?'[main]':w.is_managed?'[managed]':'[linked]'} ${esc(w.name)}</span><span>${esc(w.branch || w.head || '')}</span></div>`).join('')}</div>`
-  ).join('') || '<p class="muted">Không phát hiện git repo.</p>';
+  ).join('') || '<p class="muted">Không phát hiện git repo.</p>');
 
-  document.getElementById('qgBox').innerHTML = (state.quality_stamps || []).length ? `<table><thead><tr><th>Project</th><th>Kind</th><th>Passed</th><th>Detail</th></tr></thead><tbody>` +
-    state.quality_stamps.map(st => `<tr><td class="mono">${esc(st.project_dir.split('/').pop())}</td><td>${esc(st.kind)}</td><td>${statusBadge(st.passed?'passed':'failed')}</td><td class="muted">${esc(st.detail)}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có Quality Gate stamp.</p>';
+  setHtmlIfChanged('qgBox', (state.quality_stamps || []).length ? `<table><thead><tr><th>Project</th><th>Kind</th><th>Passed</th><th>Detail</th></tr></thead><tbody>` +
+    state.quality_stamps.map(st => `<tr><td class="mono">${esc(st.project_dir.split('/').pop())}</td><td>${esc(st.kind)}</td><td>${statusBadge(st.passed?'passed':'failed')}</td><td class="muted">${esc(st.detail)}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có Quality Gate stamp.</p>');
 
-  document.getElementById('auditBox').innerHTML = (state.audit_recent || []).length ? `<table><thead><tr><th>Tool / Cmd</th><th>Exit</th><th>Duration</th></tr></thead><tbody>` +
-    state.audit_recent.slice(0, 15).map(a => `<tr><td class="mono">${esc((a.cmd||[]).slice(0,4).join(' ') || a.tool || '-')}</td><td>${statusBadge(a.exit_code===0?'ok':'error')}</td><td class="mono">${a.duration_sec ?? '-'}s</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có audit log.</p>';
+  setHtmlIfChanged('auditBox', (state.audit_recent || []).length ? `<table><thead><tr><th>Tool / Cmd</th><th>Exit</th><th>Duration</th></tr></thead><tbody>` +
+    state.audit_recent.slice(0, 15).map(a => `<tr><td class="mono">${esc((a.cmd||[]).slice(0,4).join(' ') || a.tool || '-')}</td><td>${statusBadge(a.exit_code===0?'ok':'error')}</td><td class="mono">${a.duration_sec ?? '-'}s</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có audit log.</p>');
 }
 
 fetchSnapshot();
-setInterval(() => { if (autoRefresh) fetchSnapshot(); }, 2000);
+setInterval(() => { if (autoRefresh && !document.hidden) fetchSnapshot(); }, 2000);
 </script>
 </body>
 </html>
