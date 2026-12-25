@@ -61,7 +61,14 @@ def default_policy() -> dict[str, Any]:
             "exclude_globs": ["**/Generated/**", "**/*.generated.*", "**/fixtures/**", "**/__mocks__/**"],
         },
         "repo_checks": [],
+        "repo_rules_args": [],
         "pipelines": {},
+        "allowed_python_modules": [],
+        "sandbox": {
+            "enabled": False,
+            "allow_network": False,
+            "extra_write_paths": [],
+        },
         "operational_guards": {
             "blocked_commands": [],
             "protected_paths": [],
@@ -122,8 +129,16 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
         merged["size_limits"] = {**(parent.get("size_limits") or {}), **child["size_limits"]}
     if "repo_checks" in child and isinstance(child["repo_checks"], list):
         merged["repo_checks"] = _merge_rules_by_id(parent.get("repo_checks") or [], child["repo_checks"])
+    if "repo_rules_args" in child and isinstance(child["repo_rules_args"], list):
+        merged["repo_rules_args"] = [str(a) for a in child["repo_rules_args"] if isinstance(a, str) and a.strip()]
     if "pipelines" in child and isinstance(child["pipelines"], dict):
         merged["pipelines"] = {**(parent.get("pipelines") or {}), **child["pipelines"]}
+    if "allowed_python_modules" in child and isinstance(child["allowed_python_modules"], list):
+        merged["allowed_python_modules"] = list(
+            dict.fromkeys([*(parent.get("allowed_python_modules") or []), *child["allowed_python_modules"]])
+        )
+    if "sandbox" in child and isinstance(child["sandbox"], dict):
+        merged["sandbox"] = {**(parent.get("sandbox") or {}), **child["sandbox"]}
     if "operational_guards" in child and isinstance(child["operational_guards"], dict):
         parent_og = parent.get("operational_guards") or {}
         child_og = child["operational_guards"]

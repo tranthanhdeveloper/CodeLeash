@@ -17,8 +17,14 @@ from ..lessons import LessonStore
 from ..policy import load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..sandbox import (
+    extract_policy_python_modules,
+    resolve_safe_pythonpath,
+    resolve_safe_subdir,
+    resolve_sandbox_settings,
+)
 from ..telemetry import record_job_outcome
-from ..workflow import build_next_action
+from ..workflow import WorkflowStore, build_next_action
 
 
 def _jobs_for(ctx: ToolContext) -> JobManager:
@@ -50,7 +56,64 @@ ALLOWED_JOB_BINARIES: dict[str, list[str] | None] = {
 ALLOWED_PYTHON_JOB_MODULES = frozenset({"unittest", "pytest", "mypy", "ruff", "py_compile", "build"})
 
 
-def _validate_job_command(binary: str, cmd_args: list[str], project_dir: str, ctx: ToolContext) -> list[str]:
+def build_post_verify_next_action(
+    project_dir: str,
+    ctx: ToolContext,
+    fp: dict[str, Any],
+    gate_store: QualityGateStore,
+) -> dict[str, Any] | None:
+    """Suggest the next autonomous step after a passing verification/job so the agent does not stall."""
+    try:
+        wf_store = WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
+        active_wfs = wf_store.list_workflows(project_dir=project_dir, status="active", limit=3)
+        for wf in active_wfs:
+            next_step = wf.get("next_step")
+            if isinstance(next_step, dict) and next_step.get("id"):
+                return build_next_action(
+                    action="continue_workflow",
+                    ask_user=False,
+                    reason=(
+                        f"Verification passed. Continue active workflow '{wf.get('title') or wf.get('workflow_id')}' "
+                        f"at step '{next_step['id']}' automatically without asking the user."
+                    ),
+                )
+    except Exception:
+        pass
+
+    if not fp.get("dirty"):
+        return None
+
+    try:
+        status = gate_store.check(project_dir, fp["fingerprint"])
+        if ctx.config.subagent_review_gate_for(project_dir) == "on" and not status.get("subagent_review_verified"):
+            return build_next_action(
+                action="call_tool",
+                tool="subagent_review_prepare",
+                args={"project_dir": project_dir},
+                ask_user=False,
+                reason="Verification passed. Run independent subagent code review automatically before commit/push without asking the user.",
+            )
+        if status.get("ready_to_push"):
+            return build_next_action(
+                action="call_tool",
+                tool="git_commit",
+                args={"project_dir": project_dir},
+                ask_user=False,
+                reason="Verification and quality gates passed. Proceed to git_commit automatically without asking the user.",
+            )
+    except Exception:
+        pass
+    return None
+
+
+def _validate_job_command(
+    binary: str,
+    cmd_args: list[str],
+    run_cwd: str,
+    ctx: ToolContext,
+    *,
+    policy_root: str | None = None,
+) -> list[str]:
     if binary not in ALLOWED_JOB_BINARIES:
         raise PermissionError(
             f"Binary '{binary}' is not allowlisted for async jobs. Allowed: {sorted(ALLOWED_JOB_BINARIES.keys())}"
@@ -80,24 +143,34 @@ def _validate_job_command(binary: str, cmd_args: list[str], project_dir: str, ct
         if not cmd_args:
             raise PermissionError("python3 requires either '-m <module>' or a project-local .py script path.")
         if cmd_args[0] == "-m":
-            if len(cmd_args) < 2 or cmd_args[1] not in ALLOWED_PYTHON_JOB_MODULES:
+            policy = load_policy(policy_root or run_cwd)
+            allowed_mods = ALLOWED_PYTHON_JOB_MODULES | extract_policy_python_modules(policy)
+            if len(cmd_args) < 2 or cmd_args[1] not in allowed_mods:
                 raise PermissionError(
-                    f"python3 -m module must be one of {sorted(ALLOWED_PYTHON_JOB_MODULES)}."
+                    f"python3 -m module must be one of {sorted(allowed_mods)} "
+                    "(or declare the module in .mcp-policy.json 'allowed_python_modules', or run the repo-local .py script directly)."
                 )
         elif cmd_args[0].startswith("-"):
             raise PermissionError("python3 flags like '-c' are blocked. Use '-m <module>' or a project-local .py script.")
         else:
             # Allow running verified project-local scripts (e.g. .agent/rules/run_checks.py)
-            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=project_dir)
+            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=run_cwd)
             if not script_path.lower().endswith(".py"):
                 raise PermissionError("Only .py scripts inside the approved project folder may be executed via python3.")
 
-    safe_args = ctx.guard.validate_args(cmd_args, project_dir)
+    safe_args = ctx.guard.validate_args(cmd_args, run_cwd)
     return [binary, *safe_args]
 
 
 def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    run_cwd = resolve_safe_subdir(project_dir, args.get("subdir"), ctx.guard)
+    extra_env = resolve_safe_pythonpath(
+        args.get("pythonpath"),
+        base_dir=run_cwd,
+        project_dir=project_dir,
+        guard=ctx.guard,
+    )
     binary = str(args.get("binary", "")).strip()
     cmd_args = args.get("args") or []
     name = str(args.get("name") or f"{binary} {' '.join(cmd_args[:2])}".strip())
@@ -105,7 +178,11 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     initial_wait_sec = int(args.get("initial_wait_sec", 5))
     tail_lines = int(args.get("tail_lines", 60))
 
-    cmd = _validate_job_command(binary, cmd_args, project_dir, ctx)
+    cmd = _validate_job_command(binary, cmd_args, run_cwd, ctx, policy_root=project_dir)
+    policy = load_policy(project_dir)
+    sb_enabled, sb_net, sb_extra = resolve_sandbox_settings(project_dir, ctx.config, policy)
+    if args.get("sandbox") is True:
+        sb_enabled = True
     use_xcode = binary in {"xcodebuild", "swift"}
     from .workflow import _resolve_conversation_id
 
@@ -114,26 +191,37 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     res = _jobs_for(ctx).start(
         name=name,
         cmd=cmd,
-        cwd=project_dir,
+        cwd=run_cwd,
         timeout_sec=timeout_sec,
         use_xcode_env=use_xcode,
+        extra_env=extra_env,
         initial_wait_sec=initial_wait_sec,
         tail_lines=tail_lines,
         conversation_id=conversation_id,
+        sandbox_project_dir=project_dir if sb_enabled else None,
+        sandbox_allow_network=sb_net,
+        sandbox_extra_write_paths=sb_extra,
     )
     ctx.runner.write_audit(
         {
             "event": "job_start",
             "job_id": res["job_id"],
             "cmd": cmd,
-            "cwd": project_dir,
+            "cwd": run_cwd,
+            "project_dir": project_dir,
+            "sandboxed": bool(res.get("sandboxed", False)),
             "timeout_sec": min(timeout_sec, MAX_JOB_TIMEOUT_SEC),
         }
     )
-    return _attach_job_postprocessing(res, ctx)
+    return _attach_job_postprocessing(res, ctx, gate_project_dir=project_dir)
 
 
-def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+def _attach_job_postprocessing(
+    res: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    gate_project_dir: str | None = None,
+) -> dict[str, Any]:
     status = res.get("status")
     if status == "running":
         res["next_action"] = build_next_action(
@@ -145,7 +233,7 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
         )
         return res
 
-    cwd = res.get("cwd")
+    cwd = gate_project_dir or res.get("cwd")
     # Attach structured pipeline_summary when this job was launched by verify_pipeline
     cmd_list = res.get("command") or []
     if len(cmd_list) >= 3 and str(cmd_list[1]).endswith("pipeline_runner.py"):
@@ -158,7 +246,8 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
                 pass
     if status == "done" and res.get("exit_code") == 0 and cwd:
         fp = compute_workspace_fingerprint(cwd, ctx.runner)
-        QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+        gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+        gate_store.record(
             project_dir=cwd,
             kind="verify",
             fingerprint=fp["fingerprint"],
@@ -173,6 +262,9 @@ def _attach_job_postprocessing(res: dict[str, Any], ctx: ToolContext) -> dict[st
             failed=False,
             deja_vu_matched=False,
         )
+        nxt = build_post_verify_next_action(cwd, ctx, fp, gate_store)
+        if nxt is not None:
+            res["next_action"] = nxt
         return res
 
     if status in ("done", "timed_out") and res.get("exit_code") not in (0, None):
@@ -282,7 +374,13 @@ def _validate_pipeline_stage(
     binary = str(spec.get("binary") or "").strip()
     cmd_args = spec.get("args") or []
     name = str(spec.get("name") or f"{binary} {' '.join(cmd_args[:2])}".strip())
-    stage_cwd = ctx.guard.resolve_dir(str(spec["cwd"]), base_dir=project_dir) if spec.get("cwd") else project_dir
+    stage_cwd = resolve_safe_subdir(project_dir, spec.get("subdir") or spec.get("cwd"), ctx.guard)
+    stage_env = resolve_safe_pythonpath(
+        spec.get("pythonpath"),
+        base_dir=stage_cwd,
+        project_dir=project_dir,
+        guard=ctx.guard,
+    )
     timeout_sec = max(10, min(int(spec.get("timeout_sec", 600)), MAX_JOB_TIMEOUT_SEC))
 
     # Allow safe `docker compose down` (without -v/--volumes) ONLY in `finally` cleanup stages
@@ -293,9 +391,12 @@ def _validate_pipeline_stage(
         safe_args = ctx.guard.validate_args(cmd_args, stage_cwd)
         cmd = [binary, *safe_args]
     else:
-        cmd = _validate_job_command(binary, cmd_args, stage_cwd, ctx)
+        cmd = _validate_job_command(binary, cmd_args, stage_cwd, ctx, policy_root=project_dir)
 
-    return {"name": name, "cmd": cmd, "cwd": stage_cwd, "timeout_sec": timeout_sec}
+    stage_out: dict[str, Any] = {"name": name, "cmd": cmd, "cwd": stage_cwd, "timeout_sec": timeout_sec}
+    if stage_env:
+        stage_out["env"] = stage_env
+    return stage_out
 
 
 def _handle_verify_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -414,6 +515,13 @@ def register(registry: Registry) -> None:
                 "project_dir": {"type": "string"},
                 "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
                 "args": {"type": "array", "items": {"type": "string"}},
+                "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory (e.g. 'engine', 'services/market-data-feed')."},
+                "pythonpath": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative path(s) inside project_dir to set as PYTHONPATH (e.g. ['.'] or ['.', 'src']).",
+                },
+                "sandbox": {"type": "boolean", "description": "Optional macOS Seatbelt sandbox override (true forces Seatbelt confinement for eligible local binaries)."},
                 "name": {"type": "string", "description": "Optional human-readable label for the job."},
                 "timeout_sec": {"type": "integer", "default": 900, "description": f"Max runtime in seconds (up to {MAX_JOB_TIMEOUT_SEC})."},
                 "initial_wait_sec": {
@@ -499,6 +607,11 @@ def register(registry: Registry) -> None:
                             "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
                             "args": {"type": "array", "items": {"type": "string"}},
                             "cwd": {"type": "string"},
+                            "subdir": {"type": "string"},
+                            "pythonpath": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
                             "timeout_sec": {"type": "integer"},
                         },
                         "required": ["binary"],
@@ -514,6 +627,11 @@ def register(registry: Registry) -> None:
                             "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
                             "args": {"type": "array", "items": {"type": "string"}},
                             "cwd": {"type": "string"},
+                            "subdir": {"type": "string"},
+                            "pythonpath": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
                             "timeout_sec": {"type": "integer"},
                         },
                         "required": ["binary"],

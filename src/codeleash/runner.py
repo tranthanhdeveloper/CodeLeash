@@ -148,7 +148,11 @@ class CommandRunner:
         on_progress: Optional[ProgressFn] = None,
         progress_label: str = "Running command",
         serialize_dir: bool = False,
+        sandbox_project_dir: Optional[str] = None,
+        sandbox_allow_network: bool = False,
+        sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
+        # Delegate to LaunchAgent when available (including Seatbelt sandbox runs, since macOS forbids nested sandbox_apply inside an App-Sandboxed host).
         if self._should_use_agent():
             from .agent import call_agent_run
 
@@ -168,17 +172,23 @@ class CommandRunner:
                 threading.Thread(target=heartbeat, daemon=True).start()
 
             try:
+                payload: dict[str, Any] = {
+                    "cmd": cmd,
+                    "cwd": cwd,
+                    "timeout_sec": timeout_sec,
+                    "use_xcode_env": use_xcode_env,
+                    "extra_env": extra_env,
+                    "req_id": req_id,
+                    "serialize_dir": serialize_dir,
+                }
+                if sandbox_project_dir:
+                    payload["sandbox_project_dir"] = sandbox_project_dir
+                    payload["sandbox_allow_network"] = bool(sandbox_allow_network)
+                    if sandbox_extra_write_paths:
+                        payload["sandbox_extra_write_paths"] = list(sandbox_extra_write_paths)
                 return call_agent_run(
                     self.config,
-                    {
-                        "cmd": cmd,
-                        "cwd": cwd,
-                        "timeout_sec": timeout_sec,
-                        "use_xcode_env": use_xcode_env,
-                        "extra_env": extra_env,
-                        "req_id": req_id,
-                        "serialize_dir": serialize_dir,
-                    },
+                    payload,
                     timeout_sec=timeout_sec,
                 )
             except Exception as exc:
@@ -207,6 +217,9 @@ class CommandRunner:
                     req_id=req_id,
                     on_progress=on_progress,
                     progress_label=progress_label,
+                    sandbox_project_dir=sandbox_project_dir,
+                    sandbox_allow_network=sandbox_allow_network,
+                    sandbox_extra_write_paths=sandbox_extra_write_paths,
                 )
         return self._run_impl(
             cmd,
@@ -217,6 +230,9 @@ class CommandRunner:
             req_id=req_id,
             on_progress=on_progress,
             progress_label=progress_label,
+            sandbox_project_dir=sandbox_project_dir,
+            sandbox_allow_network=sandbox_allow_network,
+            sandbox_extra_write_paths=sandbox_extra_write_paths,
         )
 
     def _run_impl(
@@ -230,6 +246,9 @@ class CommandRunner:
         req_id: Optional[str | int],
         on_progress: Optional[ProgressFn],
         progress_label: str,
+        sandbox_project_dir: Optional[str] = None,
+        sandbox_allow_network: bool = False,
+        sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         timeout_sec = max(5, min(int(timeout_sec), self.config.max_timeout_sec))
         env = os.environ.copy()
@@ -239,10 +258,23 @@ class CommandRunner:
         if extra_env:
             env.update(extra_env)
 
+        exec_cmd = cmd
+        is_sandboxed = False
+        if sandbox_project_dir:
+            from .sandbox import wrap_command_with_seatbelt
+
+            exec_cmd, is_sandboxed = wrap_command_with_seatbelt(
+                cmd,
+                project_dir=sandbox_project_dir,
+                enabled=True,
+                allow_network=sandbox_allow_network,
+                extra_write_paths=sandbox_extra_write_paths,
+            )
+
         started = time.monotonic()
         try:
             proc = subprocess.Popen(
-                cmd,
+                exec_cmd,
                 cwd=cwd,
                 env=env,
                 shell=False,
@@ -357,6 +389,8 @@ class CommandRunner:
             "cancelled": was_cancelled,
             "backend": "local" if self.allow_agent_delegate else "launch_agent",
         })
+        if is_sandboxed:
+            result["sandboxed"] = True
         return result
 
 

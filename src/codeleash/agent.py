@@ -302,6 +302,23 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 if validated is None:
                     return
                 cmd, safe_cwd = validated
+                extra_env = body.get("extra_env")
+                if extra_env is not None and not (
+                    isinstance(extra_env, dict)
+                    and all(isinstance(k, str) and isinstance(v, str) for k, v in extra_env.items())
+                ):
+                    self._send_json(400, {"ok": False, "error": "'extra_env' must be a string dict."})
+                    return
+                sb_dir: str | None = None
+                raw_sb_dir = body.get("sandbox_project_dir")
+                if raw_sb_dir is not None:
+                    try:
+                        sb_dir = state.guard.resolve_dir(str(raw_sb_dir))
+                    except (PermissionError, ValueError) as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                        return
+                raw_sb_extra = body.get("sandbox_extra_write_paths")
+                sb_extra = [str(p) for p in raw_sb_extra if isinstance(p, str)] if isinstance(raw_sb_extra, list) else None
                 try:
                     res = state.jobs.start(
                         name=str(body.get("name") or cmd[0]),
@@ -309,8 +326,12 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                         cwd=safe_cwd,
                         timeout_sec=min(int(body.get("timeout_sec", 900)), MAX_JOB_TIMEOUT_SEC),
                         use_xcode_env=bool(body.get("use_xcode_env", False)),
+                        extra_env=extra_env,
                         initial_wait_sec=max(0, min(int(body.get("initial_wait_sec", 5)), MAX_INITIAL_WAIT_SEC)),
                         tail_lines=int(body.get("tail_lines", 60)),
+                        sandbox_project_dir=sb_dir,
+                        sandbox_allow_network=body.get("sandbox_allow_network") is True,
+                        sandbox_extra_write_paths=sb_extra,
                     )
                     res["execution_backend"] = "launch_agent"
                     self._send_json(200, res)
@@ -366,6 +387,17 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     self._send_json(400, {"ok": False, "error": "'extra_env' must be a string dict."})
                     return
 
+                sb_dir_run: str | None = None
+                raw_sb_dir_run = body.get("sandbox_project_dir")
+                if raw_sb_dir_run is not None:
+                    try:
+                        sb_dir_run = state.guard.resolve_dir(str(raw_sb_dir_run))
+                    except (PermissionError, ValueError) as exc:
+                        self._send_json(403, {"ok": False, "error": str(exc)})
+                        return
+                raw_sb_extra_run = body.get("sandbox_extra_write_paths")
+                sb_extra_run = [str(p) for p in raw_sb_extra_run if isinstance(p, str)] if isinstance(raw_sb_extra_run, list) else None
+
                 timeout_sec = int(body.get("timeout_sec", DEFAULT_TIMEOUT_SEC))
                 res = state.runner.run(
                     cmd,
@@ -375,6 +407,9 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     extra_env=extra_env,
                     req_id=body.get("req_id"),
                     serialize_dir=bool(body.get("serialize_dir", False)),
+                    sandbox_project_dir=sb_dir_run,
+                    sandbox_allow_network=body.get("sandbox_allow_network") is True,
+                    sandbox_extra_write_paths=sb_extra_run,
                 )
                 res["execution_backend"] = "launch_agent"
                 self._send_json(200, res)

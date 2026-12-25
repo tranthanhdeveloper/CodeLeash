@@ -1,0 +1,77 @@
+{
+  "version": "1.0",
+  "preset": "python-backend",
+  "check_syntax": true,
+  "reusable_paths": [
+    "src/codeleash"
+  ],
+  "banned_calls": [
+    {
+      "id": "no-eval",
+      "pattern": "eval",
+      "is_regex": false,
+      "severity": "error",
+      "file_globs": ["*.py"],
+      "message": "Avoid eval() for security and maintainability.",
+      "replacement": "Use json.loads / ast.literal_eval or an explicit dispatch table."
+    }
+  ],
+  "duplicate_check": {
+    "enabled": true,
+    "min_lines": 6,
+    "similarity_threshold": 0.75,
+    "min_ratio_floor": 0.1,
+    "filter_boilerplate": true,
+    "severity": "warn",
+    "allow_skip_in_gate": false
+  },
+  "size_limits": {
+    "enabled": true,
+    "max_file_lines": {
+      "warn": 800,
+      "error": 3200
+    },
+    "max_function_lines": {
+      "warn": 140,
+      "error": 400
+    },
+    "exclude_globs": [
+      "tests/**",
+      "scripts/**"
+    ]
+  },
+  "allowed_python_modules": [
+    "unittest",
+    "py_compile",
+    "compileall"
+  ],
+  "pipelines": {
+    "unit_tests": {
+      "description": "Run full CodeLeash unittest suite",
+      "stages": [
+        {
+          "name": "unittest-suite",
+          "binary": "python3",
+          "args": ["-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+          "pythonpath": ["src"]
+        }
+      ]
+    }
+  },
+  "sandbox": {
+    "enabled": false,
+    "allow_network": false,
+    "extra_write_paths": []
+  },
+  "operational_guards": {
+    "blocked_commands": [
+      {
+        "id": "no-force-push",
+        "pattern": "git push --force",
+        "message": "Force push is blocked on CodeLeash."
+      }
+    ],
+    "protected_paths": [],
+    "required_preconditions": []
+  }
+}

@@ -36,8 +36,15 @@ from ..gc import (
     temp_screenshots_dir,
 )
 from ..lessons import LessonStore
+from ..policy import load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..sandbox import (
+    extract_policy_python_modules,
+    resolve_safe_pythonpath,
+    resolve_safe_subdir,
+    resolve_sandbox_settings,
+)
 from ..workflow import build_next_action
 
 # Note: docker compose mutations are intentionally excluded here so they always go through docker.py guardrails.
@@ -690,6 +697,13 @@ def _handle_grep_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
 def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    run_cwd = resolve_safe_subdir(project_dir, args.get("subdir"), ctx.guard)
+    extra_env = resolve_safe_pythonpath(
+        args.get("pythonpath"),
+        base_dir=run_cwd,
+        project_dir=project_dir,
+        guard=ctx.guard,
+    )
     binary = args.get("binary", "")
     cmd_args = args.get("args") or []
     if binary not in ALLOWED_VERIFIERS:
@@ -705,22 +719,25 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             raise PermissionError(
                 f"Subcommand for '{binary}' must be one of {allowed_subs}."
             )
+    policy = load_policy(project_dir)
     if binary == "python3":
         if not cmd_args:
             raise PermissionError(
                 "python3 requires '-m <module>' or a repo-local check script under '.agent/rules/'."
             )
         if cmd_args[0] == "-m":
-            if len(cmd_args) < 2 or cmd_args[1] not in ALLOWED_PYTHON_MODULES:
+            allowed_mods = ALLOWED_PYTHON_MODULES | extract_policy_python_modules(policy)
+            if len(cmd_args) < 2 or cmd_args[1] not in allowed_mods:
                 raise PermissionError(
-                    f"python3 -m module must be one of {sorted(ALLOWED_PYTHON_MODULES)}."
+                    f"python3 -m module must be one of {sorted(allowed_mods)} "
+                    "(or declare the module in .mcp-policy.json 'allowed_python_modules')."
                 )
         elif cmd_args[0].startswith("-"):
             raise PermissionError(
                 "python3 flags like '-c' are blocked in run_verify. Use '-m <module>' or a '.agent/rules/*.py' script."
             )
         else:
-            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=project_dir)
+            script_path = ctx.guard.resolve_file(cmd_args[0], base_dir=run_cwd)
             rules_root = os.path.realpath(os.path.join(project_dir, ".agent", "rules"))
             real_script = os.path.realpath(script_path)
             in_rules_dir = (
@@ -733,15 +750,22 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                     "Use '-m <module>' or run longer/other repo scripts asynchronously via 'job_start'."
                 )
 
-    safe_args = ctx.guard.validate_args(cmd_args, project_dir)
+    safe_args = ctx.guard.validate_args(cmd_args, run_cwd)
+    sb_enabled, sb_net, sb_extra = resolve_sandbox_settings(project_dir, ctx.config, policy)
+    if args.get("sandbox") is True:
+        sb_enabled = True
     res = ctx.runner.run(
         [binary, *safe_args],
-        cwd=project_dir,
+        cwd=run_cwd,
         timeout_sec=int(args.get("timeout_sec", 180)),
         use_xcode_env=binary in {"swift", "swiftc"},
+        extra_env=extra_env,
         req_id=ctx.req_id,
         on_progress=ctx.on_progress,
         progress_label=f"Running {binary}",
+        sandbox_project_dir=project_dir if sb_enabled else None,
+        sandbox_allow_network=sb_net,
+        sandbox_extra_write_paths=sb_extra,
     )
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
     gate = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
@@ -753,6 +777,11 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             passed=True,
             detail=f"{binary} {' '.join(safe_args[:4])}".strip(),
         )
+        from .jobs import build_post_verify_next_action
+
+        nxt = build_post_verify_next_action(project_dir, ctx, fp, gate)
+        if nxt is not None:
+            res["next_action"] = nxt
     else:
         combined = f"{res.get('stdout') or ''}\n{res.get('stderr') or ''}"
         parsed = parse_test_failures(combined)
@@ -940,6 +969,13 @@ def register(registry: Registry) -> None:
                 "project_dir": {"type": "string"},
                 "binary": {"type": "string", "enum": sorted(ALLOWED_VERIFIERS.keys())},
                 "args": {"type": "array", "items": {"type": "string"}},
+                "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory."},
+                "pythonpath": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative path(s) inside project_dir to set as PYTHONPATH (e.g. ['.'] or ['.', 'src']).",
+                },
+                "sandbox": {"type": "boolean", "description": "Optional macOS Seatbelt sandbox override (true forces Seatbelt confinement for eligible local binaries)."},
                 "timeout_sec": {"type": "integer", "default": 180},
             },
             "required": ["project_dir", "binary"],

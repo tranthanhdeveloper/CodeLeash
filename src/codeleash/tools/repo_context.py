@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..config import redact_secrets
 from ..policy import POLICY_FILENAME, load_policy
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
@@ -269,9 +270,69 @@ def _handle_subagent_review_prepare(args: dict[str, Any], ctx: ToolContext) -> d
                 changed_files.append(line[3:].strip().strip('"'))
 
     diff_res = ctx.runner.run(["git", "diff", "HEAD"], cwd=project_dir, timeout_sec=15)
-    diff_text = (diff_res.get("stdout") or "") if diff_res.get("ok") else ""
+    diff_text = redact_secrets((diff_res.get("stdout") or "") if diff_res.get("ok") else "")
     if len(diff_text) > 12000:
         diff_text = diff_text[:12000] + "\n... [diff truncated; inspect remaining files via read_file]"
+
+    untracked_res = ctx.runner.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=project_dir,
+        timeout_sec=10,
+    )
+    untracked_files: list[str] = []
+    if untracked_res.get("ok"):
+        untracked_files = [
+            ln.strip() for ln in (untracked_res.get("stdout") or "").splitlines() if ln.strip()
+        ]
+
+    untracked_blocks: list[str] = []
+    untracked_skipped: list[str] = []
+    untracked_chars = 0
+    max_untracked_files = 12
+    max_file_chars = 2500
+    max_total_untracked_chars = 8000
+
+    for rel in untracked_files[:max_untracked_files]:
+        if untracked_chars >= max_total_untracked_chars:
+            untracked_skipped.append(f"{rel} (budget exceeded)")
+            continue
+        try:
+            abs_path = Path(ctx.guard.resolve_file(rel, base_dir=project_dir))
+        except Exception:
+            untracked_skipped.append(f"{rel} (blocked by guard)")
+            continue
+        if not abs_path.is_file() or abs_path.is_symlink():
+            continue
+        try:
+            size = abs_path.stat().st_size
+            if size > 200_000:
+                untracked_skipped.append(f"{rel} ({size} bytes > 200KB)")
+                continue
+            raw_bytes = abs_path.read_bytes()
+        except OSError:
+            untracked_skipped.append(f"{rel} (unreadable)")
+            continue
+        if b"\x00" in raw_bytes[:4096]:
+            untracked_skipped.append(f"{rel} (binary)")
+            continue
+        text = redact_secrets(raw_bytes.decode("utf-8", errors="replace"))
+        if len(text) > max_file_chars:
+            text = text[:max_file_chars] + "\n... [file truncated]"
+        plus_lines = "\n".join(f"+{ln}" for ln in text.splitlines())
+        block = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1 @@\n{plus_lines}"
+        remaining = max_total_untracked_chars - untracked_chars
+        if len(block) > remaining:
+            block = block[:remaining] + "\n... [untracked section truncated]"
+        untracked_blocks.append(block)
+        untracked_chars += len(block)
+
+    if len(untracked_files) > max_untracked_files:
+        untracked_skipped.append(f"... and {len(untracked_files) - max_untracked_files} more untracked file(s)")
+
+    combined_diff = diff_text
+    if untracked_blocks:
+        untracked_section = "\n\n".join(untracked_blocks)
+        combined_diff = f"{diff_text}\n\n{untracked_section}".strip() if diff_text else untracked_section
 
     store = _store(ctx)
     scoped_rules = match_scoped_rules(project_dir, rel_paths=changed_files, store=store)
@@ -288,16 +349,19 @@ def _handle_subagent_review_prepare(args: dict[str, Any], ctx: ToolContext) -> d
         f"Focus areas:\n{focus_block}\n\n"
         f"Active repo rules for these files:\n{rules_block}\n\n"
         "Instructions:\n"
-        "1. Audit the diff below (and inspect surrounding code via read_file if needed) WITHOUT modifying any files.\n"
+        "1. Audit the diff below (including any new untracked files) WITHOUT modifying any files.\n"
         "2. Classify every finding as `blocker`, `major`, `minor`, or `info` with exact `file:line` references.\n"
         "3. Return a clear verdict: `approved`, `approved_with_notes`, or `changes_requested`.\n\n"
-        f"```diff\n{diff_text}\n```"
+        f"```diff\n{combined_diff}\n```"
     )
     return {
         "ok": True,
         "project_dir": project_dir,
         "workspace_fingerprint": fp["fingerprint"],
         "changed_files": changed_files,
+        "untracked_files": untracked_files,
+        "untracked_included_count": len(untracked_blocks),
+        "untracked_skipped": untracked_skipped,
         "scoped_rules_count": len(scoped_rules),
         "review_prompt": review_prompt,
         "next_action": {

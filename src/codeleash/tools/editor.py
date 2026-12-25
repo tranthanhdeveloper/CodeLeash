@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -1418,9 +1419,28 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             )
         return blocked_commit
 
-    # Stage existing paths and tracked deletions; skip paths already removed from index (e.g. by git_mv)
+    # Stage existing paths and tracked deletions; skip paths already staged for deletion (e.g. git_rm --cached)
+    cached_del_res = ctx.runner.run(
+        ["git", "diff", "--cached", "--diff-filter=D", "--no-renames", "--name-only", "-z"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if not cached_del_res.get("ok"):
+        return {
+            "ok": False,
+            "project_dir": project_dir,
+            "stage": "git_diff_cached",
+            "error": redact_secrets(cached_del_res.get("stderr") or cached_del_res.get("error") or "git diff --cached failed."),
+        }
+    cached_deleted = {p for p in (cached_del_res.get("stdout") or "").split("\x00") if p}
+
     add_targets: list[str] = []
+    has_cached_deleted_target = False
     for rel in rel_files:
+        if rel in cached_deleted:
+            has_cached_deleted_target = True
+            continue
         if os.path.exists(os.path.join(project_dir, rel)):
             add_targets.append(rel)
         else:
@@ -1451,7 +1471,10 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         body_blocks.append("\n".join(trailers))
     if body_blocks:
         commit_cmd.extend(["-m", "\n\n".join(body_blocks)])
-    commit_cmd.extend(["--", *rel_files])
+    # When committing index-only deletions (`git rm --cached`), omit pathspecs because `git commit -- <path>`
+    # implicitly stages the working-tree file; index hygiene above already guarantees no unrelated staged files.
+    if not has_cached_deleted_target:
+        commit_cmd.extend(["--", *rel_files])
 
     commit_res = ctx.runner.run(commit_cmd, cwd=project_dir, timeout_sec=60, req_id=ctx.req_id)
     if not commit_res.get("ok"):
@@ -1505,16 +1528,18 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
 
 _FORBIDDEN_MV_KEYS = ("force", "f", "k", "args", "extra_args")
+_FORBIDDEN_RM_KEYS = ("force", "f", "ignore_unmatch", "args", "extra_args")
+_MAX_RM_PATHS = 50
 
 
-def _validate_mv_path_token(raw_path: Any, label: str) -> str:
+def _validate_mv_path_token(raw_path: Any, label: str, *, tool_name: str = "git_mv") -> str:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"'{label}' must be a non-empty path string.")
     token = raw_path.strip()
     if token.startswith("-") or token in (".", "./", "..", "../", "*", "**") or any(
         ch in token for ch in ("*", "?", "\x00")
     ):
-        raise PermissionError(f"Invalid '{label}' path '{token}' in git_mv: globs, '.', '..', and flags are blocked.")
+        raise PermissionError(f"Invalid '{label}' path '{token}' in {tool_name}: globs, '.', '..', and flags are blocked.")
     return token
 
 
@@ -1576,6 +1601,160 @@ def _handle_git_mv(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "destination": dst_rel,
         "dry_run": dry_run,
         "moved_count": len(moved_lines),
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def _handle_git_rm(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_RM_KEYS:
+        if args.get(fk):
+            raise PermissionError(f"Option '{fk}' is blocked in git_rm (--force and raw args are disallowed).")
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_paths = args.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise ValueError("'paths' must be a non-empty list of file or directory paths inside project_dir.")
+    if len(raw_paths) > _MAX_RM_PATHS:
+        raise PermissionError(f"Too many paths ({len(raw_paths)} > {_MAX_RM_PATHS}) in git_rm; split into smaller batches.")
+
+    cached = bool(args.get("cached", False))
+    recursive = bool(args.get("recursive", False))
+    remove_untracked = bool(args.get("remove_untracked", False))
+    dry_run = bool(args.get("dry_run", False))
+    if cached and remove_untracked:
+        raise ValueError("'cached=true' cannot be combined with 'remove_untracked=true'.")
+
+    rel_paths: list[str] = []
+    full_by_rel: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw_p in raw_paths:
+        token = _validate_mv_path_token(raw_p, "paths", tool_name="git_rm")
+        if token.startswith(":("):
+            raise PermissionError(f"Git pathspec magic '{token}' is blocked in git_rm.")
+        full_p = ctx.guard.resolve_new_file(token, base_dir=project_dir)
+        _assert_safe_write_target(full_p, project_dir, ctx.config.allow_dotenv_read)
+        rel = os.path.relpath(full_p, project_dir).replace(os.sep, "/")
+        if rel == ".":
+            raise PermissionError("Removing the repository root '.' is blocked.")
+        if rel not in seen:
+            seen.add(rel)
+            rel_paths.append(rel)
+            full_by_rel[rel] = full_p
+
+    # Collapse descendant paths when an ancestor directory is already listed (e.g. ["dir", "dir/file"])
+    collapsed_rel_paths: list[str] = []
+    for rel in rel_paths:
+        if any(rel.startswith(other.rstrip("/") + "/") for other in rel_paths if other != rel):
+            continue
+        collapsed_rel_paths.append(rel)
+    rel_paths = collapsed_rel_paths
+
+    tracked_paths: list[str] = []
+    untracked_paths: list[str] = []
+    for rel in rel_paths:
+        full_p = full_by_rel[rel]
+        is_real_dir = os.path.isdir(full_p) and not os.path.islink(full_p)
+        ls_res = ctx.runner.run(
+            ["git", "--literal-pathspecs", "ls-files", "--", rel],
+            cwd=project_dir,
+            timeout_sec=10,
+            req_id=ctx.req_id,
+        )
+        if not ls_res.get("ok"):
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "paths": rel_paths,
+                "error": redact_secrets(ls_res.get("stderr") or ls_res.get("error") or f"git ls-files failed for '{rel}'."),
+            }
+        is_tracked = bool((ls_res.get("stdout") or "").strip())
+        if is_tracked:
+            if is_real_dir and not recursive:
+                raise PermissionError(f"Removing tracked directory '{rel}' requires recursive=true.")
+            tracked_paths.append(rel)
+        elif os.path.lexists(full_p):
+            if cached:
+                raise ValueError(f"Path '{rel}' is untracked and cannot be removed with cached=true.")
+            if not remove_untracked:
+                return {
+                    "ok": False,
+                    "project_dir": project_dir,
+                    "untracked_path": rel,
+                    "error": (
+                        f"Path '{rel}' is untracked by git. Pass remove_untracked=true to delete untracked files "
+                        "created by incomplete tasks."
+                    ),
+                }
+            if is_real_dir and not recursive:
+                raise PermissionError(f"Removing untracked directory '{rel}' requires recursive=true.")
+            untracked_paths.append(rel)
+        else:
+            raise FileNotFoundError(f"Path not found in git index or working tree: {rel}")
+
+        # Fail-closed descendant check: never delete a directory containing protected files (.env, .git, secrets)
+        if is_real_dir and recursive:
+            for walk_root, dirnames, filenames in os.walk(full_p, followlinks=False):
+                for dname in dirnames:
+                    _assert_safe_write_target(os.path.join(walk_root, dname), project_dir, ctx.config.allow_dotenv_read)
+                for fname in filenames:
+                    _assert_safe_write_target(os.path.join(walk_root, fname), project_dir, ctx.config.allow_dotenv_read)
+
+    stdout = ""
+    stderr = ""
+    tracked_removed: list[str] = []
+    if tracked_paths:
+        cmd = ["git", "--literal-pathspecs", "rm"]
+        if cached:
+            cmd.append("--cached")
+        if recursive:
+            cmd.append("-r")
+        if dry_run:
+            cmd.append("-n")
+        cmd.extend(["--", *tracked_paths])
+        res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=30, req_id=ctx.req_id)
+        raw_stdout = res.get("stdout") or ""
+        stdout = redact_secrets(truncate_output(raw_stdout, limit=6_000))
+        stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "paths": rel_paths,
+                "cached": cached,
+                "recursive": recursive,
+                "dry_run": dry_run,
+                "exit_code": res.get("exit_code"),
+                "stdout": stdout,
+                "stderr": stderr,
+                "error": stderr or res.get("error") or "git rm failed.",
+            }
+        for ln in raw_stdout.splitlines():
+            s = ln.strip()
+            if s.startswith("rm '") and s.endswith("'"):
+                tracked_removed.append(s[4:-1])
+        if not tracked_removed:
+            tracked_removed = list(tracked_paths)
+
+    untracked_removed: list[str] = []
+    for rel in untracked_paths:
+        full_p = full_by_rel[rel]
+        if not dry_run:
+            if os.path.isdir(full_p) and not os.path.islink(full_p):
+                shutil.rmtree(full_p)
+            else:
+                os.unlink(full_p)
+        untracked_removed.append(rel)
+
+    return {
+        "ok": True,
+        "project_dir": project_dir,
+        "dry_run": dry_run,
+        "cached": cached,
+        "recursive": recursive,
+        "tracked_removed": tracked_removed,
+        "untracked_removed": untracked_removed,
+        "removed_count": len(tracked_removed) + len(untracked_removed),
         "stdout": stdout,
         "stderr": stderr,
     }
@@ -1823,4 +2002,31 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_git_mv,
+    )
+    registry.register_tool(
+        name="git_rm",
+        description=(
+            "Safely remove git-tracked files/directories (via `git rm`) and optionally delete stray untracked "
+            "files created by incomplete coding tasks (when remove_untracked=true). Enforces RootGuard, "
+            "operational protected_paths guards, and fail-closed checks: blocks --force, globs, flags, repo root '.', "
+            ".git, and .env/secret paths; requires recursive=true for directories; supports cached=true and dry_run=true."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Explicit list of file or directory paths inside project_dir to remove (max 50).",
+                },
+                "cached": {"type": "boolean", "default": False, "description": "Remove from git index only (`git rm --cached`), keeping local files on disk."},
+                "recursive": {"type": "boolean", "default": False, "description": "Allow recursive directory removal (`git rm -r` / untracked dir removal)."},
+                "remove_untracked": {"type": "boolean", "default": False, "description": "Also allow deleting explicit untracked local files/directories (e.g. from incomplete tasks)."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview files that would be removed without mutating git index or disk."},
+            },
+            "required": ["project_dir", "paths"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_git_rm,
     )

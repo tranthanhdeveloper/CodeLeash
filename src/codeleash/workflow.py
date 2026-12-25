@@ -1167,7 +1167,7 @@ class WorkflowStore:
                 clauses.append("conversation_id = ?")
                 params.append(conversation_id.strip())
             if not include_completed:
-                clauses.append("status != 'completed'")
+                clauses.append("status NOT IN ('completed', 'archived')")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
                 f"SELECT * FROM workflows {where} ORDER BY updated_at DESC LIMIT ?",
@@ -1180,6 +1180,62 @@ class WorkflowStore:
             "count": len(rows),
             "workflows": [self._format_workflow(r) for r in rows],
         }
+
+    def close_for_conversation(
+        self,
+        *,
+        conversation_id: str,
+        target_status: str = "completed",
+        dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Close any still-active/paused/blocked workflows linked to a conversation being closed."""
+        cid = (conversation_id or "").strip()
+        if not cid:
+            return []
+        clean_target = (target_status or "completed").strip().lower()
+        if clean_target not in {"completed", "archived"}:
+            raise ValueError("target_status must be 'completed' or 'archived'.")
+        new_status = clean_target
+        now = time.time()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM workflows
+                WHERE conversation_id = ? AND status NOT IN ('completed', 'archived')
+                ORDER BY updated_at DESC
+                """,
+                (cid,),
+            ).fetchall()
+            closed: list[dict[str, Any]] = []
+            wf_ids: list[str] = []
+            for r in rows:
+                steps: list[dict[str, Any]] = json.loads(r["steps_json"])
+                done_count = sum(1 for s in steps if s.get("status") in {"done", "skipped"})
+                wf_ids.append(r["workflow_id"])
+                closed.append(
+                    {
+                        "workflow_id": r["workflow_id"],
+                        "goal": r["goal"],
+                        "previous_status": r["status"],
+                        "new_status": new_status,
+                        "progress": f"{done_count}/{len(steps)}",
+                    }
+                )
+            if not dry_run and wf_ids:
+                placeholders = ",".join("?" for _ in wf_ids)
+                conn.execute(
+                    f"""
+                    UPDATE workflows
+                    SET status = ?, updated_at = ?
+                    WHERE workflow_id IN ({placeholders})
+                    """,
+                    (new_status, now, *wf_ids),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+        return closed
 
     # --- Conversation & Task Tracking ---
 
