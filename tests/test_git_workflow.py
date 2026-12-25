@@ -507,6 +507,169 @@ class TestSafeGitWorkflow(unittest.TestCase):
         # Only untracked keep_local.py should remain
         self.assertEqual(self._git(self.repo, "status", "--porcelain"), "?? keep_local.py")
 
+    def test_git_restore_unstage_discard_dry_run_and_guards(self) -> None:
+        bad_force = self._call("git_restore", {"project_dir": str(self.repo), "paths": ["app.py"], "force": True})
+        self.assertFalse(bad_force["ok"])
+        self.assertIn("blocked", bad_force["error"].lower())
+
+        bad_root = self._call("git_restore", {"project_dir": str(self.repo), "paths": ["."]})
+        self.assertFalse(bad_root["ok"])
+
+        bad_magic = self._call("git_restore", {"project_dir": str(self.repo), "paths": [":(glob)*.py"]})
+        self.assertFalse(bad_magic["ok"])
+
+        bad_noop = self._call(
+            "git_restore",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "staged": False, "worktree": False},
+        )
+        self.assertFalse(bad_noop["ok"])
+
+        original = (self.repo / "app.py").read_text(encoding="utf-8")
+        (self.repo / "app.py").write_text(original + "\n# staged edit\n", encoding="utf-8")
+        self._git(self.repo, "add", "app.py")
+
+        # Dry run leaves staged change intact
+        preview = self._call(
+            "git_restore",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "staged": True, "worktree": False, "dry_run": True},
+        )
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(preview["affected_count"], 1)
+        self.assertIn("app.py", self._git(self.repo, "diff", "--cached", "--name-only"))
+
+        # Unstage only: index clean, worktree edit preserved
+        unstaged = self._call(
+            "git_restore",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "staged": True, "worktree": False},
+        )
+        self.assertTrue(unstaged["ok"], unstaged)
+        self.assertEqual(self._git(self.repo, "diff", "--cached", "--name-only"), "")
+        self.assertIn("# staged edit", (self.repo / "app.py").read_text(encoding="utf-8"))
+
+        # Restore worktree: discards uncommitted edit cleanly
+        restored = self._call(
+            "git_restore",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "staged": False, "worktree": True},
+        )
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), original)
+
+    def test_git_stash_lifecycle_and_guards(self) -> None:
+        bad_clear = self._call("git_stash", {"project_dir": str(self.repo), "action": "clear"})
+        self.assertFalse(bad_clear["ok"])
+        self.assertIn("blocked", bad_clear["error"].lower())
+
+        bad_all = self._call("git_stash", {"project_dir": str(self.repo), "action": "push", "all": True})
+        self.assertFalse(bad_all["ok"])
+
+        bad_drop = self._call("git_stash", {"project_dir": str(self.repo), "action": "drop"})
+        self.assertFalse(bad_drop["ok"])
+
+        bad_ref = self._call("git_stash", {"project_dir": str(self.repo), "action": "drop", "stash_ref": "--all"})
+        self.assertFalse(bad_ref["ok"])
+
+        original = (self.repo / "app.py").read_text(encoding="utf-8")
+        (self.repo / "app.py").write_text(original + "\n# wip stash\n", encoding="utf-8")
+        (self.repo / "wip_note.txt").write_text("draft\n", encoding="utf-8")
+
+        pushed = self._call(
+            "git_stash",
+            {
+                "project_dir": str(self.repo),
+                "action": "push",
+                "message": "wip before checkout",
+                "include_untracked": True,
+            },
+        )
+        self.assertTrue(pushed["ok"], pushed)
+        self.assertEqual(self._git(self.repo, "status", "--porcelain"), "")
+
+        listed = self._call("git_stash", {"project_dir": str(self.repo), "action": "list"})
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["stashes"][0]["ref"], "stash@{0}")
+
+        shown = self._call("git_stash", {"project_dir": str(self.repo), "action": "show", "stat_only": True})
+        self.assertTrue(shown["ok"], shown)
+        self.assertIn("app.py", shown["stdout"])
+
+        popped = self._call("git_stash", {"project_dir": str(self.repo), "action": "pop", "stash_ref": "stash@{0}"})
+        self.assertTrue(popped["ok"], popped)
+        self.assertIn("# wip stash", (self.repo / "app.py").read_text(encoding="utf-8"))
+        self.assertTrue((self.repo / "wip_note.txt").is_file())
+
+    def test_git_fetch_branch_and_show(self) -> None:
+        # git_fetch guards
+        bad_remote = self._call("git_fetch", {"project_dir": str(self.repo), "remote": "https://evil.example/r.git"})
+        self.assertFalse(bad_remote["ok"])
+        bad_force = self._call("git_fetch", {"project_dir": str(self.repo), "force": True})
+        self.assertFalse(bad_force["ok"])
+
+        # Push a new commit to bare remote via a second clone and fetch it
+        clone2 = self.root / "clone2"
+        self._git(self.root, "clone", str(self.bare), str(clone2))
+        self._git(clone2, "config", "user.email", "test@example.com")
+        self._git(clone2, "config", "user.name", "Test")
+        (clone2 / "fetched.py").write_text("FETCHED = 1\n", encoding="utf-8")
+        self._git(clone2, "add", "fetched.py")
+        self._git(clone2, "commit", "-m", "remote commit for fetch")
+        self._git(clone2, "push", "origin", "main")
+
+        fetched = self._call("git_fetch", {"project_dir": str(self.repo), "remote": "origin", "prune": True})
+        self.assertTrue(fetched["ok"], fetched)
+
+        # git_show: single commit + range diff + guards
+        bad_ref = self._call("git_show", {"project_dir": str(self.repo), "ref": "--exec=evil"})
+        self.assertFalse(bad_ref["ok"])
+
+        shown_range = self._call(
+            "git_show",
+            {"project_dir": str(self.repo), "ref": "HEAD..origin/main", "stat_only": True},
+        )
+        self.assertTrue(shown_range["ok"], shown_range)
+        self.assertTrue(shown_range["is_range"])
+        self.assertIn("fetched.py", shown_range["output"])
+
+        shown_commit = self._call(
+            "git_show",
+            {"project_dir": str(self.repo), "ref": "origin/main", "file_path": "fetched.py"},
+        )
+        self.assertTrue(shown_commit["ok"], shown_commit)
+        self.assertIn("FETCHED = 1", shown_commit["output"])
+
+        # git_branch: list, rename, delete, and protected guards
+        bad_del_main = self._call("git_branch", {"project_dir": str(self.repo), "action": "delete", "branch": "main"})
+        self.assertFalse(bad_del_main["ok"])
+        bad_ren_main = self._call(
+            "git_branch",
+            {"project_dir": str(self.repo), "action": "rename", "branch": "main", "new_name": "other"},
+        )
+        self.assertFalse(bad_ren_main["ok"])
+
+        co = self._call("git_checkout", {"project_dir": str(self.repo), "branch": "feat/temp-one", "create": True})
+        self.assertTrue(co["ok"], co)
+
+        # Cannot delete currently checked-out branch
+        del_cur = self._call("git_branch", {"project_dir": str(self.repo), "action": "delete", "branch": "feat/temp-one"})
+        self.assertFalse(del_cur["ok"])
+
+        renamed = self._call(
+            "git_branch",
+            {"project_dir": str(self.repo), "action": "rename", "new_name": "feat/temp-two"},
+        )
+        self.assertTrue(renamed["ok"], renamed)
+        self.assertEqual(renamed["old_name"], "feat/temp-one")
+        self.assertEqual(renamed["new_name"], "feat/temp-two")
+
+        listed = self._call("git_branch", {"project_dir": str(self.repo), "action": "list"})
+        self.assertTrue(listed["ok"], listed)
+        names = [b["name"] for b in listed["branches"]]
+        self.assertIn("feat/temp-two", names)
+
+        self._call("git_checkout", {"project_dir": str(self.repo), "branch": "main"})
+        deleted = self._call("git_branch", {"project_dir": str(self.repo), "action": "delete", "branch": "feat/temp-two"})
+        self.assertTrue(deleted["ok"], deleted)
+
 
 if __name__ == "__main__":
     unittest.main()
