@@ -349,6 +349,164 @@ class TestSafeGitWorkflow(unittest.TestCase):
         self.assertTrue(committed["ok"], committed)
         self.assertEqual(self._git(self.repo, "status", "--porcelain"), "")
 
+    def test_git_rm_tracked_untracked_cached_dry_run_and_guards(self) -> None:
+        # Block flag injection, --force, globs, repo root, and invalid combinations
+        bad_flag = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["-rf"]},
+        )
+        self.assertFalse(bad_flag["ok"])
+        self.assertIn("blocked", bad_flag["error"].lower())
+
+        bad_force = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "force": True},
+        )
+        self.assertFalse(bad_force["ok"])
+        self.assertIn("blocked", bad_force["error"].lower())
+
+        bad_glob = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["*.py"]},
+        )
+        self.assertFalse(bad_glob["ok"])
+        self.assertIn("blocked", bad_glob["error"].lower())
+
+        bad_root = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["."]},
+        )
+        self.assertFalse(bad_root["ok"])
+        self.assertIn("blocked", bad_root["error"].lower())
+
+        bad_combo = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["app.py"], "cached": True, "remove_untracked": True},
+        )
+        self.assertFalse(bad_combo["ok"])
+
+        # Setup tracked file, tracked directory, and untracked scratch files
+        (self.repo / "obsolete.py").write_text("OLD = 1\n", encoding="utf-8")
+        (self.repo / "keep_local.py").write_text("LOCAL = 1\n", encoding="utf-8")
+        (self.repo / "dirty_tracked.py").write_text("V = 1\n", encoding="utf-8")
+        tracked_dir = self.repo / "old_dir"
+        tracked_dir.mkdir()
+        (tracked_dir / "a.py").write_text("A = 1\n", encoding="utf-8")
+        self._git(self.repo, "add", "obsolete.py", "keep_local.py", "dirty_tracked.py", "old_dir")
+        self._git(self.repo, "commit", "-m", "add files for git_rm test")
+
+        # Local modification on tracked file must be refused fail-closed (no --force)
+        (self.repo / "dirty_tracked.py").write_text("V = 2\n", encoding="utf-8")
+        dirty_res = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["dirty_tracked.py"]},
+        )
+        self.assertFalse(dirty_res["ok"])
+        self.assertTrue((self.repo / "dirty_tracked.py").is_file())
+        self._git(self.repo, "checkout", "--", "dirty_tracked.py")
+
+        # Directory without recursive=True must be blocked
+        no_rec = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["old_dir"]},
+        )
+        self.assertFalse(no_rec["ok"])
+        self.assertIn("recursive", no_rec["error"].lower())
+
+        # Untracked file blocked unless remove_untracked=True
+        (self.repo / "scratch.py").write_text("TMP = 1\n", encoding="utf-8")
+        untracked_dir = self.repo / "scratch_dir"
+        untracked_dir.mkdir()
+        (untracked_dir / "tmp.py").write_text("T = 1\n", encoding="utf-8")
+
+        untracked_blocked = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["scratch.py"]},
+        )
+        self.assertFalse(untracked_blocked["ok"])
+        self.assertIn("remove_untracked", untracked_blocked["error"])
+        self.assertTrue((self.repo / "scratch.py").is_file())
+
+        # Dry run must not mutate disk or git index
+        preview = self._call(
+            "git_rm",
+            {
+                "project_dir": str(self.repo),
+                "paths": ["obsolete.py", "scratch.py"],
+                "remove_untracked": True,
+                "dry_run": True,
+            },
+        )
+        self.assertTrue(preview["ok"], preview)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["tracked_removed"], ["obsolete.py"])
+        self.assertEqual(preview["untracked_removed"], ["scratch.py"])
+        self.assertTrue((self.repo / "obsolete.py").is_file())
+        self.assertTrue((self.repo / "scratch.py").is_file())
+
+        # Cached removal keeps file on disk while untracking from index
+        cached_res = self._call(
+            "git_rm",
+            {"project_dir": str(self.repo), "paths": ["keep_local.py"], "cached": True},
+        )
+        self.assertTrue(cached_res["ok"], cached_res)
+        self.assertTrue((self.repo / "keep_local.py").is_file())
+        self.assertEqual(self._git(self.repo, "ls-files", "keep_local.py"), "")
+
+        # Protected descendant (.env) inside untracked dir must block recursive deletion
+        secret_dir = self.repo / "secret_dir"
+        secret_dir.mkdir()
+        (secret_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        secret_blocked = self._call(
+            "git_rm",
+            {
+                "project_dir": str(self.repo),
+                "paths": ["secret_dir"],
+                "recursive": True,
+                "remove_untracked": True,
+            },
+        )
+        self.assertFalse(secret_blocked["ok"])
+        self.assertTrue((secret_dir / ".env").is_file())
+        (secret_dir / ".env").unlink()
+        secret_dir.rmdir()
+
+        # Real removal of tracked file, tracked dir, untracked file, and untracked dir (including nested path dedup)
+        removed = self._call(
+            "git_rm",
+            {
+                "project_dir": str(self.repo),
+                "paths": ["obsolete.py", "old_dir", "scratch.py", "scratch_dir", "scratch_dir/tmp.py"],
+                "recursive": True,
+                "remove_untracked": True,
+            },
+        )
+        self.assertTrue(removed["ok"], removed)
+        self.assertFalse((self.repo / "obsolete.py").exists())
+        self.assertFalse((self.repo / "old_dir").exists())
+        self.assertFalse((self.repo / "scratch.py").exists())
+        self.assertFalse((self.repo / "scratch_dir").exists())
+        self.assertGreaterEqual(removed["removed_count"], 4)
+
+        # Commit tracked deletions cleanly on a feature branch
+        co = self._call(
+            "git_checkout",
+            {"project_dir": str(self.repo), "branch": "feat/rm-cleanup", "create": True, "allow_dirty": True},
+        )
+        self.assertTrue(co["ok"], co)
+        committed = self._call(
+            "git_commit",
+            {
+                "project_dir": str(self.repo),
+                "files": ["obsolete.py", "old_dir", "keep_local.py"],
+                "subject": "chore: remove obsolete files via git_rm",
+                "skip_quality_gate": True,
+            },
+        )
+        self.assertTrue(committed["ok"], committed)
+        # Only untracked keep_local.py should remain
+        self.assertEqual(self._git(self.repo, "status", "--porcelain"), "?? keep_local.py")
+
 
 if __name__ == "__main__":
     unittest.main()

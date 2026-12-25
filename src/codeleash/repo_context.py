@@ -144,6 +144,7 @@ _WRITE_TOOLS = frozenset({
     "apply_patch",
     "apply_batch_patch",
     "git_mv",
+    "git_rm",
 })
 
 
@@ -985,6 +986,10 @@ def _extract_target_rel_paths(project_dir: str, tool_name: str, args: dict[str, 
     if tool_name == "git_mv":
         for k in ("source", "destination"):
             v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                paths.append(_norm_rel_path(project_dir, v))
+    if tool_name == "git_rm" and isinstance(args.get("paths"), list):
+        for v in args["paths"]:
             if isinstance(v, str) and v.strip():
                 paths.append(_norm_rel_path(project_dir, v))
     return list(dict.fromkeys(p for p in paths if p))
