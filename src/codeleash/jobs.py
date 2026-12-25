@@ -216,11 +216,11 @@ class JobManager:
         except (OSError, json.JSONDecodeError):
             return None
 
-    def _should_use_agent(self, cmd: list[str]) -> bool:
+    def _should_use_agent(self, cmd: list[str], *, force_sandbox: bool = False) -> bool:
         if not self.allow_agent_delegate or not cmd or self.config.agent_mode == "off":
             return False
         exe = os.path.basename(cmd[0])
-        if exe not in _AQUA_DELEGATE_BINARIES:
+        if not force_sandbox and exe not in _AQUA_DELEGATE_BINARIES:
             return False
         if self.config.agent_mode == "always":
             return True
@@ -264,20 +264,28 @@ class JobManager:
             except Exception:
                 pass
 
-        if not sandbox_project_dir and self._should_use_agent(cmd):
+        if self._should_use_agent(cmd, force_sandbox=bool(sandbox_project_dir)):
             from .agent import call_agent_job_start
 
+            job_payload: dict[str, Any] = {
+                "name": name or cmd[0],
+                "cmd": cmd,
+                "cwd": cwd,
+                "timeout_sec": eff_timeout,
+                "use_xcode_env": use_xcode_env,
+                "initial_wait_sec": eff_wait,
+                "tail_lines": tail_lines,
+            }
+            if extra_env:
+                job_payload["extra_env"] = extra_env
+            if sandbox_project_dir:
+                job_payload["sandbox_project_dir"] = sandbox_project_dir
+                job_payload["sandbox_allow_network"] = bool(sandbox_allow_network)
+                if sandbox_extra_write_paths:
+                    job_payload["sandbox_extra_write_paths"] = list(sandbox_extra_write_paths)
             agent_res = call_agent_job_start(
                 self.config,
-                {
-                    "name": name or cmd[0],
-                    "cmd": cmd,
-                    "cwd": cwd,
-                    "timeout_sec": eff_timeout,
-                    "use_xcode_env": use_xcode_env,
-                    "initial_wait_sec": eff_wait,
-                    "tail_lines": tail_lines,
-                },
+                job_payload,
                 timeout_sec=max(30, eff_wait + 20),
             )
             # Native persistent LaunchAgent async job succeeded

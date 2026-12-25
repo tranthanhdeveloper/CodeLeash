@@ -262,7 +262,7 @@ class TestLifecycleGateAndTelemetry(unittest.TestCase):
         )
         conv2 = self._call(
             "conversation_upsert",
-            {"project_dir": str(self.repo), "title": "Hotfix A", "status": "active"},
+            {"project_dir": str(self.repo), "title": "Hotfix A", "status": "active", "force_new": True},
         )["conversation"]["conversation_id"]
         record_commit_event(
             self.state_dir,

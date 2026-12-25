@@ -53,6 +53,12 @@ IGNORED_DIRS = frozenset({
     "coverage",
     ".turbo",
     ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "htmlcov",
+    ".tox",
+    ".eggs",
 })
 
 BLOCKED_FILE_PATTERNS = (

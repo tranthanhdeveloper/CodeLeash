@@ -152,9 +152,8 @@ class CommandRunner:
         sandbox_allow_network: bool = False,
         sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        # When Seatbelt sandboxing is explicitly requested, execute locally so sandbox-exec confines the process.
-        use_sandbox = bool(sandbox_project_dir)
-        if not use_sandbox and self._should_use_agent():
+        # Delegate to LaunchAgent when available (including Seatbelt sandbox runs, since macOS forbids nested sandbox_apply inside an App-Sandboxed host).
+        if self._should_use_agent():
             from .agent import call_agent_run
 
             stop_hb = threading.Event()
@@ -173,17 +172,23 @@ class CommandRunner:
                 threading.Thread(target=heartbeat, daemon=True).start()
 
             try:
+                payload: dict[str, Any] = {
+                    "cmd": cmd,
+                    "cwd": cwd,
+                    "timeout_sec": timeout_sec,
+                    "use_xcode_env": use_xcode_env,
+                    "extra_env": extra_env,
+                    "req_id": req_id,
+                    "serialize_dir": serialize_dir,
+                }
+                if sandbox_project_dir:
+                    payload["sandbox_project_dir"] = sandbox_project_dir
+                    payload["sandbox_allow_network"] = bool(sandbox_allow_network)
+                    if sandbox_extra_write_paths:
+                        payload["sandbox_extra_write_paths"] = list(sandbox_extra_write_paths)
                 return call_agent_run(
                     self.config,
-                    {
-                        "cmd": cmd,
-                        "cwd": cwd,
-                        "timeout_sec": timeout_sec,
-                        "use_xcode_env": use_xcode_env,
-                        "extra_env": extra_env,
-                        "req_id": req_id,
-                        "serialize_dir": serialize_dir,
-                    },
+                    payload,
                     timeout_sec=timeout_sec,
                 )
             except Exception as exc:

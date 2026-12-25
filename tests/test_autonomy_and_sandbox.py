@@ -243,6 +243,16 @@ class AutonomyAndSandboxTests(unittest.TestCase):
 
     @unittest.skipUnless(is_seatbelt_available(), "macOS sandbox-exec not available")
     def test_seatbelt_live_execution_and_write_confinement(self) -> None:
+        # macOS forbids nested sandbox_apply() when the test runner itself is inside an App-Sandboxed host.
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0 and "Operation not permitted" in (probe.stderr or ""):
+            self.skipTest("Nested sandbox-exec blocked by host App Sandbox (runs via LaunchAgent in production)")
+
         ok_script = self.repo / "ok_mod.py"
         ok_script.write_text("x = 1\n", encoding="utf-8")
 

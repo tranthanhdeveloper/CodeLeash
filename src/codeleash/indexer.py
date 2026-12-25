@@ -7,6 +7,8 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -789,8 +791,58 @@ def _line_shingles(source: str, window: int = SHINGLE_WINDOW) -> list[tuple[int,
     return shingles
 
 
+def _iter_git_source_files(root: str) -> list[tuple[str, str, int, int]] | None:
+    """Fast .gitignore-aware file enumeration via `git ls-files -z` for Git repositories."""
+    if not os.path.exists(os.path.join(root, ".git")):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    results: list[tuple[str, str, int, int]] = []
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        try:
+            rel = raw.decode("utf-8").replace("\\", "/")
+        except UnicodeDecodeError:
+            continue
+        parts = rel.split("/")
+        if not rel or os.path.isabs(rel) or ".." in parts or any(part in IGNORED_DIRS for part in parts[:-1]):
+            continue
+        if detect_language(rel) is None:
+            continue
+        full = os.path.join(root, rel)
+        if is_blocked_sensitive_path(full):
+            continue
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > MAX_INDEX_FILE_BYTES:
+            continue
+        results.append((rel, full, st.st_mtime_ns, st.st_size))
+    results.sort(key=lambda item: item[0])
+    return results
+
+
 def _iter_source_files(root: str) -> Iterator[tuple[str, str, int, int]]:
-    """Fast os.scandir recursive walker avoiding extra os.stat() syscalls."""
+    """Gitignore-aware file walker (git ls-files fast path) with os.scandir fallback."""
+    git_files = _iter_git_source_files(root)
+    if git_files is not None:
+        yield from git_files
+        return
+
     stack: list[tuple[str, str]] = [(root, "")]
     while stack:
         cur_dir, rel_prefix = stack.pop()
