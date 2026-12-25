@@ -148,8 +148,13 @@ class CommandRunner:
         on_progress: Optional[ProgressFn] = None,
         progress_label: str = "Running command",
         serialize_dir: bool = False,
+        sandbox_project_dir: Optional[str] = None,
+        sandbox_allow_network: bool = False,
+        sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        if self._should_use_agent():
+        # When Seatbelt sandboxing is explicitly requested, execute locally so sandbox-exec confines the process.
+        use_sandbox = bool(sandbox_project_dir)
+        if not use_sandbox and self._should_use_agent():
             from .agent import call_agent_run
 
             stop_hb = threading.Event()
@@ -207,6 +212,9 @@ class CommandRunner:
                     req_id=req_id,
                     on_progress=on_progress,
                     progress_label=progress_label,
+                    sandbox_project_dir=sandbox_project_dir,
+                    sandbox_allow_network=sandbox_allow_network,
+                    sandbox_extra_write_paths=sandbox_extra_write_paths,
                 )
         return self._run_impl(
             cmd,
@@ -217,6 +225,9 @@ class CommandRunner:
             req_id=req_id,
             on_progress=on_progress,
             progress_label=progress_label,
+            sandbox_project_dir=sandbox_project_dir,
+            sandbox_allow_network=sandbox_allow_network,
+            sandbox_extra_write_paths=sandbox_extra_write_paths,
         )
 
     def _run_impl(
@@ -230,6 +241,9 @@ class CommandRunner:
         req_id: Optional[str | int],
         on_progress: Optional[ProgressFn],
         progress_label: str,
+        sandbox_project_dir: Optional[str] = None,
+        sandbox_allow_network: bool = False,
+        sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         timeout_sec = max(5, min(int(timeout_sec), self.config.max_timeout_sec))
         env = os.environ.copy()
@@ -239,10 +253,23 @@ class CommandRunner:
         if extra_env:
             env.update(extra_env)
 
+        exec_cmd = cmd
+        is_sandboxed = False
+        if sandbox_project_dir:
+            from .sandbox import wrap_command_with_seatbelt
+
+            exec_cmd, is_sandboxed = wrap_command_with_seatbelt(
+                cmd,
+                project_dir=sandbox_project_dir,
+                enabled=True,
+                allow_network=sandbox_allow_network,
+                extra_write_paths=sandbox_extra_write_paths,
+            )
+
         started = time.monotonic()
         try:
             proc = subprocess.Popen(
-                cmd,
+                exec_cmd,
                 cwd=cwd,
                 env=env,
                 shell=False,
@@ -357,6 +384,8 @@ class CommandRunner:
             "cancelled": was_cancelled,
             "backend": "local" if self.allow_agent_delegate else "launch_agent",
         })
+        if is_sandboxed:
+            result["sandboxed"] = True
         return result
 
 

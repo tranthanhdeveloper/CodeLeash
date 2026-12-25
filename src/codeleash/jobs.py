@@ -80,6 +80,7 @@ class BackgroundJob:
     log_path: Path
     proc: subprocess.Popen[str] | None = None
     execution_backend: str = "local"  # "local" | "launch_agent"
+    sandboxed: bool = False
     conversation_id: str = ""
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -119,6 +120,7 @@ class BackgroundJob:
                 "timeout_sec": self.timeout_sec,
                 "log_path": str(self.log_path),
                 "execution_backend": self.execution_backend,
+                "sandboxed": self.sandboxed,
                 "conversation_id": self.conversation_id or None,
                 "pid": self.proc.pid if self.proc is not None else None,
                 "started_at": self.started_at,
@@ -145,6 +147,7 @@ class BackgroundJob:
             "name": self.name,
             "status": st,
             "execution_backend": backend,
+            "sandboxed": self.sandboxed,
             "pid": self.proc.pid if self.proc is not None else None,
             "exit_code": rc,
             "duration_sec": self.duration_sec(),
@@ -244,9 +247,13 @@ class JobManager:
         cwd: str,
         timeout_sec: int = 900,
         use_xcode_env: bool = False,
+        extra_env: dict[str, str] | None = None,
         initial_wait_sec: int = 5,
         tail_lines: int = 60,
         conversation_id: str = "",
+        sandbox_project_dir: str | None = None,
+        sandbox_allow_network: bool = False,
+        sandbox_extra_write_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         eff_timeout = max(10, min(int(timeout_sec), MAX_JOB_TIMEOUT_SEC))
         eff_wait = max(0, min(int(initial_wait_sec), MAX_INITIAL_WAIT_SEC))
@@ -257,7 +264,7 @@ class JobManager:
             except Exception:
                 pass
 
-        if self._should_use_agent(cmd):
+        if not sandbox_project_dir and self._should_use_agent(cmd):
             from .agent import call_agent_job_start
 
             agent_res = call_agent_job_start(
@@ -325,9 +332,24 @@ class JobManager:
         env["PATH"] = build_macos_path(self.config.extra_paths)
         if use_xcode_env and self.config.developer_dir:
             env["DEVELOPER_DIR"] = self.config.developer_dir
+        if extra_env:
+            env.update(extra_env)
+
+        exec_cmd = cmd
+        is_sandboxed = False
+        if sandbox_project_dir:
+            from .sandbox import wrap_command_with_seatbelt
+
+            exec_cmd, is_sandboxed = wrap_command_with_seatbelt(
+                cmd,
+                project_dir=sandbox_project_dir,
+                enabled=True,
+                allow_network=sandbox_allow_network,
+                extra_write_paths=sandbox_extra_write_paths,
+            )
 
         proc = subprocess.Popen(
-            cmd,
+            exec_cmd,
             cwd=cwd,
             env=env,
             shell=False,
@@ -347,6 +369,7 @@ class JobManager:
             log_path=log_path,
             proc=proc,
             execution_backend=self.default_backend,
+            sandboxed=is_sandboxed,
             conversation_id=clean_cid,
         )
         with self._lock:

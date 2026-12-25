@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -15,12 +16,20 @@ def _run_stage(stage: dict[str, Any], default_cwd: str) -> dict[str, Any]:
     cmd = list(stage.get("cmd") or [])
     cwd = str(stage.get("cwd") or default_cwd)
     timeout_sec = int(stage.get("timeout_sec") or 600)
+    extra_env = stage.get("env") if isinstance(stage.get("env"), dict) else None
+    env = None
+    if extra_env:
+        env = os.environ.copy()
+        for k, v in extra_env.items():
+            if isinstance(k, str) and isinstance(v, str):
+                env[k] = v
     started = time.monotonic()
     print(f"\n=== [PIPELINE STAGE: {name}] {' '.join(cmd)} ===", flush=True)
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            env=env,
             shell=False,
             timeout=timeout_sec,
             check=False,

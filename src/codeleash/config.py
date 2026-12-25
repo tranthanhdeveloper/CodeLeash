@@ -32,6 +32,7 @@ MAX_READ_FILE_BYTES = 5 * 1024 * 1024  # 5 MB guard against reading huge logs/du
 MAX_CONCURRENT_SERVICES = 5
 LIFECYCLE_GATE_MODES = frozenset({"off", "tiered", "strict"})
 SUBAGENT_REVIEW_GATE_MODES = frozenset({"off", "on"})
+SANDBOX_MODES = frozenset({"off", "on"})
 
 IGNORED_DIRS = frozenset({
     ".git",
@@ -96,6 +97,8 @@ class ServerConfig:
     lifecycle_gate_overrides: dict[str, str] = field(default_factory=dict)
     subagent_review_gate: str = "off"  # "off" | "on" (load_config defaults to "on" for all repos)
     subagent_review_gate_overrides: dict[str, str] = field(default_factory=dict)
+    sandbox_mode: str = "off"  # "off" | "on" (macOS Seatbelt sandbox for local build/test commands)
+    sandbox_mode_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
     def agent_url(self) -> str:
@@ -120,6 +123,16 @@ class ServerConfig:
                 return override.lower()
         mode = str(self.subagent_review_gate or "off").strip().lower()
         return mode if mode in SUBAGENT_REVIEW_GATE_MODES else "off"
+
+    def sandbox_mode_for(self, project_dir: str | None = None) -> str:
+        """Resolve effective macOS Seatbelt sandbox mode for a project_dir (per-repo override > global)."""
+        if project_dir and self.sandbox_mode_overrides:
+            norm = os.path.realpath(os.path.expanduser(project_dir))
+            override = self.sandbox_mode_overrides.get(norm) or self.sandbox_mode_overrides.get(project_dir)
+            if isinstance(override, str) and override.lower() in SANDBOX_MODES:
+                return override.lower()
+        mode = str(self.sandbox_mode or "off").strip().lower()
+        return mode if mode in SANDBOX_MODES else "off"
 
 
 def redact_secrets(text: str) -> str:
@@ -355,6 +368,23 @@ def load_config(
             if v_norm in SUBAGENT_REVIEW_GATE_MODES and raw_k.strip():
                 subagent_review_gate_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
 
+    sandbox_mode = str(
+        os.environ.get("CODELEASH_SANDBOX_MODE")
+        or file_data.get("sandbox_mode", "off")
+    ).strip().lower()
+    if sandbox_mode not in SANDBOX_MODES:
+        sandbox_mode = "off"
+
+    raw_sb_overrides = file_data.get("sandbox_mode_overrides")
+    sandbox_mode_overrides: dict[str, str] = {}
+    if isinstance(raw_sb_overrides, dict):
+        for raw_k, raw_v in raw_sb_overrides.items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+                continue
+            v_norm = raw_v.strip().lower()
+            if v_norm in SANDBOX_MODES and raw_k.strip():
+                sandbox_mode_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
+
     return ServerConfig(
         allowed_roots=unique_roots,
         developer_dir=detect_developer_dir(file_data.get("developer_dir")),
@@ -376,6 +406,8 @@ def load_config(
         lifecycle_gate_overrides=lifecycle_gate_overrides,
         subagent_review_gate=subagent_review_gate,
         subagent_review_gate_overrides=subagent_review_gate_overrides,
+        sandbox_mode=sandbox_mode,
+        sandbox_mode_overrides=sandbox_mode_overrides,
     )
 
 

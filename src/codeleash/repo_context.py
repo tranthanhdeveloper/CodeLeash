@@ -27,6 +27,24 @@ DEFAULT_MAX_DIGEST_CHARS = 3200
 MAX_RULE_CHARS = 1800
 MAX_RUNBOOK_CHARS = 12000
 
+AUTONOMY_POLICY: dict[str, Any] = {
+    "mode": "autonomous",
+    "auto_execute_without_asking": [
+        "local builds (cargo/swift/npm/docker build)",
+        "declared repo scripts, fixture generators, and pipelines (job_start/verify_pipeline with subdir & pythonpath)",
+        "tests, lint, typecheck, and compliance fixes",
+        "independent subagent code review (subagent_review_prepare -> subagent -> subagent_review_record)",
+        "git_commit on working branch, git_push on feature branches, and github_pr_create",
+    ],
+    "pause_only_on": [
+        "production deploy or irreversible infra change",
+        "merging into main/master or force-push",
+        "destructive deletion of user data/volumes",
+        "missing credentials/secrets or external auth wall",
+        "genuine product/architecture ambiguity",
+    ],
+}
+
 VALID_MEMORY_CATEGORIES = frozenset({
     "deploy",
     "workflow",
@@ -770,6 +788,7 @@ def compile_repo_context(
     max_digest_chars: int = DEFAULT_MAX_DIGEST_CHARS,
     include_full: bool = False,
     subagent_review_gate: str | None = None,
+    sandbox_mode: str | None = None,
 ) -> dict[str, Any]:
     """Compile a concise, token-budgeted, hierarchical Per-Repo Context Digest (Lớp 1-4)."""
     norm_dir = _norm_project_dir(project_dir)
@@ -883,6 +902,8 @@ def compile_repo_context(
     }
     if subagent_review_gate is not None:
         guards_summary["subagent_review_gate"] = subagent_review_gate
+    if sandbox_mode is not None:
+        guards_summary["sandbox_mode"] = sandbox_mode
 
     digest_text = "\n\n".join(digest_sections)
     hash_input = json.dumps(
@@ -913,6 +934,7 @@ def compile_repo_context(
         "memories_count": len(memories),
         "runbook_index": runbook_index,
         "operational_guards": guards_summary,
+        "autonomy_policy": AUTONOMY_POLICY,
     }
 
 
@@ -1296,6 +1318,7 @@ def wrap_registry_with_repo_context(registry: Registry) -> None:
                             store=store,
                             session_key=session_key,
                             subagent_review_gate=ctx.config.subagent_review_gate_for(resolved_dir),
+                            sandbox_mode=ctx.config.sandbox_mode_for(resolved_dir),
                         )
                         if compiled["has_context"] and (
                             tname in _ALWAYS_REFRESH_TOOLS
@@ -1309,6 +1332,7 @@ def wrap_registry_with_repo_context(registry: Registry) -> None:
                                 "digest": compiled["digest"],
                                 "runbooks": compiled["runbook_index"],
                                 "operational_guards": compiled["operational_guards"],
+                                "autonomy_policy": compiled["autonomy_policy"],
                             }
 
                     if target_paths or tname not in _BOOTSTRAP_SKIP_TOOLS:

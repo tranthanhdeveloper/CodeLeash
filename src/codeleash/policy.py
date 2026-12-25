@@ -62,6 +62,12 @@ def default_policy() -> dict[str, Any]:
         },
         "repo_checks": [],
         "pipelines": {},
+        "allowed_python_modules": [],
+        "sandbox": {
+            "enabled": False,
+            "allow_network": False,
+            "extra_write_paths": [],
+        },
         "operational_guards": {
             "blocked_commands": [],
             "protected_paths": [],
@@ -124,6 +130,12 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
         merged["repo_checks"] = _merge_rules_by_id(parent.get("repo_checks") or [], child["repo_checks"])
     if "pipelines" in child and isinstance(child["pipelines"], dict):
         merged["pipelines"] = {**(parent.get("pipelines") or {}), **child["pipelines"]}
+    if "allowed_python_modules" in child and isinstance(child["allowed_python_modules"], list):
+        merged["allowed_python_modules"] = list(
+            dict.fromkeys([*(parent.get("allowed_python_modules") or []), *child["allowed_python_modules"]])
+        )
+    if "sandbox" in child and isinstance(child["sandbox"], dict):
+        merged["sandbox"] = {**(parent.get("sandbox") or {}), **child["sandbox"]}
     if "operational_guards" in child and isinstance(child["operational_guards"], dict):
         parent_og = parent.get("operational_guards") or {}
         child_og = child["operational_guards"]
