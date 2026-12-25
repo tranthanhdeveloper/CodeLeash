@@ -1,4 +1,4 @@
-"""Hot-reload MCP tool: reload_server."""
+"""Hot-reload and self-diagnostics MCP tools: reload_server, server_diagnostics."""
 
 from __future__ import annotations
 
@@ -21,6 +21,23 @@ def _handle_reload_server(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         reload_config=reload_config,
         notify_client=notify_client,
     )
+
+
+def _handle_server_diagnostics(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from ..cli import build_diagnostics_report
+
+    raw_tail = args.get("tail_lines")
+    raw_audit = args.get("audit_limit")
+    tail_lines = max(1, min(int(25 if raw_tail is None else raw_tail), 100))
+    audit_limit = max(0, min(int(200 if raw_audit is None else raw_audit), 1000))
+    include_telemetry = bool(args.get("include_telemetry", True))
+    report, _ = build_diagnostics_report(
+        ctx.config,
+        tail_lines=tail_lines,
+        audit_limit=audit_limit,
+        include_telemetry=include_telemetry,
+    )
+    return report
 
 
 def register(registry: Registry) -> None:
@@ -54,4 +71,34 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_reload_server,
+    )
+    registry.register_tool(
+        name="server_diagnostics",
+        description=(
+            "Inspect CodeLeash runtime health directly via MCP: LaunchAgent connectivity/version, "
+            "redacted server.log and crash.log tails, audit.jsonl event/error hotspots, and optional "
+            "lifecycle gate telemetry summary."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 25,
+                    "description": "Number of recent server.log/crash.log lines to return (1-100).",
+                },
+                "audit_limit": {
+                    "type": "integer",
+                    "default": 200,
+                    "description": "Number of recent audit.jsonl entries to summarize (0-1000).",
+                },
+                "include_telemetry": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include aggregated lifecycle gate telemetry summary.",
+                },
+            },
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_server_diagnostics,
     )

@@ -403,6 +403,11 @@ def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[s
             if run_gc
             else None
         )
+        active_workflows = store.close_for_conversation(
+            conversation_id=cid,
+            target_status=target_status,
+            dry_run=True,
+        )
         return {
             "ok": True,
             "dry_run": True,
@@ -411,6 +416,7 @@ def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[s
             "linked_worktree": linked_worktree or None,
             "active_services": active_services,
             "active_jobs": active_jobs,
+            "active_workflows": active_workflows,
             "worktree_preview": worktree_result,
             "gc_preview": gc_preview,
         }
@@ -460,6 +466,12 @@ def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[s
         else {"closed_cleanly": True},
     )
 
+    closed_workflows = store.close_for_conversation(
+        conversation_id=cid,
+        target_status=target_status,
+        dry_run=False,
+    )
+
     if target_status == "archived":
         _forget_session_conversation(ctx, conv_project_dir)
 
@@ -476,6 +488,7 @@ def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[s
     return {
         "ok": True,
         "conversation": updated.get("conversation"),
+        "closed_workflows": closed_workflows,
         "stopped_services": stopped_services,
         "cancelled_jobs": cancelled_jobs,
         "worktree_result": worktree_result,

@@ -8,7 +8,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from . import PLIST_LABEL, SERVER_NAME, __version__
 from .agent import call_agent_job_start, check_agent_health, serve_agent
@@ -19,6 +19,7 @@ from .config import (
     build_macos_path,
     get_or_create_agent_token,
     load_config,
+    redact_secrets,
 )
 from .jobs import JobManager
 from .prompts import register_all_prompts
@@ -333,18 +334,105 @@ def run_smoke_test(cfg: ServerConfig, cwd_hint: Optional[str] = None) -> int:
     return 0
 
 
-def _read_tail_lines(path: Path, limit: int) -> list[str]:
-    if not path.is_file():
+def _read_tail_lines(path: Path, limit: int, *, max_bytes: int = 262144) -> list[str]:
+    if not path.is_file() or limit <= 0 or max_bytes <= 0:
         return []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return lines[-limit:] if limit > 0 else []
+        size = path.stat().st_size
+        truncated = size > max_bytes
+        with path.open("rb") as fh:
+            if truncated:
+                fh.seek(-max_bytes, os.SEEK_END)
+            raw = fh.read()
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if truncated and lines:
+            lines = lines[1:]
+        return lines[-limit:]
     except OSError:
         return []
 
 
-def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
-    """Diagnose recent MCP disconnects by inspecting LaunchAgent health, server.log, and crash.log."""
+def _summarize_audit_log(audit_log_path: Path, *, limit: int = 200) -> dict[str, Any]:
+    """Read tail of audit.jsonl in O(1) memory and summarize events, errors, and blocks."""
+    capped = max(1, min(int(limit), 1000))
+    if not audit_log_path.is_file():
+        return {
+            "audit_log_exists": False,
+            "entries_scanned": 0,
+            "error_count": 0,
+            "blocked_count": 0,
+            "top_events": [],
+            "recent_errors": [],
+        }
+
+    raw_lines = _read_tail_lines(audit_log_path, capped, max_bytes=262144)
+    event_counts: dict[str, int] = {}
+    error_count = 0
+    blocked_count = 0
+    recent_errors: list[dict[str, Any]] = []
+    scanned = 0
+
+    for line in raw_lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        scanned += 1
+        raw_ev = str(entry.get("event") or entry.get("tool") or entry.get("cmd") or "unknown")
+        ev = redact_secrets(raw_ev)[:80]
+        event_counts[ev] = event_counts.get(ev, 0) + 1
+
+        is_blocked = bool(
+            entry.get("blocked")
+            or entry.get("lifecycle_gate_blocked")
+            or ev.lower().endswith("_blocked")
+        )
+        exit_code = entry.get("exit_code")
+        is_error = (
+            entry.get("ok") is False
+            or bool(entry.get("error"))
+            or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+        )
+        if is_blocked:
+            blocked_count += 1
+        if is_error:
+            error_count += 1
+        if is_error or is_blocked:
+            err_msg = redact_secrets(str(entry.get("error") or entry.get("reason") or ""))[:200]
+            recent_errors.append(
+                {
+                    "ts": entry.get("ts") or entry.get("timestamp"),
+                    "event": ev,
+                    "exit_code": exit_code,
+                    "blocked": is_blocked,
+                    "error": err_msg or None,
+                }
+            )
+
+    top_events = [
+        {"event": name, "count": cnt}
+        for name, cnt in sorted(event_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+    ]
+    return {
+        "audit_log_exists": True,
+        "entries_scanned": scanned,
+        "error_count": error_count,
+        "blocked_count": blocked_count,
+        "top_events": top_events,
+        "recent_errors": recent_errors[-10:],
+    }
+
+
+def build_diagnostics_report(
+    cfg: ServerConfig,
+    *,
+    tail_lines: int = 25,
+    audit_limit: int = 0,
+    include_telemetry: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Build structured diagnostics report for CLI --diagnose and MCP server_diagnostics."""
     state_dir = cfg.audit_log_path.parent
     server_log = state_dir / "server.log"
     crash_log = state_dir / "crash.log"
@@ -354,9 +442,10 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
     agent_version = str(agent_health.get("version") or "")
     version_mismatch = bool(agent_ok and agent_version and agent_version != __version__)
 
+    capped_tail = max(1, min(int(tail_lines), 100))
     server_all = _read_tail_lines(server_log, 400)
-    crash_tail = _read_tail_lines(crash_log, max(1, int(tail_lines)))
-    server_tail = server_all[-max(1, int(tail_lines)) :] if server_all else []
+    crash_tail = [redact_secrets(ln) for ln in _read_tail_lines(crash_log, capped_tail)]
+    server_tail = [redact_secrets(ln) for ln in (server_all[-capped_tail:] if server_all else [])]
 
     counts = {
         "starts": sum(1 for ln in server_all if " started |" in ln),
@@ -407,7 +496,7 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
         verdict = "No server.log or crash.log entries found yet."
         recommendation = "Ensure you ran ./scripts/install_mac.sh and opened a new MCP chat on v4.2.1+."
 
-    report = {
+    report: dict[str, Any] = {
         "ok": exit_code == 0,
         "cli_version": __version__,
         "likely_source": likely_source,
@@ -430,6 +519,29 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
             "crash_log_tail": crash_tail,
         },
     }
+
+    if audit_limit > 0:
+        report["audit_summary"] = _summarize_audit_log(cfg.audit_log_path, limit=audit_limit)
+
+    if include_telemetry:
+        try:
+            from .telemetry import compute_gate_telemetry_summary
+
+            report["telemetry_summary"] = compute_gate_telemetry_summary(state_dir, cfg)
+        except Exception as exc:
+            report["telemetry_summary"] = {"ok": False, "error": str(exc)}
+
+    return report, exit_code
+
+
+def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
+    """Diagnose recent MCP disconnects by inspecting LaunchAgent health, server.log, and crash.log."""
+    report, exit_code = build_diagnostics_report(
+        cfg,
+        tail_lines=tail_lines,
+        audit_limit=0,
+        include_telemetry=False,
+    )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return exit_code
 
