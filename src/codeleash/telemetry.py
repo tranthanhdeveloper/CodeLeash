@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import ServerConfig, open_sqlite_wal
+from .config import ServerConfig, canonical_repo_dir, open_sqlite_wal
 from .workflow import WorkflowStore, build_next_action
 
 _FIXUP_SUBJECT_RE = re.compile(r"^\s*(fix|hotfix|bugfix|revert)(\b|\(|:)", re.IGNORECASE)
@@ -680,15 +680,18 @@ def record_commit_event(
 
             if is_fixup and norm_files:
                 cutoff = now - _FIXUP_WINDOW_SEC
+                canonical_dir = canonical_repo_dir(norm_dir, cfg.allowed_roots)
                 prior_rows = conn.execute(
                     """
-                    SELECT conversation_id, commits_json FROM conversation_metrics
-                    WHERE project_dir = ? AND updated_at >= ?
+                    SELECT conversation_id, project_dir, commits_json FROM conversation_metrics
+                    WHERE updated_at >= ?
                     """,
-                    (norm_dir, cutoff),
+                    (cutoff,),
                 ).fetchall()
                 fix_set = set(norm_files)
                 for prow in prior_rows:
+                    if canonical_repo_dir(str(prow["project_dir"]), cfg.allowed_roots) != canonical_dir:
+                        continue
                     pcid = str(prow["conversation_id"])
                     if pcid == active_cid:
                         continue
@@ -839,7 +842,7 @@ def compute_gate_telemetry_summary(
     cutoff = time.time() - (max(1, int(window_days)) * 86400.0)
     repos_map: dict[str, list[dict[str, Any]]] = {}
     for root in cfg.allowed_roots:
-        repos_map[os.path.realpath(root)] = []
+        repos_map[canonical_repo_dir(root, cfg.allowed_roots)] = []
 
     with _connect(state_dir) as conn:
         rows = conn.execute(
@@ -848,7 +851,7 @@ def compute_gate_telemetry_summary(
         ).fetchall()
         for r in rows:
             d = dict(r)
-            pdir = os.path.realpath(str(d["project_dir"]))
+            pdir = canonical_repo_dir(str(d["project_dir"]), cfg.allowed_roots)
             repos_map.setdefault(pdir, []).append(d)
 
         per_repo: list[dict[str, Any]] = []

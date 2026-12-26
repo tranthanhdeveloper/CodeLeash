@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "codeleash" / "config.json"
 LEGACY_CONFIG_PATHS = (
@@ -110,35 +110,91 @@ class ServerConfig:
     def agent_url(self) -> str:
         return f"http://{self.agent_host}:{self.agent_port}"
 
+    def _resolve_override(self, overrides: dict[str, str], project_dir: str | None) -> str | None:
+        if not project_dir or not overrides:
+            return None
+        norm = os.path.realpath(os.path.expanduser(project_dir))
+        canonical = canonical_repo_dir(project_dir, self.allowed_roots)
+        for key in (norm, project_dir, canonical):
+            val = overrides.get(key)
+            if isinstance(val, str):
+                return val
+        return None
+
     def lifecycle_gate_for(self, project_dir: str | None = None) -> str:
         """Resolve effective lifecycle gate mode for a project_dir (per-repo override > global)."""
-        if project_dir and self.lifecycle_gate_overrides:
-            norm = os.path.realpath(os.path.expanduser(project_dir))
-            override = self.lifecycle_gate_overrides.get(norm) or self.lifecycle_gate_overrides.get(project_dir)
-            if isinstance(override, str) and override.lower() in LIFECYCLE_GATE_MODES:
-                return override.lower()
+        override = self._resolve_override(self.lifecycle_gate_overrides, project_dir)
+        if override is not None and override.lower() in LIFECYCLE_GATE_MODES:
+            return override.lower()
         mode = str(self.lifecycle_gate or "off").strip().lower()
         return mode if mode in LIFECYCLE_GATE_MODES else "off"
 
     def subagent_review_gate_for(self, project_dir: str | None = None) -> str:
         """Resolve effective subagent code review gate mode for a project_dir (per-repo override > global)."""
-        if project_dir and self.subagent_review_gate_overrides:
-            norm = os.path.realpath(os.path.expanduser(project_dir))
-            override = self.subagent_review_gate_overrides.get(norm) or self.subagent_review_gate_overrides.get(project_dir)
-            if isinstance(override, str) and override.lower() in SUBAGENT_REVIEW_GATE_MODES:
-                return override.lower()
+        override = self._resolve_override(self.subagent_review_gate_overrides, project_dir)
+        if override is not None and override.lower() in SUBAGENT_REVIEW_GATE_MODES:
+            return override.lower()
         mode = str(self.subagent_review_gate or "off").strip().lower()
         return mode if mode in SUBAGENT_REVIEW_GATE_MODES else "off"
 
     def sandbox_mode_for(self, project_dir: str | None = None) -> str:
         """Resolve effective macOS Seatbelt sandbox mode for a project_dir (per-repo override > global)."""
-        if project_dir and self.sandbox_mode_overrides:
-            norm = os.path.realpath(os.path.expanduser(project_dir))
-            override = self.sandbox_mode_overrides.get(norm) or self.sandbox_mode_overrides.get(project_dir)
-            if isinstance(override, str) and override.lower() in SANDBOX_MODES:
-                return override.lower()
+        override = self._resolve_override(self.sandbox_mode_overrides, project_dir)
+        if override is not None and override.lower() in SANDBOX_MODES:
+            return override.lower()
         mode = str(self.sandbox_mode or "off").strip().lower()
         return mode if mode in SANDBOX_MODES else "off"
+
+
+_WORKTREE_SUBDIR_RE = re.compile(
+    r"^(.+?)/(?:\.worktrees|\.(?:claude|cursor|git)/worktrees)/[^/]+(?:/.*)?$"
+)
+
+
+def canonical_repo_dir(
+    project_dir: str,
+    allowed_roots: Sequence[str] | None = None,
+) -> str:
+    """Resolve a project or worktree path (existing or deleted) back to its canonical main repo root."""
+    raw = str(project_dir or "").strip()
+    if not raw:
+        return ""
+    norm = os.path.realpath(os.path.expanduser(raw))
+
+    # 1) Strip managed/IDE worktree path segments (works even for already-deleted worktrees)
+    m = _WORKTREE_SUBDIR_RE.match(norm.replace("\\", "/"))
+    if m:
+        norm = os.path.realpath(m.group(1))
+    else:
+        # 2) For external linked git worktrees still on disk, follow the `.git` file gitdir pointer
+        git_pointer = os.path.join(norm, ".git")
+        if os.path.isfile(git_pointer):
+            try:
+                with open(git_pointer, "r", encoding="utf-8", errors="ignore") as fh:
+                    first = fh.readline().strip()
+                if first.lower().startswith("gitdir:"):
+                    gdir = first.split(":", 1)[1].strip()
+                    if not os.path.isabs(gdir):
+                        gdir = os.path.normpath(os.path.join(norm, gdir))
+                    gdir = os.path.realpath(gdir)
+                    gm = _WORKTREE_SUBDIR_RE.match(gdir.replace("\\", "/"))
+                    if gm:
+                        norm = os.path.realpath(gm.group(1))
+            except OSError:
+                pass
+
+    # 3) Longest-prefix match against approved roots so any nested worktree/subdir collapses cleanly
+    if allowed_roots:
+        norm_roots = sorted(
+            {os.path.realpath(os.path.expanduser(r)) for r in allowed_roots if r},
+            key=len,
+            reverse=True,
+        )
+        for root in norm_roots:
+            if norm == root or norm.startswith(root + os.sep):
+                return root
+
+    return norm
 
 
 def redact_secrets(text: str) -> str:

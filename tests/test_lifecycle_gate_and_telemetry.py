@@ -347,6 +347,96 @@ class TestLifecycleGateAndTelemetry(unittest.TestCase):
         )
         self.assertEqual(d_tests["recommendation"], "STRENGTHEN_TESTS")
 
+    def test_worktree_telemetry_rolls_up_into_canonical_repo(self) -> None:
+        import os
+        from codeleash.config import canonical_repo_dir
+
+        wt_managed = self.repo / ".worktrees" / "fix-ssi-ws-keepalive"
+        wt_claude = self.repo / ".claude" / "worktrees" / "chart-engine"
+        wt_claude.mkdir(parents=True, exist_ok=True)
+        # wt_managed intentionally does not exist on disk (simulates already-deleted worktree)
+
+        self.assertEqual(
+            canonical_repo_dir(str(wt_managed), self.cfg.allowed_roots),
+            os.path.realpath(str(self.repo)),
+        )
+        self.assertEqual(
+            canonical_repo_dir(str(wt_claude), self.cfg.allowed_roots),
+            os.path.realpath(str(self.repo)),
+        )
+
+        # Per-repo overrides apply to worktrees under the repo
+        self.cfg.lifecycle_gate_overrides = {os.path.realpath(str(self.repo)): "strict"}
+        self.cfg.subagent_review_gate_overrides = {os.path.realpath(str(self.repo)): "on"}
+        self.cfg.sandbox_mode_overrides = {os.path.realpath(str(self.repo)): "on"}
+        self.assertEqual(self.cfg.lifecycle_gate_for(str(wt_managed)), "strict")
+        self.assertEqual(self.cfg.subagent_review_gate_for(str(wt_claude)), "on")
+        self.assertEqual(self.cfg.sandbox_mode_for(str(wt_claude)), "on")
+        self.cfg.lifecycle_gate_overrides = {}
+
+        store = WorkflowStore(state_dir=self.state_dir)
+        # Conv 1 in deleted managed worktree: 1 patch + 1 feature commit
+        c1 = store.upsert_conversation(
+            conversation_id="conv_wt_managed",
+            project_dir=str(wt_managed),
+            title="Worktree feature",
+            status="active",
+            git_branch="fix/ws-keepalive",
+        )["conversation"]["conversation_id"]
+        record_patch_event(self.state_dir, self.cfg, str(wt_managed), ["a.py"], explicit_cid=c1)
+        record_commit_event(
+            self.state_dir,
+            self.cfg,
+            str(wt_managed),
+            sha="1111111",
+            subject="feat: ws keepalive",
+            files=["a.py"],
+            git_branch="fix/ws-keepalive",
+            explicit_cid=c1,
+        )
+
+        # Conv 2 in .claude/worktrees: 2 patches
+        c2 = store.upsert_conversation(
+            conversation_id="conv_wt_claude",
+            project_dir=str(wt_claude),
+            title="Chart engine worktree",
+            status="active",
+            git_branch="feat/chart-engine",
+        )["conversation"]["conversation_id"]
+        record_patch_event(self.state_dir, self.cfg, str(wt_claude), ["b.py"], explicit_cid=c2)
+        record_patch_event(self.state_dir, self.cfg, str(wt_claude), ["b.py"], explicit_cid=c2)
+
+        # Conv 3 in main repo: 72h follow-up fixup commit touching a.py from Conv 1's worktree
+        c3 = store.upsert_conversation(
+            conversation_id="conv_main_hotfix",
+            project_dir=str(self.repo),
+            title="Main repo hotfix",
+            status="active",
+            git_branch="main",
+        )["conversation"]["conversation_id"]
+        record_commit_event(
+            self.state_dir,
+            self.cfg,
+            str(self.repo),
+            sha="2222222",
+            subject="fix: ws keepalive reconnect",
+            files=["a.py"],
+            git_branch="main",
+            explicit_cid=c3,
+        )
+
+        summary = compute_gate_telemetry_summary(self.state_dir, self.cfg)
+        # All 3 conversations (2 worktrees + main) must collapse into 1 canonical repo row
+        self.assertEqual(len(summary["repos"]), 1)
+        repo_row = summary["repos"][0]
+        self.assertEqual(repo_row["name"], self.repo.name)
+        self.assertEqual(repo_row["project_dir"], os.path.realpath(str(self.repo)))
+        self.assertEqual(repo_row["conversations_count"], 3)
+        self.assertEqual(repo_row["total_patches"], 3)
+        self.assertEqual(repo_row["commits_count"], 2)
+        # Cross-worktree 72h fixup (1 fixup across 2 commits -> 0.5)
+        self.assertAlmostEqual(repo_row["post_commit_fixup_rate"], 0.5, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
