@@ -1067,10 +1067,20 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             ctx,
             fp=fp,
             gate_store=gate_store,
+            action="git_push",
         )
     if not dry_run and not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
-        next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
+        missing_pipes = gate_status.get("missing_pipelines") or []
+        if missing_pipes:
+            next_tool = "verify_pipeline"
+            next_args: dict[str, Any] | None = {"project_dir": project_dir, "pipeline": missing_pipes[0]}
+        elif "check_compliance" in missing:
+            next_tool = "check_compliance"
+            next_args = {"project_dir": project_dir}
+        else:
+            next_tool = "run_verify"
+            next_args = None
         blocked_res: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
@@ -1084,8 +1094,8 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             "next_action": build_next_action(
                 action="call_tool",
                 tool=next_tool,
-                args={"project_dir": project_dir} if next_tool == "check_compliance" else None,
-                recommended_tools=["check_compliance", "run_verify", "job_start"],
+                args=next_args,
+                recommended_tools=["verify_pipeline", "check_compliance", "run_verify", "job_start"],
                 ask_user=False,
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_push.",
             ),
@@ -1182,6 +1192,8 @@ def _handle_git_checkout(args: dict[str, Any], ctx: ToolContext) -> dict[str, An
 
     cmd = ["git", "checkout"]
     if create:
+        if start_point:
+            cmd.append("--no-track")
         cmd.extend(["-b", branch])
         if start_point:
             cmd.append(start_point)
@@ -1386,10 +1398,20 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             fp=fp,
             gate_store=gate_store,
             files=rel_files,
+            action="git_commit",
         )
     if not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
-        next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
+        missing_pipes = gate_status.get("missing_pipelines") or []
+        if missing_pipes:
+            next_tool = "verify_pipeline"
+            next_args_c: dict[str, Any] | None = {"project_dir": project_dir, "pipeline": missing_pipes[0]}
+        elif "check_compliance" in missing:
+            next_tool = "check_compliance"
+            next_args_c = {"project_dir": project_dir}
+        else:
+            next_tool = "run_verify"
+            next_args_c = None
         blocked_commit: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
@@ -1403,8 +1425,8 @@ def _handle_git_commit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
             "next_action": build_next_action(
                 action="call_tool",
                 tool=next_tool,
-                args={"project_dir": project_dir} if next_tool == "check_compliance" else None,
-                recommended_tools=["check_compliance", "run_verify", "job_start"],
+                args=next_args_c,
+                recommended_tools=["verify_pipeline", "check_compliance", "run_verify", "job_start"],
                 ask_user=False,
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry git_commit.",
             ),

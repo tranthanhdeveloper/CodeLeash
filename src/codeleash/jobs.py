@@ -216,18 +216,39 @@ class JobManager:
         except (OSError, json.JSONDecodeError):
             return None
 
-    def _should_use_agent(self, cmd: list[str], *, force_sandbox: bool = False) -> bool:
+    def _should_use_agent(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        force_sandbox: bool = False,
+    ) -> bool:
         if not self.allow_agent_delegate or not cmd or self.config.agent_mode == "off":
             return False
         exe = os.path.basename(cmd[0])
-        if not force_sandbox and exe not in _AQUA_DELEGATE_BINARIES:
+        from .agent import AGENT_ALLOWED_BINARIES, check_agent_health
+
+        if not force_sandbox and exe not in AGENT_ALLOWED_BINARIES:
             return False
         if self.config.agent_mode == "always":
             return True
-        from .agent import check_agent_health
-
         health = check_agent_health(self.config, timeout_sec=0.5)
-        return bool(health.get("reachable") and health.get("ok"))
+        if not (health.get("reachable") and health.get("ok")):
+            return False
+        # Ensure the LaunchAgent's approved roots cover cwd before delegating (prevents 403 on temp/unlisted paths)
+        if cwd:
+            agent_roots = health.get("allowed_roots")
+            if isinstance(agent_roots, list) and agent_roots:
+                real_cwd = os.path.realpath(cwd)
+                covered = any(
+                    real_cwd == os.path.realpath(str(r))
+                    or real_cwd.startswith(os.path.realpath(str(r)) + os.sep)
+                    for r in agent_roots
+                    if r
+                )
+                if not covered:
+                    return False
+        return True
 
     def _agent_reachable(self) -> bool:
         if not self.allow_agent_delegate or self.config.agent_mode == "off":
@@ -264,7 +285,7 @@ class JobManager:
             except Exception:
                 pass
 
-        if self._should_use_agent(cmd, force_sandbox=bool(sandbox_project_dir)):
+        if self._should_use_agent(cmd, cwd=cwd, force_sandbox=bool(sandbox_project_dir)):
             from .agent import call_agent_job_start
 
             job_payload: dict[str, Any] = {
@@ -551,12 +572,17 @@ class JobManager:
         backend = str(meta.get("execution_backend") or "local")
 
         if st == "running" and backend == "local" and not _is_pid_alive(pid):
-            st = "done"
+            st = "cancelled"
             if rc is None:
-                rc = 0
+                rc = -1
             meta["status"] = st
             meta["exit_code"] = rc
             meta["finished_at"] = meta.get("finished_at") or time.time()
+            if not meta.get("hint"):
+                meta["hint"] = (
+                    "Local job process exited before recording a final exit code (likely MCP server restart). "
+                    "Ensure the persistent CodeLeash LaunchAgent is running so long jobs survive MCP restarts."
+                )
             self._write_meta_dict(meta)
 
         started = float(meta.get("started_at") or time.time())

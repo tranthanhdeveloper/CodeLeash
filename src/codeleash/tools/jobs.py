@@ -247,13 +247,29 @@ def _attach_job_postprocessing(
     if status == "done" and res.get("exit_code") == 0 and cwd:
         fp = compute_workspace_fingerprint(cwd, ctx.runner)
         gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+        job_name = str(res.get("name") or "job")
         gate_store.record(
             project_dir=cwd,
             kind="verify",
             fingerprint=fp["fingerprint"],
             passed=True,
-            detail=str(res.get("name") or "job"),
+            detail=job_name,
         )
+        # Stamp per-pipeline verification when a named verify_pipeline job passes
+        pipeline_name = ""
+        psummary = res.get("pipeline_summary")
+        if isinstance(psummary, dict) and isinstance(psummary.get("pipeline"), str):
+            pipeline_name = psummary["pipeline"].strip()
+        elif job_name.startswith("pipeline:"):
+            pipeline_name = job_name[len("pipeline:") :].strip()
+        if pipeline_name and pipeline_name != "adhoc":
+            gate_store.record(
+                project_dir=cwd,
+                kind=f"pipeline:{pipeline_name}",
+                fingerprint=fp["fingerprint"],
+                passed=True,
+                detail=f"verify_pipeline:{pipeline_name}",
+            )
         record_job_outcome(
             ctx.config.audit_log_path.parent,
             ctx.config,

@@ -405,10 +405,20 @@ def _handle_github_pr_create(args: dict[str, Any], ctx: ToolContext) -> dict[str
             ctx,
             fp=fp,
             gate_store=gate_store,
+            action="github_pr_create",
         )
     if not skip_quality_gate and not gate_status["ready_to_push"]:
         missing = gate_status["missing_checks"]
-        next_tool = "check_compliance" if "check_compliance" in missing else "run_verify"
+        missing_pipes = gate_status.get("missing_pipelines") or []
+        if missing_pipes:
+            next_tool = "verify_pipeline"
+            next_args_pr: dict[str, Any] | None = {"project_dir": project_dir, "pipeline": missing_pipes[0]}
+        elif "check_compliance" in missing:
+            next_tool = "check_compliance"
+            next_args_pr = {"project_dir": project_dir}
+        else:
+            next_tool = "run_verify"
+            next_args_pr = None
         blocked_res: dict[str, Any] = {
             "ok": False,
             "quality_gate_blocked": True,
@@ -422,8 +432,8 @@ def _handle_github_pr_create(args: dict[str, Any], ctx: ToolContext) -> dict[str
             "next_action": build_next_action(
                 action="call_tool",
                 tool=next_tool,
-                args={"project_dir": project_dir} if next_tool == "check_compliance" else None,
-                recommended_tools=["check_compliance", "run_verify", "job_start"],
+                args=next_args_pr,
+                recommended_tools=["verify_pipeline", "check_compliance", "run_verify", "job_start"],
                 ask_user=False,
                 reason=f"Run missing verification ({', '.join(missing)}) on the current tree, then retry github_pr_create.",
             ),
@@ -568,6 +578,51 @@ def _handle_github_pr_merge(args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 "Wait for checks to pass or pass require_green_ci=false to override."
             ),
         }
+
+    # Path-scoped required_pipelines guard when merging from the PR's head branch checkout
+    skip_quality_gate = bool(args.get("skip_quality_gate", False))
+    pr_head = str(pr.get("headRefName") or "").strip()
+    if not dry_run and not skip_quality_gate and pr_head:
+        cur_br_res = ctx.runner.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=project_dir,
+            timeout_sec=10,
+            req_id=ctx.req_id,
+        )
+        cur_br = (cur_br_res.get("stdout") or "").strip() if cur_br_res.get("ok") else ""
+        if cur_br == pr_head:
+            from .compliance import ensure_quality_gate_for_write
+
+            fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+            gate_store = QualityGateStore(state_dir=ctx.config.audit_log_path.parent)
+            gate_status, _ = ensure_quality_gate_for_write(
+                project_dir,
+                ctx,
+                fp=fp,
+                gate_store=gate_store,
+                action="github_pr_merge",
+            )
+            missing_pipes = gate_status.get("missing_pipelines") or []
+            if missing_pipes:
+                return {
+                    "ok": False,
+                    "quality_gate_blocked": True,
+                    "pr_number": pr_number,
+                    "project_dir": project_dir,
+                    "quality_gate": gate_status,
+                    "error": (
+                        f"Stateful Quality Gate blocked github_pr_merge for PR #{pr_number}: "
+                        f"missing required verify_pipeline stamp(s) {missing_pipes} for current tree ({fp['fingerprint']}). "
+                        "Run verify_pipeline first or pass skip_quality_gate=true to override."
+                    ),
+                    "next_action": build_next_action(
+                        action="call_tool",
+                        tool="verify_pipeline",
+                        args={"project_dir": project_dir, "pipeline": missing_pipes[0]},
+                        ask_user=False,
+                        reason=f"Run required verify_pipeline '{missing_pipes[0]}' before merging PR #{pr_number}.",
+                    ),
+                }
 
     if dry_run:
         return {

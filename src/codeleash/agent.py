@@ -52,6 +52,9 @@ AGENT_ALLOWED_BINARIES = frozenset({
     "cargo",
     "ruff",
     "rg",
+    "swiftlint",
+    "golangci-lint",
+    "ktlint",
 })
 
 # Binaries permitted to run with cwd == $HOME (for system probes like simctl list / docker ps)

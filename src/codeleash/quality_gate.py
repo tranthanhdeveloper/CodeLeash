@@ -189,7 +189,13 @@ class QualityGateStore:
         finally:
             conn.close()
 
-    def check(self, project_dir: str, current_fingerprint: str) -> dict[str, Any]:
+    def check(
+        self,
+        project_dir: str,
+        current_fingerprint: str,
+        *,
+        required_pipelines: list[str] | None = None,
+    ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         conn = self._connect()
         try:
@@ -201,31 +207,45 @@ class QualityGateStore:
             conn.close()
 
         by_kind: dict[str, dict[str, Any]] = {}
+        verified_pipelines: list[str] = []
         for r in rows:
             matches = (r["fingerprint"] == current_fingerprint) and bool(r["passed"])
-            by_kind[r["kind"]] = {
+            kind = str(r["kind"])
+            by_kind[kind] = {
                 "passed": bool(r["passed"]),
                 "matches_current_tree": matches,
                 "stale": r["fingerprint"] != current_fingerprint,
                 "detail": r["detail"],
                 "updated_at": r["updated_at"],
             }
+            if matches and kind.startswith("pipeline:"):
+                pname = kind[len("pipeline:") :].strip()
+                if pname:
+                    verified_pipelines.append(pname)
 
         compliance_ok = bool(by_kind.get("compliance", {}).get("matches_current_tree"))
         verify_ok = bool(by_kind.get("verify", {}).get("matches_current_tree"))
         subagent_review_ok = bool(by_kind.get("subagent_review", {}).get("matches_current_tree"))
+        req_pipes = [str(p).strip() for p in (required_pipelines or []) if str(p).strip()]
+        verified_set = set(verified_pipelines)
+        missing_pipelines = [p for p in req_pipes if p not in verified_set]
         missing: list[str] = []
         if not compliance_ok:
             missing.append("check_compliance")
         if not verify_ok:
             missing.append("run_verify_or_job")
+        for mp in missing_pipelines:
+            missing.append(f"verify_pipeline:{mp}")
 
         return {
-            "ready_to_push": compliance_ok and verify_ok,
+            "ready_to_push": compliance_ok and verify_ok and not missing_pipelines,
             "fingerprint": current_fingerprint,
             "compliance_verified": compliance_ok,
             "tests_verified": verify_ok,
             "subagent_review_verified": subagent_review_ok,
+            "required_pipelines": req_pipes,
+            "verified_pipelines": sorted(verified_set),
+            "missing_pipelines": missing_pipelines,
             "missing_checks": missing,
             "stamps": by_kind,
         }

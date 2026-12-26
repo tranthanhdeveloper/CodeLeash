@@ -318,6 +318,8 @@ def _handle_git_worktree_create(args: dict[str, Any], ctx: ToolContext) -> dict[
 
     cmd = ["git", "worktree", "add"]
     if create_branch:
+        if start_point:
+            cmd.append("--no-track")
         cmd.extend(["-b", branch, target_path])
         if start_point:
             cmd.append(start_point)

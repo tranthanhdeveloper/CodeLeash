@@ -18,6 +18,7 @@ from ..policy import (
     generate_starter_policy,
     get_scoped_rules_for_file,
     load_policy,
+    resolve_required_pipelines,
 )
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
@@ -83,6 +84,77 @@ def _discover_head_commit_files(project_dir: str, ctx: ToolContext) -> list[str]
     return files
 
 
+def _collect_branch_changed_files(
+    project_dir: str,
+    ctx: ToolContext,
+    *,
+    explicit_files: list[str] | None = None,
+) -> list[str]:
+    """Collect normalized relative paths changed on the current branch (vs base) plus working tree."""
+    collected: set[str] = set()
+    for f in explicit_files or []:
+        rel = str(f).replace("\\", "/").lstrip("./").strip()
+        if rel:
+            collected.add(rel)
+
+    # 1) Working tree (staged, unstaged, untracked)
+    st = ctx.runner.run(
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-uall"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if st.get("ok"):
+        for line in (st.get("stdout") or "").splitlines():
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            rel = path_part.strip('"').replace("\\", "/").lstrip("./")
+            if rel:
+                collected.add(rel)
+
+    # 2) Branch commits since merge-base with default base ref (covers clean committed trees before push/PR)
+    head_res = ctx.runner.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    cur_branch = (head_res.get("stdout") or "").strip() if head_res.get("ok") else ""
+    if cur_branch and cur_branch != "HEAD":
+        base_candidates = ("origin/main", "origin/master", "main", "master")
+        for base_ref in base_candidates:
+            if base_ref == cur_branch:
+                continue
+            mb = ctx.runner.run(
+                ["git", "merge-base", base_ref, "HEAD"],
+                cwd=project_dir,
+                timeout_sec=10,
+                req_id=ctx.req_id,
+            )
+            if not mb.get("ok"):
+                continue
+            merge_base = (mb.get("stdout") or "").strip()
+            if not merge_base:
+                continue
+            diff_res = ctx.runner.run(
+                ["git", "diff", "--name-only", f"{merge_base}...HEAD"],
+                cwd=project_dir,
+                timeout_sec=15,
+                req_id=ctx.req_id,
+            )
+            if diff_res.get("ok"):
+                for line in (diff_res.get("stdout") or "").splitlines():
+                    rel = line.strip().strip('"').replace("\\", "/").lstrip("./")
+                    if rel:
+                        collected.add(rel)
+            break
+
+    return sorted(collected)
+
+
 def ensure_quality_gate_for_write(
     project_dir: str,
     ctx: ToolContext,
@@ -90,15 +162,30 @@ def ensure_quality_gate_for_write(
     fp: dict[str, Any],
     gate_store: QualityGateStore,
     files: list[str] | None = None,
+    action: str = "git_push",
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Fail-closed Quality Gate check with automatic scoped compliance when tests are already verified.
+    """Fail-closed Quality Gate check with path-scoped required_pipelines & automatic scoped compliance.
 
-    - Never skips or fabricates test verification: if `tests_verified` is False, returns immediately so caller blocks.
+    - Never skips or fabricates test verification or required_pipelines: if `tests_verified` is False
+      or any path-scoped required `verify_pipeline` stamp is missing, remains fail-closed.
     - If `tests_verified` is True and ONLY `compliance` is missing/stale, runs full `check_compliance`
       (including duplicate check & repo rules) on the target files. If 0 errors, refreshes the stamp;
       if >= 1 error, remains fail-closed and returns the compliance result so the caller blocks with exact errors.
     """
-    gate_status = gate_store.check(project_dir, fp["fingerprint"])
+    req_pipelines: list[str] = []
+    try:
+        pol = load_policy(project_dir)
+        if pol.get("required_pipelines"):
+            changed = _collect_branch_changed_files(project_dir, ctx, explicit_files=files)
+            req_pipelines = resolve_required_pipelines(pol, changed, action=action)
+    except Exception:
+        req_pipelines = []
+
+    gate_status = gate_store.check(
+        project_dir,
+        fp["fingerprint"],
+        required_pipelines=req_pipelines,
+    )
     if gate_status["ready_to_push"] or not gate_status["tests_verified"]:
         return gate_status, None
     if gate_status["compliance_verified"]:
@@ -117,7 +204,11 @@ def ensure_quality_gate_for_write(
             comp_args["files"] = existing_files
 
     comp_res = _handle_check_compliance(comp_args, ctx)
-    updated_gate = gate_store.check(project_dir, fp["fingerprint"])
+    updated_gate = gate_store.check(
+        project_dir,
+        fp["fingerprint"],
+        required_pipelines=req_pipelines,
+    )
     return updated_gate, comp_res
 
 

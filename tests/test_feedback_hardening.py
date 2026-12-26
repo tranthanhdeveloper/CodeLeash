@@ -294,6 +294,199 @@ class TestAutoComplianceFailClosedGate(unittest.TestCase):
         self.assertGreaterEqual(len(res["compliance_errors"]), 1)
         self.assertEqual(res["compliance_errors"][0]["rule_id"], "no-eval")
 
+    def test_job_manager_delegates_all_allowed_binaries_to_launch_agent_when_root_covered(self) -> None:
+        from unittest import mock
+        from codeleash.jobs import JobManager
+
+        auto_cfg = ServerConfig(
+            allowed_roots=[str(self.repo)],
+            audit_log_path=self.state_dir / "audit.jsonl",
+            agent_mode="auto",
+        )
+        jm = JobManager(auto_cfg)
+        health_ok = {
+            "reachable": True,
+            "ok": True,
+            "allowed_roots": [str(self.repo)],
+        }
+        with mock.patch("codeleash.agent.check_agent_health", return_value=health_ok):
+            self.assertTrue(jm._should_use_agent(["npm", "run", "check"], cwd=str(self.repo)))
+            self.assertTrue(jm._should_use_agent(["python3", "pipeline_runner.py", "spec.json"], cwd=str(self.repo)))
+            self.assertTrue(jm._should_use_agent(["cargo", "test"], cwd=str(self.repo)))
+            # Unlisted cwd must fall back to local instead of hitting agent 403
+            self.assertFalse(jm._should_use_agent(["npm", "run", "check"], cwd=str(Path(self.tmp.name).resolve() / "other")))
+
+    def test_local_job_dead_pid_restored_fail_closed_not_rc_zero(self) -> None:
+        from codeleash.jobs import JobManager
+
+        jm = JobManager(self.cfg)
+        job_id = "job_1798290000_dead01"
+        meta_path = self.state_dir / "jobs" / f"{job_id}.json"
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "name": "npm run check",
+                    "cmd": ["npm", "run", "check"],
+                    "cwd": str(self.repo),
+                    "timeout_sec": 300,
+                    "log_path": str(self.state_dir / "jobs" / f"{job_id}.log"),
+                    "execution_backend": "local",
+                    "pid": 999999,
+                    "started_at": 1798290000.0,
+                    "finished_at": None,
+                    "status": "running",
+                    "exit_code": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        restored = jm.status(job_id, wait_sec=0)
+        self.assertFalse(restored["ok"])
+        self.assertEqual(restored["status"], "cancelled")
+        self.assertEqual(restored["exit_code"], -1)
+        self.assertTrue(restored.get("restored_from_disk"))
+
+    def test_required_pipelines_blocks_subset_verify_on_push_and_passes_after_pipeline(self) -> None:
+        from codeleash.jobs import JobManager
+        from codeleash.quality_gate import QualityGateStore, compute_workspace_fingerprint
+        from codeleash.tools import jobs as jobs_tools
+        from codeleash.tools.compliance import ensure_quality_gate_for_write
+
+        jobs_tools.register(self.registry)
+        self.ctx.jobs = JobManager(self.cfg)
+
+        # Attach a local bare remote so git_push reaches the Stateful Quality Gate
+        bare = Path(self.tmp.name).resolve() / "origin_req.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        self._git("remote", "add", "origin", str(bare))
+        self._git("push", "-u", "origin", "main")
+
+        # Configure repo with a named pipeline + path-scoped required_pipelines for web/**
+        (self.repo / ".mcp-policy.json").write_text(
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "pipelines": {
+                        "web_check": {
+                            "description": "Full web verification",
+                            "stages": [
+                                {
+                                    "name": "web-ok",
+                                    "binary": "python3",
+                                    "args": ["-m", "py_compile", "app.py"],
+                                }
+                            ],
+                        }
+                    },
+                    "required_pipelines": [
+                        {
+                            "id": "web-full",
+                            "globs": ["web/**"],
+                            "pipelines": ["web_check"],
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", ".mcp-policy.json"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "chore: add policy"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat/web-change"], cwd=self.repo, check=True, capture_output=True)
+
+        (self.repo / "web").mkdir(exist_ok=True)
+        (self.repo / "web" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+
+        # Subset verify + compliance allows local git_commit (enforce_on defaults to push/PR/merge)
+        fp_pre = compute_workspace_fingerprint(str(self.repo), self.ctx.runner)
+        gs = QualityGateStore(state_dir=self.state_dir)
+        gs.record(project_dir=str(self.repo), kind="verify", fingerprint=fp_pre["fingerprint"], passed=True, detail="subset")
+        gs.record(project_dir=str(self.repo), kind="compliance", fingerprint=fp_pre["fingerprint"], passed=True, detail="ok")
+
+        commit_res = self._invoke(
+            "git_commit",
+            {"project_dir": str(self.repo), "files": ["web/index.ts"], "subject": "feat(web): add index"},
+        )
+        self.assertTrue(commit_res["ok"], msg=str(commit_res))
+
+        # Now on clean committed branch: git_push must be BLOCKED because web_check pipeline wasn't run
+        push_blocked = self._invoke("git_push", {"project_dir": str(self.repo)})
+        self.assertFalse(push_blocked["ok"])
+        self.assertTrue(push_blocked["quality_gate_blocked"], msg=str(push_blocked))
+        self.assertEqual(push_blocked["quality_gate"]["missing_pipelines"], ["web_check"])
+        self.assertEqual(push_blocked["next_action"]["tool"], "verify_pipeline")
+        self.assertEqual(push_blocked["next_action"]["args"]["pipeline"], "web_check")
+
+        # Run the required verify_pipeline -> stamps pipeline:web_check -> gate now ready_to_push
+        pipe_res = self._invoke(
+            "verify_pipeline",
+            {"project_dir": str(self.repo), "pipeline": "web_check", "initial_wait_sec": 5},
+        )
+        self.assertTrue(pipe_res["ok"], msg=str(pipe_res))
+        self.assertEqual(pipe_res["status"], "done")
+
+        fp_post = compute_workspace_fingerprint(str(self.repo), self.ctx.runner)
+        gate_after, _ = ensure_quality_gate_for_write(
+            str(self.repo),
+            self.ctx,
+            fp=fp_post,
+            gate_store=gs,
+            action="git_push",
+        )
+        self.assertTrue(gate_after["ready_to_push"], msg=str(gate_after))
+        self.assertIn("web_check", gate_after["verified_pipelines"])
+        self.assertEqual(gate_after["missing_pipelines"], [])
+
+    def test_worktree_create_and_checkout_from_origin_main_do_not_track_protected_upstream(self) -> None:
+        from codeleash.tools import worktree as worktree_tools
+
+        worktree_tools.register(self.registry)
+
+        # Set up a local bare remote 'origin' and push main
+        bare = Path(self.tmp.name).resolve() / "origin_wt.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.repo, check=True, capture_output=True)
+
+        wt_res = self._invoke(
+            "git_worktree_create",
+            {
+                "project_dir": str(self.repo),
+                "name": "wt-no-track",
+                "branch": "feat/wt-no-track",
+                "create_branch": True,
+                "start_point": "origin/main",
+            },
+        )
+        self.assertTrue(wt_res["ok"], msg=str(wt_res))
+        wt_merge = subprocess.run(
+            ["git", "config", "--get", "branch.feat/wt-no-track.merge"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(wt_merge.returncode, 0, msg=f"Unexpected upstream tracking: {wt_merge.stdout}")
+
+        co_res = self._invoke(
+            "git_checkout",
+            {
+                "project_dir": str(self.repo),
+                "branch": "feat/co-no-track",
+                "create": True,
+                "start_point": "origin/main",
+            },
+        )
+        self.assertTrue(co_res["ok"], msg=str(co_res))
+        co_merge = subprocess.run(
+            ["git", "config", "--get", "branch.feat/co-no-track.merge"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(co_merge.returncode, 0, msg=f"Unexpected upstream tracking: {co_merge.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

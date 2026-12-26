@@ -63,6 +63,7 @@ def default_policy() -> dict[str, Any]:
         "repo_checks": [],
         "repo_rules_args": [],
         "pipelines": {},
+        "required_pipelines": [],
         "allowed_python_modules": [],
         "sandbox": {
             "enabled": False,
@@ -133,6 +134,11 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
         merged["repo_rules_args"] = [str(a) for a in child["repo_rules_args"] if isinstance(a, str) and a.strip()]
     if "pipelines" in child and isinstance(child["pipelines"], dict):
         merged["pipelines"] = {**(parent.get("pipelines") or {}), **child["pipelines"]}
+    if "required_pipelines" in child and isinstance(child["required_pipelines"], list):
+        merged["required_pipelines"] = _merge_rules_by_id(
+            parent.get("required_pipelines") or [],
+            child["required_pipelines"],
+        )
     if "allowed_python_modules" in child and isinstance(child["allowed_python_modules"], list):
         merged["allowed_python_modules"] = list(
             dict.fromkeys([*(parent.get("allowed_python_modules") or []), *child["allowed_python_modules"]])
@@ -157,6 +163,77 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
             ),
         }
     return merged
+
+
+DEFAULT_REQUIRED_PIPELINE_ACTIONS = frozenset({"git_push", "github_pr_create", "github_pr_merge"})
+
+
+def _glob_matches_rel_path(rel_path: str, pattern: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").lstrip("./")
+    if not pat:
+        return False
+    if fnmatch.fnmatch(norm, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatch(norm, pat[3:]):
+        return True
+    if "/" not in pat and fnmatch.fnmatch(os.path.basename(norm), pat):
+        return True
+    return False
+
+
+def resolve_required_pipelines(
+    policy: dict[str, Any],
+    changed_files: list[str],
+    *,
+    action: str = "git_push",
+) -> list[str]:
+    """Return deduplicated required verify_pipeline names triggered by changed_files for the given write action."""
+    rules = policy.get("required_pipelines")
+    if not isinstance(rules, list) or not rules or not changed_files:
+        return []
+    norm_files = [str(f).replace("\\", "/").lstrip("./") for f in changed_files if str(f).strip()]
+    if not norm_files:
+        return []
+
+    required: list[str] = []
+    seen: set[str] = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        raw_actions = rule.get("enforce_on")
+        if isinstance(raw_actions, list) and raw_actions:
+            allowed_actions = {str(a).strip() for a in raw_actions if str(a).strip()}
+        else:
+            allowed_actions = set(DEFAULT_REQUIRED_PIPELINE_ACTIONS)
+        if action not in allowed_actions:
+            continue
+
+        globs = rule.get("globs")
+        if isinstance(globs, str):
+            globs = [globs]
+        if not isinstance(globs, list) or not globs:
+            continue
+        matched = any(
+            _glob_matches_rel_path(rf, str(g))
+            for rf in norm_files
+            for g in globs
+            if isinstance(g, str) and g.strip()
+        )
+        if not matched:
+            continue
+
+        raw_pipes = rule.get("pipelines")
+        if isinstance(raw_pipes, str):
+            raw_pipes = [raw_pipes]
+        if not isinstance(raw_pipes, list):
+            continue
+        for p in raw_pipes:
+            pname = str(p or "").strip()
+            if pname and pname not in seen:
+                seen.add(pname)
+                required.append(pname)
+    return required
 
 
 def _read_policy_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:
