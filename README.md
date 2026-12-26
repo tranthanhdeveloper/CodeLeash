@@ -6,10 +6,11 @@
 
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.9%2B%20stdlib)-brightgreen)](#60-second-quick-start-macos)
 [![Platform](https://img.shields.io/badge/platform-macOS%20LaunchAgent-0071e3)](#architecture)
-[![MCP Surface](https://img.shields.io/badge/MCP-101%20Tools%20%C2%B7%2013%20Resources%20%C2%B7%205%20Prompts-6366f1)](#full-tool-resource--prompt-reference)
-[![Tests](https://img.shields.io/badge/tests-175%20passing-10b981)](#60-second-quick-start-macos)
+[![MCP Surface](https://img.shields.io/badge/MCP-108%20Tools%20%C2%B7%2013%20Resources%20%C2%B7%205%20Prompts-6366f1)](#full-tool-resource--prompt-reference)
+[![Tests](https://img.shields.io/badge/tests-191%20passing-10b981)](#60-second-quick-start-macos)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](pyproject.toml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/tranthanhdeveloper)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-tranthanh-FFDD00?logo=buymeacoffee&logoColor=000)](https://buymeacoffee.com/tranthanh)
 
 [Why CodeLeash?](#why-codeleash-prompts-beg-codeleash-enforces) · [Flagship Capabilities](#flagship-capabilities-v440) · [60s Quick Start](#60-second-quick-start-macos) · [Architecture](#architecture) · [Tool Reference](#full-tool-resource--prompt-reference)
 
@@ -99,16 +100,20 @@ flowchart LR
 
 ## 60-Second Quick Start (macOS)
 
-### 1. Install Wrappers & LaunchAgent (Zero Dependencies)
+### 1. Download Latest Release & Install LaunchAgent (Zero Dependencies)
+
+Download `codeleash-v4.4.0-macos.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/tranthanhdeveloper/CodeLeash/releases/latest) and run the installer — no `git clone` required:
 
 ```bash
-git clone https://github.com/tranthanhdeveloper/CodeLeash.git
-cd CodeLeash
-chmod +x scripts/install_mac.sh
+curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
+tar -xzf codeleash-v4.4.0-macos.tar.gz
+cd codeleash-v4.4.0
 ./scripts/install_mac.sh
 ```
 
-> **Compatibility note**: Running `./scripts/install_mac.sh` automatically migrates any legacy `local-dev-mcp` config/state/LaunchAgent to `~/.config/codeleash` and `~/.local/state/codeleash`.
+> **Clean release install**: When run from an extracted release archive, `./scripts/install_mac.sh` copies runtime files into `~/.local/share/codeleash`, installs wrappers in `~/.local/bin/codeleash-mcp` (alias `~/.local/bin/codeleash`), and migrates any legacy `local-dev-mcp` config/state/LaunchAgent automatically. You can safely delete the downloaded folder afterward.
+>
+> *Contributors developing from source*: `git clone https://github.com/tranthanhdeveloper/CodeLeash.git && cd CodeLeash && ./scripts/install_mac.sh` runs directly from the repo checkout.
 
 ### 2. Approve Your Repositories
 

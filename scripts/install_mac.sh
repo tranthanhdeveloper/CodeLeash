@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SHARE_DIR="${HOME}/.local/share/codeleash"
 CONFIG_DIR="${HOME}/.config/codeleash"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 STATE_DIR="${HOME}/.local/state/codeleash"
@@ -27,9 +28,28 @@ else
   PYTHON_BIN="/usr/bin/python3"
 fi
 
-VERSION="$(PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" -c 'from codeleash import __version__; print(__version__)')"
-echo "==> Installing CodeLeash v${VERSION} + LaunchAgent (zero-dependency, offline-safe)"
-echo "    Python: ${PYTHON_BIN} ($(${PYTHON_BIN} --version))"
+# When installed from a downloaded release archive (no .git checkout), copy runtime
+# files into ~/.local/share/codeleash so users can safely delete the Downloads folder.
+if [ -d "${PROJECT_ROOT}/.git" ]; then
+  INSTALL_ROOT="${PROJECT_ROOT}"
+  INSTALL_MODE="git-checkout"
+else
+  INSTALL_ROOT="${SHARE_DIR}"
+  INSTALL_MODE="release-archive"
+  rm -rf "${INSTALL_ROOT}/src" "${INSTALL_ROOT}/scripts" "${INSTALL_ROOT}/templates"
+  mkdir -p "${INSTALL_ROOT}"
+  cp -R "${PROJECT_ROOT}/src" "${INSTALL_ROOT}/src"
+  [ -d "${PROJECT_ROOT}/scripts" ] && cp -R "${PROJECT_ROOT}/scripts" "${INSTALL_ROOT}/scripts"
+  [ -d "${PROJECT_ROOT}/templates" ] && cp -R "${PROJECT_ROOT}/templates" "${INSTALL_ROOT}/templates"
+  [ -f "${PROJECT_ROOT}/config.example.json" ] && cp "${PROJECT_ROOT}/config.example.json" "${INSTALL_ROOT}/config.example.json"
+  [ -f "${PROJECT_ROOT}/README.md" ] && cp "${PROJECT_ROOT}/README.md" "${INSTALL_ROOT}/README.md"
+  chmod +x "${INSTALL_ROOT}/scripts/"*.sh 2>/dev/null || true
+fi
+
+VERSION="$(PYTHONPATH="${INSTALL_ROOT}/src" "${PYTHON_BIN}" -c 'from codeleash import __version__; print(__version__)')"
+echo "==> Installing CodeLeash v${VERSION} + LaunchAgent (mode: ${INSTALL_MODE}, zero-dependency)"
+echo "    Runtime: ${INSTALL_ROOT}"
+echo "    Python : ${PYTHON_BIN} ($(${PYTHON_BIN} --version))"
 
 mkdir -p "${BIN_DIR}" "${CONFIG_DIR}" "${STATE_DIR}" "${LAUNCH_AGENTS_DIR}"
 
@@ -54,7 +74,7 @@ fi
 
 cat > "${WRAPPER_BIN}" <<EOF
 #!/usr/bin/env bash
-export PYTHONPATH="${PROJECT_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
+export PYTHONPATH="${INSTALL_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "${PYTHON_BIN}" -m codeleash "\$@"
 EOF
 chmod +x "${WRAPPER_BIN}"
@@ -63,7 +83,7 @@ ln -sf "${WRAPPER_BIN}" "${LEGACY_WRAPPER_BIN}"
 
 cat > "${AGENT_BIN}" <<EOF
 #!/usr/bin/env bash
-export PYTHONPATH="${PROJECT_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
+export PYTHONPATH="${INSTALL_ROOT}/src\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "${PYTHON_BIN}" -m codeleash --agent "\$@"
 EOF
 chmod +x "${AGENT_BIN}"
@@ -73,7 +93,7 @@ echo "    MCP server : ${WRAPPER_BIN} (alias: ${CLI_ALIAS_BIN})"
 echo "    LaunchAgent: ${AGENT_BIN}"
 
 if [ ! -f "${CONFIG_FILE}" ]; then
-  cp "${PROJECT_ROOT}/config.example.json" "${CONFIG_FILE}"
+  cp "${INSTALL_ROOT}/config.example.json" "${CONFIG_FILE}"
   echo "==> Created default config at ${CONFIG_FILE}"
 else
   echo "==> Keeping existing config at ${CONFIG_FILE}"
@@ -159,9 +179,11 @@ else
 fi
 sleep 1
 
-echo ""
-echo "==> Running unit tests..."
-PYTHONPATH="${PROJECT_ROOT}/src" "${PYTHON_BIN}" -m unittest discover -s "${PROJECT_ROOT}/tests" -v
+if [ -d "${PROJECT_ROOT}/tests" ]; then
+  echo ""
+  echo "==> Running unit tests..."
+  PYTHONPATH="${INSTALL_ROOT}/src" "${PYTHON_BIN}" -m unittest discover -s "${PROJECT_ROOT}/tests" -v
+fi
 
 echo ""
 echo "==> Running environment & LaunchAgent check..."
@@ -170,7 +192,7 @@ echo "==> Running environment & LaunchAgent check..."
 if [ "${BOOTSTRAPPED}" -eq 1 ]; then
   echo ""
   echo "==> Running live LaunchAgent cross-process job smoke test..."
-  "${WRAPPER_BIN}" --smoke-test --cwd "${PROJECT_ROOT}"
+  "${WRAPPER_BIN}" --smoke-test --cwd "${INSTALL_ROOT}"
 fi
 
 echo ""
