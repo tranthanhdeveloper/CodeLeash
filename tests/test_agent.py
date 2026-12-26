@@ -139,6 +139,60 @@ class TestLaunchAgent(unittest.TestCase):
         rc = run_smoke_test(client_cfg, cwd_hint=self.root)
         self.assertEqual(rc, 0)
 
+    def test_auto_reload_config_on_mtime_change_and_fail_safe_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as extra_tmp:
+            extra_root = os.path.realpath(extra_tmp)
+            cfg_file = Path(self.root) / "config.json"
+            cfg_file.write_text(
+                json.dumps({"allowed_roots": [self.root]}),
+                encoding="utf-8",
+            )
+            dyn_cfg = ServerConfig(
+                allowed_roots=[self.root],
+                audit_log_path=Path(self.root) / "_dyn_state" / "audit.jsonl",
+                config_path=cfg_file,
+                agent_host="127.0.0.1",
+                agent_port=0,
+                agent_token_path=self.token_path,
+                agent_mode="always",
+            )
+            dyn_server = create_agent_server(dyn_cfg, token=self.token)
+            dyn_cfg.agent_port = int(dyn_server.server_address[1])
+            dyn_thread = threading.Thread(target=dyn_server.serve_forever, daemon=True)
+            dyn_thread.start()
+            try:
+                runner = CommandRunner(dyn_cfg)
+                # 1. Extra root is initially rejected (403)
+                res_before = runner.run(["python3", "-c", "print('no')"], cwd=extra_root, timeout_sec=10)
+                self.assertFalse(res_before["ok"])
+                self.assertEqual(res_before.get("http_status"), 403)
+
+                # 2. Update config.json on disk with new root and bump mtime
+                cfg_file.write_text(
+                    json.dumps({"allowed_roots": [self.root, extra_root]}),
+                    encoding="utf-8",
+                )
+                st = os.stat(cfg_file)
+                os.utime(cfg_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+                # 3. /health and /run immediately auto-reload and allow extra_root
+                health = check_agent_health(dyn_cfg, timeout_sec=2.0)
+                self.assertIn(extra_root, health["allowed_roots"])
+                res_after = runner.run(["python3", "-c", "print('reloaded-ok')"], cwd=extra_root, timeout_sec=10)
+                self.assertTrue(res_after["ok"], res_after)
+                self.assertIn("reloaded-ok", res_after["stdout"])
+
+                # 4. Corrupt JSON on disk must NOT crash or drop existing roots
+                cfg_file.write_text("{invalid json", encoding="utf-8")
+                st2 = os.stat(cfg_file)
+                os.utime(cfg_file, ns=(st2.st_atime_ns, st2.st_mtime_ns + 2_000_000_000))
+                res_corrupt = runner.run(["python3", "-c", "print('still-ok')"], cwd=extra_root, timeout_sec=10)
+                self.assertTrue(res_corrupt["ok"], res_corrupt)
+                self.assertIn("still-ok", res_corrupt["stdout"])
+            finally:
+                dyn_server.shutdown()
+                dyn_server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

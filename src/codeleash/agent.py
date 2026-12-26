@@ -11,9 +11,11 @@ import json
 import os
 import signal
 import sys
+import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Optional
 
 from . import AGENT_NAME, __version__
@@ -22,6 +24,7 @@ from .config import (
     RootGuard,
     ServerConfig,
     get_or_create_agent_token,
+    load_config,
     read_agent_token,
 )
 from .jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
@@ -182,10 +185,53 @@ class _AgentState:
     def __init__(self, config: ServerConfig, token: str) -> None:
         self.config = config
         self.token = token
+        self._config_lock = threading.RLock()
+        self._config_mtime_ns = self._stat_config_mtime_ns(config.config_path)
         self.guard = RootGuard(config)
         # Agent always runs commands directly on macOS, never recursively delegating.
         self.runner = CommandRunner(config, allow_agent_delegate=False)
         self.jobs = JobManager(config, allow_agent_delegate=False, default_backend="launch_agent")
+
+    @staticmethod
+    def _stat_config_mtime_ns(path: Optional[Path]) -> Optional[int]:
+        if not path:
+            return None
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+
+    def maybe_reload_config(self, *, force: bool = False) -> bool:
+        """Reload allowed_roots and developer_dir from config.json when mtime changes (fail-safe)."""
+        cfg_path = self.config.config_path
+        current_mtime = self._stat_config_mtime_ns(cfg_path)
+        if not force:
+            if current_mtime is None or current_mtime == self._config_mtime_ns:
+                return False
+        with self._config_lock:
+            current_mtime = self._stat_config_mtime_ns(cfg_path)
+            if not force and (current_mtime is None or current_mtime == self._config_mtime_ns):
+                return False
+            if current_mtime is None:
+                return False
+            try:
+                parsed_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed_raw, dict):
+                    raise ValueError("config.json root must be a JSON object")
+                reloaded = load_config(config_path_override=str(cfg_path))
+            except Exception as exc:
+                self._config_mtime_ns = current_mtime
+                log_stderr(f"[{AGENT_NAME}] Failed to auto-reload {cfg_path}: {exc} (keeping previous config)")
+                return False
+            self.config.allowed_roots = list(reloaded.allowed_roots)
+            self.config.developer_dir = reloaded.developer_dir
+            self.guard = RootGuard(self.config)
+            self._config_mtime_ns = current_mtime
+            log_stderr(
+                f"[{AGENT_NAME}] Auto-reloaded {cfg_path} | "
+                f"roots={self.config.allowed_roots} | developer_dir={self.config.developer_dir}"
+            )
+            return True
 
     def authorize(self, auth_header: Optional[str]) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -194,12 +240,15 @@ class _AgentState:
         return hmac.compare_digest(provided, self.token)
 
     def validate_cwd(self, cmd: list[str], cwd: str) -> str:
+        self.maybe_reload_config()
         real_cwd = os.path.realpath(os.path.expanduser(cwd))
         real_home = os.path.realpath(os.path.expanduser("~"))
         exe = os.path.basename(cmd[0])
         if exe in SYSTEM_CWD_BINARIES and real_cwd == real_home:
             return real_cwd
-        return self.guard.resolve_dir(real_cwd)
+        with self._config_lock:
+            guard = self.guard
+        return guard.resolve_dir(real_cwd)
 
 
 def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) -> ThreadingHTTPServer:
@@ -259,13 +308,17 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
+                state.maybe_reload_config()
+                with state._config_lock:
+                    roots_snapshot = list(state.config.allowed_roots)
+                    dev_dir = state.config.developer_dir
                 self._send_json(200, {
                     "ok": True,
                     "agent": AGENT_NAME,
                     "version": __version__,
                     "pid": os.getpid(),
-                    "developer_dir": state.config.developer_dir,
-                    "allowed_roots": state.config.allowed_roots,
+                    "developer_dir": dev_dir,
+                    "allowed_roots": roots_snapshot,
                     "supports_async_jobs": True,
                 })
                 return
@@ -295,6 +348,19 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 req_id = body.get("req_id")
                 cancelled = state.runner.cancel(req_id) if req_id is not None else False
                 self._send_json(200, {"ok": True, "cancelled": cancelled})
+                return
+
+            if self.path == "/reload-config":
+                reloaded = state.maybe_reload_config(force=True)
+                with state._config_lock:
+                    roots_snapshot = list(state.config.allowed_roots)
+                    dev_dir = state.config.developer_dir
+                self._send_json(200, {
+                    "ok": True,
+                    "reloaded": reloaded,
+                    "allowed_roots": roots_snapshot,
+                    "developer_dir": dev_dir,
+                })
                 return
 
             if self.path == "/jobs/start":

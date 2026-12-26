@@ -441,6 +441,13 @@ def build_diagnostics_report(
     agent_ok = bool(agent_health.get("reachable") and agent_health.get("ok"))
     agent_version = str(agent_health.get("version") or "")
     version_mismatch = bool(agent_ok and agent_version and agent_version != __version__)
+    agent_roots = agent_health.get("allowed_roots")
+    missing_agent_roots = (
+        sorted(set(cfg.allowed_roots) - set(agent_roots))
+        if (agent_ok and isinstance(agent_roots, list))
+        else []
+    )
+    roots_mismatch = bool(agent_ok and isinstance(agent_roots, list) and set(cfg.allowed_roots) != set(agent_roots))
 
     capped_tail = max(1, min(int(tail_lines), 100))
     server_all = _read_tail_lines(server_log, 400)
@@ -507,6 +514,8 @@ def build_diagnostics_report(
             "reachable": agent_ok,
             "version": agent_version or None,
             "version_mismatch": version_mismatch,
+            "roots_mismatch": roots_mismatch,
+            "missing_roots": missing_agent_roots,
             "url": cfg.agent_url,
         },
         "counts": counts,
