@@ -1210,6 +1210,7 @@ def start_dashboard_daemon(
     port: int = DEFAULT_DASHBOARD_PORT,
     open_browser: bool = True,
     config_path: str | None = None,
+    startup_timeout_sec: float = 12.0,
 ) -> dict[str, Any]:
     """Start the Mission Control dashboard detached in the background (idempotent if already running)."""
     existing = dashboard_status(cfg, port=port)
@@ -1261,7 +1262,8 @@ def start_dashboard_daemon(
         )
     _SPAWNED_DAEMON_PROCS[proc.pid] = proc
 
-    deadline = time.monotonic() + 4.0
+    timeout = max(1.0, float(startup_timeout_sec))
+    deadline = time.monotonic() + timeout
     health: dict[str, Any] | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -1281,9 +1283,10 @@ def start_dashboard_daemon(
             "ok": False,
             "running": False,
             "pid": proc.pid,
+            "exit_code": proc.poll(),
             "port": int(port),
             "log_path": str(log_path),
-            "error": f"Dashboard failed to become healthy on port {port} within 4s.",
+            "error": f"Dashboard failed to become healthy on port {port} within {timeout:g}s.",
             "log_tail": tail,
         }
 

@@ -14,7 +14,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run unit test suite
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
@@ -23,7 +23,7 @@ jobs:
         run: python3 scripts/build_release.py
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: codeleash-macos-release
           path: dist/*
