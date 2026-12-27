@@ -32,10 +32,22 @@ MAX_CONCURRENT_JOBS = 4
 _AQUA_DELEGATE_BINARIES = frozenset({"docker", "xcodebuild", "xcrun", "swift"})
 _SAFE_JOB_ID_RE = re.compile(r"^job_[A-Za-z0-9_-]{4,64}$")
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PASS_LINE_RE = re.compile(r"^\s*(?:✓|✔|PASS\b|ok\b)")
+_NOISE_HIGHLIGHT_RE = re.compile(r"HTMLCanvasElement\.prototype\.getContext", re.IGNORECASE)
 _HIGHLIGHT_RE = re.compile(
     r"(?:^|\b)(?:FAIL(?:ED)?|ERROR|AssertionError|Traceback|Exception|fatal:|error:|✗|❌|\d+\s+failed)\b",
     re.IGNORECASE,
 )
+
+
+def _clean_highlight_line(raw_line: str) -> str | None:
+    clean = _ANSI_RE.sub("", raw_line).strip()
+    if not clean or _PASS_LINE_RE.match(clean) or _NOISE_HIGHLIGHT_RE.search(clean):
+        return None
+    if _HIGHLIGHT_RE.search(clean):
+        return clean[:220]
+    return None
 
 
 def _is_pid_alive(pid: int | None) -> bool:
@@ -62,8 +74,9 @@ def _read_log_tail_and_highlights(log_path: Path, tail_lines: int = 80) -> tuple
     total = len(raw_lines)
     highlights: list[str] = []
     for idx, ln in enumerate(raw_lines, start=1):
-        if _HIGHLIGHT_RE.search(ln):
-            highlights.append(f"L{idx}: {ln[:220]}")
+        hl = _clean_highlight_line(ln)
+        if hl:
+            highlights.append(f"L{idx}: {hl}")
             if len(highlights) >= 60:
                 break
     tail_n = max(1, min(int(tail_lines), JOB_LOG_RING_SIZE))
@@ -102,8 +115,9 @@ class BackgroundJob:
         with self.lock:
             self.total_lines += 1
             self.logs.append(clean)
-            if _HIGHLIGHT_RE.search(clean):
-                self.highlights.append(f"L{self.total_lines}: {clean[:220]}")
+            hl = _clean_highlight_line(clean)
+            if hl:
+                self.highlights.append(f"L{self.total_lines}: {hl}")
 
     def tail(self, lines: int = 80) -> list[str]:
         with self.lock:

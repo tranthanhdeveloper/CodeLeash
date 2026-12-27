@@ -6,6 +6,7 @@ import os
 import threading
 from typing import Any
 
+from ..config import canonical_repo_dir
 from ..gc import run_state_gc
 from ..indexer import CodeIndexer
 from ..lessons import LessonStore
@@ -58,7 +59,8 @@ _SESSION_CONV_BINDINGS: dict[tuple[str, str], str] = {}
 
 
 def _session_binding_key(ctx: ToolContext, project_dir: str) -> tuple[str, str]:
-    return (str(ctx.config.audit_log_path.parent), os.path.realpath(project_dir))
+    canon = canonical_repo_dir(project_dir, ctx.config.allowed_roots)
+    return (str(ctx.config.audit_log_path.parent), canon)
 
 
 def _remember_session_conversation(ctx: ToolContext, project_dir: str, conversation_id: str) -> None:
@@ -116,6 +118,7 @@ def _resolve_conversation_id(
                 git_branch=branch,
                 client_name=client_name,
                 mcp_pid=os.getpid(),
+                allowed_roots=ctx.config.allowed_roots,
             )
             if found:
                 _remember_session_conversation(ctx, project_dir, found)

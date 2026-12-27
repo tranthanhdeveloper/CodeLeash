@@ -499,6 +499,76 @@ def _handle_git_show(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     }
 
 
+_SAFE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,64}$")
+_SAFE_REMOTE_URL_RE = re.compile(
+    r"^(?:git@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\.git)?|"
+    r"ssh://git@[A-Za-z0-9._-]+(?::\d+)?/[A-Za-z0-9._/-]+(?:\.git)?|"
+    r"https://[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+(?:\.git)?)$"
+)
+
+
+def _handle_git_remote(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    action = str(args.get("action") or "list").strip().lower()
+    if action not in {"list", "set_url"}:
+        raise ValueError("action must be 'list' or 'set_url'.")
+
+    if action == "list":
+        res = ctx.runner.run(["git", "remote", "-v"], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+        remotes: dict[str, dict[str, str]] = {}
+        for ln in (res.get("stdout") or "").splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2:
+                rname, rurl = parts[0], redact_secrets(parts[1])
+                kind = parts[2].strip("()") if len(parts) >= 3 else "fetch"
+                remotes.setdefault(rname, {})[kind] = rurl
+        return {
+            "ok": bool(res.get("ok")),
+            "project_dir": project_dir,
+            "action": "list",
+            "remotes": remotes,
+            "stdout": redact_secrets(res.get("stdout") or ""),
+            "stderr": redact_secrets(res.get("stderr") or ""),
+        }
+
+    remote = str(args.get("remote") or "origin").strip()
+    if not remote or not _SAFE_REMOTE_NAME_RE.match(remote) or remote.startswith("-") or ".." in remote:
+        raise ValueError(f"Invalid git remote name: '{remote}'.")
+    url = str(args.get("url") or "").strip()
+    if not url or url.startswith("-") or "@" in url.split("://", 1)[-1].split("/", 1)[0] and url.startswith("https://"):
+        raise PermissionError("Remote URL must not embed credentials or start with '-'.")
+    if not _SAFE_REMOTE_URL_RE.match(url):
+        raise PermissionError(
+            "Invalid or unsupported remote URL. Only clean SSH (git@host:owner/repo.git) or HTTPS (https://host/owner/repo.git) URLs without credentials are allowed."
+        )
+    dry_run = bool(args.get("dry_run", False))
+    cur = ctx.runner.run(["git", "remote", "get-url", remote], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    if not cur.get("ok"):
+        raise ValueError(f"Remote '{remote}' does not exist in {project_dir}.")
+    old_url = redact_secrets((cur.get("stdout") or "").strip())
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "project_dir": project_dir,
+            "action": "set_url",
+            "remote": remote,
+            "old_url": old_url,
+            "new_url": url,
+        }
+    res = ctx.runner.run(["git", "remote", "set-url", remote, url], cwd=project_dir, timeout_sec=10, req_id=ctx.req_id)
+    return {
+        "ok": bool(res.get("ok")),
+        "project_dir": project_dir,
+        "action": "set_url",
+        "remote": remote,
+        "old_url": old_url,
+        "new_url": url,
+        "stderr": redact_secrets(res.get("stderr") or ""),
+        **({} if res.get("ok") else {"error": redact_secrets(res.get("stderr") or "git remote set-url failed.")}),
+    }
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="git_restore",
@@ -624,4 +694,24 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_show,
+    )
+    registry.register_tool(
+        name="git_remote",
+        description=(
+            "Inspect configured git remotes (`action='list'`) or safely update a remote URL (`action='set_url'`) "
+            "for clean SSH/HTTPS GitHub/Git URLs without credentials. Supports `dry_run=true`."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "action": {"type": "string", "enum": ["list", "set_url"], "default": "list"},
+                "remote": {"type": "string", "default": "origin", "description": "Remote name (default: origin)."},
+                "url": {"type": "string", "description": "New clean SSH or HTTPS remote URL (required for set_url)."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview URL change without modifying .git/config."},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_git_remote,
     )

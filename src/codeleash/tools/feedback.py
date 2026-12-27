@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+from ..config import redact_secrets
 from ..feedback import (
     FEEDBACK_CATEGORIES,
     FEEDBACK_SEVERITIES,
@@ -11,6 +13,7 @@ from ..feedback import (
     FeedbackStore,
 )
 from ..registry import Registry, ToolContext
+from ..telemetry import compute_gate_telemetry_summary
 
 
 def _store_for(ctx: ToolContext) -> FeedbackStore:
@@ -69,6 +72,50 @@ def _handle_update_feedback_status(args: dict[str, Any], ctx: ToolContext) -> di
             }
         )
     return res
+
+
+def _handle_telemetry_report(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    window_days = max(1, min(int(args.get("window_days", 14)), 90))
+    state_dir = ctx.config.audit_log_path.parent
+    report = compute_gate_telemetry_summary(state_dir, ctx.config, window_days=window_days)
+    raw_dir = str(args.get("project_dir") or "").strip()
+    if raw_dir:
+        resolved = ctx.guard.resolve_dir(raw_dir)
+        repos = [r for r in report.get("repos", []) if r.get("project_dir") == resolved]
+        report = {**report, "repos": repos, "filtered_project_dir": resolved}
+    return {"ok": True, **report}
+
+
+def _handle_server_logs(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    source = str(args.get("source") or "audit").strip().lower()
+    if source not in {"audit", "server", "dashboard"}:
+        raise ValueError("source must be 'audit', 'server', or 'dashboard'.")
+    tail_lines = max(1, min(int(args.get("tail_lines", 60)), 200))
+    state_dir = ctx.config.audit_log_path.parent
+    if source == "audit":
+        target = ctx.config.audit_log_path
+    elif source == "server":
+        target = state_dir / "server.log"
+    else:
+        target = state_dir / "dashboard.log"
+
+    if not target.is_file():
+        return {"ok": True, "source": source, "path": str(target), "exists": False, "line_count": 0, "lines": []}
+    try:
+        raw = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "source": source, "path": str(target), "error": str(exc)}
+    all_lines = [redact_secrets(ln) for ln in raw.splitlines()]
+    sliced = all_lines[-tail_lines:]
+    return {
+        "ok": True,
+        "source": source,
+        "path": str(target),
+        "exists": True,
+        "total_lines": len(all_lines),
+        "line_count": len(sliced),
+        "lines": sliced,
+    }
 
 
 def register(registry: Registry) -> None:
@@ -132,4 +179,36 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_update_feedback_status,
+    )
+    registry.register_tool(
+        name="telemetry_report",
+        description=(
+            "Read-only Gate Telemetry & Tuning report (fixup rate, churn, drift, test-fix loops, deja vu, "
+            "and per-repo recommendations) from CodeLeash's SQLite metrics store."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "window_days": {"type": "integer", "default": 14, "description": "Rolling window in days (1-90)."},
+                "project_dir": {"type": "string", "description": "Optional project_dir filter."},
+            },
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_telemetry_report,
+    )
+    registry.register_tool(
+        name="server_logs",
+        description=(
+            "Read-only tail of CodeLeash's own diagnostic logs ('audit' for audit.jsonl, 'server' for server.log, "
+            "'dashboard' for dashboard.log) with automatic secret redaction."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "enum": ["audit", "server", "dashboard"], "default": "audit"},
+                "tail_lines": {"type": "integer", "default": 60, "description": "Number of tail lines to return (1-200)."},
+            },
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_server_logs,
     )

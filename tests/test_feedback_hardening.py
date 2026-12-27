@@ -487,6 +487,163 @@ class TestAutoComplianceFailClosedGate(unittest.TestCase):
         )
         self.assertNotEqual(co_merge.returncode, 0, msg=f"Unexpected upstream tracking: {co_merge.stdout}")
 
+    def test_closed_and_archived_conversations_show_all_lifecycle_phases_passed(self) -> None:
+        from codeleash.workflow import WorkflowStore
+
+        store = WorkflowStore(state_dir=self.state_dir)
+        for status in ("completed", "archived"):
+            cid = f"conv_closed_{status}"
+            store.upsert_conversation(
+                project_dir=str(self.repo),
+                conversation_id=cid,
+                title=f"Finished task ({status})",
+                status=status,
+            )
+            lc = store.get_lifecycle(conversation_id=cid)["lifecycle"]
+            self.assertEqual(lc["phase"], "accepted", msg=str(lc))
+            self.assertTrue(lc["requirements_ok"])
+            self.assertTrue(lc["critique_or_review_ok"])
+            self.assertTrue(lc["code_verify_passed"])
+            self.assertTrue(lc["acceptance_or_done_ok"])
+
+    def test_conversation_reuses_original_id_across_worktree_and_never_hijacks_completed(self) -> None:
+        from codeleash.workflow import WorkflowStore
+
+        store = WorkflowStore(state_dir=self.state_dir)
+        wt_dir = self.repo / ".worktrees" / "fix-feature"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+
+        # Create active conversation on main repo with host ID
+        store.upsert_conversation(
+            project_dir=str(self.repo),
+            conversation_id="c_host_orig_123",
+            title="Original Host Task",
+            git_branch="feat/my-fix",
+            status="active",
+            metadata={"client": "gemini-client", "mcp_pid": 4242},
+        )
+        # Moving same conversation_id to a worktree of the same repo must succeed (no ValueError)
+        upd = store.upsert_conversation(
+            project_dir=str(wt_dir),
+            conversation_id="c_host_orig_123",
+            git_branch="feat/my-fix",
+        )
+        self.assertTrue(upd["ok"])
+        self.assertFalse(upd["created"])
+        self.assertEqual(upd["conversation"]["conversation_id"], "c_host_orig_123")
+
+        # find_reusable_conversation from main repo finds the worktree-bound active conversation
+        reused = store.find_reusable_conversation(
+            project_dir=str(self.repo),
+            git_branch="feat/my-fix",
+            client_name="gemini-client",
+            mcp_pid=4242,
+            allowed_roots=[str(self.repo)],
+        )
+        self.assertEqual(reused, "c_host_orig_123")
+
+        # Completed conversation must NOT be hijacked by a new session on the same client
+        store.upsert_conversation(
+            project_dir=str(wt_dir),
+            conversation_id="c_host_orig_123",
+            status="completed",
+        )
+        hijack = store.find_reusable_conversation(
+            project_dir=str(self.repo),
+            git_branch="main",
+            client_name="gemini-client",
+            mcp_pid=9999,
+            allowed_roots=[str(self.repo)],
+        )
+        self.assertEqual(hijack, "")
+
+    def test_failure_parser_ignores_pytest_warnings_and_normalizes_subdir_paths(self) -> None:
+        from codeleash.failure_parser import parse_test_failures, select_primary_failure_target
+        from codeleash.jobs import _clean_highlight_line
+
+        raw = (
+            "=== warnings summary ===\n"
+            f"{self.repo}/.venv/lib/python3.14/site-packages/pydantic_settings/secrets.py:67: UserWarning: no /run/secrets\n"
+            "src/refiner.py:12: DeprecationWarning: old api\n"
+            "=== short test summary info ===\n"
+            "FAILED tests/test_audit.py::test_gap_check - AssertionError: mismatch\n"
+        )
+        parsed = parse_test_failures(raw)
+        self.assertEqual(parsed["total_failures"], 1, msg=str(parsed))
+        self.assertEqual(parsed["failures"][0]["file"], "tests/test_audit.py")
+
+        # Subdir relative path normalization (e.g. vitest in services/ui referencing ../../packages/chart/test.ts)
+        pkg_test = self.repo / "packages" / "chart" / "benchmarks.test.ts"
+        pkg_test.parent.mkdir(parents=True, exist_ok=True)
+        pkg_test.write_text("// test\n", encoding="utf-8")
+        ui_dir = self.repo / "services" / "ui"
+        ui_dir.mkdir(parents=True, exist_ok=True)
+        target = select_primary_failure_target(
+            [
+                {"runner": "pytest", "file": f"{self.repo}/.venv/lib/site-packages/foo.py", "line": 10},
+                {"runner": "jest/vitest", "file": "../../packages/chart/benchmarks.test.ts", "line": 42},
+            ],
+            cwd=str(ui_dir),
+            project_dir=str(self.repo),
+        )
+        self.assertEqual(target, ("packages/chart/benchmarks.test.ts", 42))
+
+        # Highlight cleaner strips ANSI, skips passing tests and jsdom canvas noise
+        self.assertIsNone(_clean_highlight_line("\x1b[32m✓\x1b[39m stays on the page with an error"))
+        self.assertIsNone(_clean_highlight_line("Error: Not implemented: HTMLCanvasElement.prototype.getContext"))
+        self.assertEqual(
+            _clean_highlight_line("\x1b[31mFAIL\x1b[39m packages/chart/benchmarks.test.ts"),
+            "FAIL packages/chart/benchmarks.test.ts",
+        )
+
+    def test_git_remote_and_observability_tools(self) -> None:
+        from codeleash.tools import feedback as feedback_tools
+        from codeleash.tools import git_ops as git_ops_tools
+
+        git_ops_tools.register(self.registry)
+        feedback_tools.register(self.registry)
+
+        self._git("remote", "add", "origin", "git@github.com:OldOrg/DemoRepo.git")
+        listed = self._invoke("git_remote", {"project_dir": str(self.repo), "action": "list"})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["remotes"]["origin"]["fetch"], "git@github.com:OldOrg/DemoRepo.git")
+
+        updated = self._invoke(
+            "git_remote",
+            {
+                "project_dir": str(self.repo),
+                "action": "set_url",
+                "remote": "origin",
+                "url": "git@github.com:NewOwner/DemoRepo.git",
+            },
+        )
+        self.assertTrue(updated["ok"], msg=str(updated))
+        self.assertEqual(updated["old_url"], "git@github.com:OldOrg/DemoRepo.git")
+        self.assertEqual(updated["new_url"], "git@github.com:NewOwner/DemoRepo.git")
+
+        # Unsafe URL with credentials must be rejected
+        with self.assertRaises(PermissionError):
+            self._invoke(
+                "git_remote",
+                {
+                    "project_dir": str(self.repo),
+                    "action": "set_url",
+                    "remote": "origin",
+                    "url": "https://user:secret@github.com/NewOwner/DemoRepo.git",
+                },
+            )
+
+        # Read-only observability tools
+        tel = self._invoke("telemetry_report", {"window_days": 14})
+        self.assertTrue(tel["ok"], msg=str(tel))
+        self.assertIn("repos", tel)
+
+        self.cfg.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg.audit_log_path.write_text('{"event":"test_ok"}\n', encoding="utf-8")
+        logs = self._invoke("server_logs", {"source": "audit", "tail_lines": 10})
+        self.assertTrue(logs["ok"], msg=str(logs))
+        self.assertEqual(logs["line_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

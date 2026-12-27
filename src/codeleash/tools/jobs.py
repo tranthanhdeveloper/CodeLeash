@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..failure_parser import parse_test_failures
+from ..failure_parser import parse_test_failures, select_primary_failure_target
 from .. import jobs as _jobs_mod
 from ..jobs import JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 
@@ -307,15 +307,24 @@ def _attach_job_postprocessing(
                 failed=True,
                 deja_vu_matched=bool(known),
             )
-        first = parsed["failures"][0] if parsed["failures"] else None
-        if first and first.get("file") and cwd:
-            ln = int(first.get("line") or 1)
+        stage_cwd = cwd
+        psummary = res.get("pipeline_summary")
+        if isinstance(psummary, dict):
+            failed_stage_name = psummary.get("failed_stage")
+            for st in psummary.get("stages") or []:
+                if isinstance(st, dict) and (st.get("name") == failed_stage_name or st.get("ok") is False):
+                    if st.get("cwd"):
+                        stage_cwd = str(st["cwd"])
+                        break
+        target = select_primary_failure_target(parsed["failures"], cwd=stage_cwd, project_dir=cwd) if cwd else None
+        if target and cwd:
+            rel_file, ln = target
             res["next_action"] = build_next_action(
                 action="call_tool",
                 tool="read_file",
                 args={
                     "project_dir": cwd,
-                    "file_path": first["file"],
+                    "file_path": rel_file,
                     "start_line": max(1, ln - 15),
                     "end_line": ln + 25,
                 },

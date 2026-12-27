@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import open_sqlite_wal, redact_secrets
+from .config import canonical_repo_dir, open_sqlite_wal, redact_secrets
 
 DEFAULT_WORKFLOW_DIR = Path.home() / ".local" / "state" / "codeleash" / "workflows"
 
@@ -1298,13 +1298,16 @@ class WorkflowStore:
         client_name: str = "",
         mcp_pid: int | None = None,
         max_age_sec: float = 86400.0,
+        allowed_roots: list[str] | None = None,
     ) -> str:
-        """Find an existing non-archived conversation to reuse for the same host chat/branch.
+        """Find an existing active/paused conversation to reuse for the same host chat/branch.
 
         Prevents duplicate conversations when an MCP client (e.g. Gemini Desktop) omits
-        _meta.conversationId across turns, compactions, or hot-reloads.
+        _meta.conversationId across turns, worktree transitions, compactions, or hot-reloads,
+        while never hijacking already-completed or archived conversations.
         """
         norm_dir = os.path.realpath(project_dir)
+        target_canon = canonical_repo_dir(norm_dir, allowed_roots)
         clean_branch = (git_branch or "").strip()
         clean_client = (client_name or "").strip()
         now = time.time()
@@ -1313,16 +1316,26 @@ class WorkflowStore:
         try:
             rows = conn.execute(
                 """
-                SELECT conversation_id, git_branch, status, metadata_json, updated_at
+                SELECT conversation_id, project_dir, git_branch, status, metadata_json, updated_at
                 FROM conversations
-                WHERE project_dir = ? AND status != 'archived'
+                WHERE status IN ('active', 'paused', 'completed')
                 ORDER BY updated_at DESC
-                LIMIT 20
-                """,
-                (norm_dir,),
+                LIMIT 50
+                """
             ).fetchall()
         finally:
             conn.close()
+
+        # Filter to same canonical repo (covers main repo <-> worktree transitions)
+        active_rows = []
+        completed_rows = []
+        for row in rows:
+            row_dir = os.path.realpath(str(row["project_dir"] or ""))
+            if row_dir == norm_dir or canonical_repo_dir(row_dir, allowed_roots) == target_canon:
+                if str(row["status"] or "") == "completed":
+                    completed_rows.append((row, row_dir))
+                else:
+                    active_rows.append((row, row_dir))
 
         def _parse_meta(raw: Any) -> dict[str, Any]:
             try:
@@ -1331,34 +1344,58 @@ class WorkflowStore:
             except (json.JSONDecodeError, TypeError, ValueError):
                 return {}
 
-        # Priority 1: Same MCP stdio process (survives reload_server & compaction even with empty client_name)
+        # Priority 1: Same MCP stdio process on same canonical repo (survives worktree switch & reload)
         if mcp_pid is not None and mcp_pid > 0:
-            for row in rows:
+            for row, _ in active_rows:
                 meta = _parse_meta(row["metadata_json"])
                 if meta.get("mcp_pid") == mcp_pid:
                     return str(row["conversation_id"])
 
-        # Priority 2: Exact host-chat client match within max_age_sec
+        # Priority 2: Active/paused conversation on the exact same feature branch in the same canonical repo
+        if clean_branch and clean_branch not in {"main", "master"}:
+            for row, _ in active_rows:
+                row_branch = str(row["git_branch"] or "").strip()
+                if row_branch == clean_branch:
+                    return str(row["conversation_id"])
+
+        # Priority 3: Exact project_dir + same client_name within max_age_sec (active/paused only)
         if clean_client:
-            for row in rows:
+            for row, row_dir in active_rows:
+                if row_dir != norm_dir:
+                    continue
                 meta = _parse_meta(row["metadata_json"])
                 if str(meta.get("client") or "").strip() != clean_client:
                     continue
-                row_status = str(row["status"] or "")
                 updated_at = float(row["updated_at"] or 0.0)
-                if row_status in {"active", "paused"} or (now - updated_at) <= max_age_sec:
+                if (now - updated_at) <= max_age_sec:
                     return str(row["conversation_id"])
 
-        # Priority 3: Active or paused conversation on the exact same (project_dir, git_branch)
-        for row in rows:
-            row_status = str(row["status"] or "")
-            if row_status not in {"active", "paused"}:
+        # Priority 4: Active/paused conversation on exact same (project_dir, git_branch)
+        for row, row_dir in active_rows:
+            if row_dir != norm_dir:
                 continue
             row_branch = str(row["git_branch"] or "").strip()
             if clean_branch and row_branch == clean_branch:
                 return str(row["conversation_id"])
             if not clean_branch and not row_branch:
                 return str(row["conversation_id"])
+
+        # Priority 5: Same live MCP process continuing a recently completed conversation in the same chat/dir/branch
+        if mcp_pid is not None and mcp_pid > 0:
+            for row, row_dir in completed_rows:
+                if row_dir != norm_dir:
+                    continue
+                meta = _parse_meta(row["metadata_json"])
+                if meta.get("mcp_pid") != mcp_pid:
+                    continue
+                if clean_client and str(meta.get("client") or "").strip() != clean_client:
+                    continue
+                row_branch = str(row["git_branch"] or "").strip()
+                if clean_branch and row_branch and row_branch != clean_branch:
+                    continue
+                updated_at = float(row["updated_at"] or 0.0)
+                if (now - updated_at) <= max_age_sec:
+                    return str(row["conversation_id"])
 
         return ""
 
@@ -1415,10 +1452,12 @@ class WorkflowStore:
                 )
                 created = True
             else:
-                if str(existing["project_dir"]) != norm_dir:
-                    raise ValueError(
-                        f"Conversation '{clean_id}' belongs to project '{existing['project_dir']}', not '{norm_dir}'."
-                    )
+                existing_dir = str(existing["project_dir"])
+                if existing_dir != norm_dir:
+                    if canonical_repo_dir(existing_dir) != canonical_repo_dir(norm_dir):
+                        raise ValueError(
+                            f"Conversation '{clean_id}' belongs to project '{existing_dir}', not '{norm_dir}'."
+                        )
                 new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
                 new_summary = redact_secrets(summary.strip())[:2000] if summary is not None else existing["summary"]
                 new_status = clean_status or existing["status"]
@@ -1434,10 +1473,10 @@ class WorkflowStore:
                 conn.execute(
                     """
                     UPDATE conversations
-                    SET git_branch = ?, title = ?, summary = ?, status = ?, metadata_json = ?, updated_at = ?
+                    SET project_dir = ?, git_branch = ?, title = ?, summary = ?, status = ?, metadata_json = ?, updated_at = ?
                     WHERE conversation_id = ?
                     """,
-                    (new_branch, new_title, new_summary, new_status, json.dumps(existing_meta), now, clean_id),
+                    (norm_dir, new_branch, new_title, new_summary, new_status, json.dumps(existing_meta), now, clean_id),
                 )
                 created = False
             conn.commit()
@@ -2047,11 +2086,29 @@ class WorkflowStore:
         ac_total = len(ac_list)
         ac_verified = sum(1 for c in ac_list if isinstance(c, dict) and c.get("status") in {"verified", "waived"})
 
-        # Observe actual workflow DAG & conversation execution so Mission Control never stays frozen on 'Pending'
+        # Observe actual workflow DAG, telemetry metrics & conversation close status so Mission Control never stays frozen on 'Pending'
         conv_row = conn.execute(
-            "SELECT status FROM conversations WHERE conversation_id = ?", (cid,)
+            "SELECT status, metadata_json FROM conversations WHERE conversation_id = ?", (cid,)
         ).fetchone()
-        conv_completed = bool(conv_row and conv_row["status"] == "completed")
+        conv_status = str(conv_row["status"] or "") if conv_row else ""
+        conv_closed = conv_status in {"completed", "archived"}
+
+        metrics_patches = 0
+        metrics_passed_tests = 0
+        metrics_commits = False
+        try:
+            mrow = conn.execute(
+                "SELECT total_patches, passed_test_runs, commits_json FROM conversation_metrics WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            if mrow:
+                metrics_patches = int(mrow["total_patches"] or 0)
+                metrics_passed_tests = int(mrow["passed_test_runs"] or 0)
+                raw_commits = json.loads(mrow["commits_json"] or "[]")
+                metrics_commits = isinstance(raw_commits, list) and len(raw_commits) > 0
+        except Exception:
+            pass
+
         wf_rows = conn.execute(
             "SELECT status, steps_json FROM workflows WHERE conversation_id = ? ORDER BY updated_at DESC",
             (cid,),
@@ -2070,16 +2127,30 @@ class WorkflowStore:
                 pass
 
         subagent_review_passed = "subagent_review" in done_step_ids
-        code_started = bool(done_step_ids & {"implement_patch", "patch", "localize", "reproduce", "discover"})
+        code_started = bool(
+            (done_step_ids & {"implement_patch", "patch", "localize", "reproduce", "discover"})
+            or metrics_patches > 0
+            or metrics_commits
+            or conv_closed
+        )
         code_verify_passed = bool(
             acceptance_passed
             or any_wf_completed
             or ({"verify", "compliance_audit"} <= done_step_ids)
             or ("verify_fix" in done_step_ids)
+            or metrics_passed_tests > 0
+            or (conv_closed and open_blockers == 0)
         )
-        requirements_ok = bool(spec_approved or has_workflow or code_started or conv_completed)
-        critique_or_review_ok = bool(critique_passed or subagent_review_passed)
-        acceptance_or_done_ok = bool(acceptance_passed or (conv_completed and (code_verify_passed or any_wf_completed)))
+        requirements_ok = bool(spec_approved or has_workflow or code_started or conv_closed)
+        critique_or_review_ok = bool(
+            critique_passed
+            or subagent_review_passed
+            or (conv_closed and open_blockers == 0)
+        )
+        acceptance_or_done_ok = bool(
+            acceptance_passed
+            or (conv_closed and open_blockers == 0)
+        )
 
         if acceptance_or_done_ok:
             phase = "accepted"

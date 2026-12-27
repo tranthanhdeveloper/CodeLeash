@@ -23,7 +23,7 @@ from ..config import (
     is_blocked_sensitive_path,
     redact_secrets,
 )
-from ..failure_parser import parse_test_failures
+from ..failure_parser import parse_test_failures, select_primary_failure_target
 from ..gc import (
     DEFAULT_CHECKPOINT_TTL_DAYS,
     DEFAULT_INDEX_TTL_DAYS,
@@ -789,15 +789,15 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         known = LessonStore(state_dir=ctx.config.audit_log_path.parent).match_for_failures(project_dir, parsed, limit=2)
         if known:
             res["known_bug_matches"] = known
-        first = parsed["failures"][0] if parsed["failures"] else None
-        if first and first.get("file"):
-            ln = int(first.get("line") or 1)
+        target = select_primary_failure_target(parsed["failures"], cwd=run_cwd, project_dir=project_dir)
+        if target:
+            rel_file, ln = target
             res["next_action"] = build_next_action(
                 action="call_tool",
                 tool="read_file",
                 args={
                     "project_dir": project_dir,
-                    "file_path": first["file"],
+                    "file_path": rel_file,
                     "start_line": max(1, ln - 15),
                     "end_line": ln + 25,
                 },

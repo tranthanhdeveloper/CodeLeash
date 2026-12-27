@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from .config import redact_secrets
@@ -16,7 +18,11 @@ _BUILDKIT_PREFIX_RE = re.compile(r"^#\d+\s+(?:\[[^\]]+\]\s+)?\d+(?:\.\d+)?(?: |$
 # pytest: "FAILED tests/test_foo.py::TestA::test_bar - AssertionError: boom"
 _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+([^\s:]+)(?:::([^\s]+))?(?:\s+-\s+(.+))?$")
 # pytest short traceback line: "tests/test_foo.py:42: AssertionError" or "src/app.py:10: ValueError: bad"
-_PYTEST_LOC_RE = re.compile(r"^([A-Za-z0-9_./-]+\.py):(\d+):\s+([A-Za-z_]\w*(?:Error|Exception|Warning|Failure).*)$")
+# Intentionally excludes *Warning (UserWarning, DeprecationWarning, etc.) so warnings are never misclassified as failures.
+_PYTEST_LOC_RE = re.compile(r"^([A-Za-z0-9_./-]+\.py):(\d+):\s+([A-Za-z_]\w*(?:Error|Exception|Failure).*)$")
+_PYTEST_WARNINGS_START_RE = re.compile(r"^=+\s*warnings\s+summary\s*=+$", re.IGNORECASE)
+_PYTEST_SECTION_HEADER_RE = re.compile(r"^=+\s*.+?\s*=+$")
+_VENDOR_PATH_SEGMENTS = ("/.venv/", "/venv/", "/site-packages/", "/dist-packages/", "/node_modules/")
 
 # unittest: "FAIL: test_bar (tests.test_foo.TestA)" or "ERROR: ..."
 _UNITTEST_HEADER_RE = re.compile(r"^(?:FAIL|ERROR):\s+([^\s(]+)\s+\(([^)]+)\)")
@@ -90,12 +96,24 @@ def parse_test_failures(raw_text: str, *, max_items: int = 30) -> dict[str, Any]
 
     current_js_file: str | None = None
     current_go_test: str | None = None
+    in_pytest_warnings = False
     i = 0
     n = len(lines)
 
     while i < n:
         ln = lines[i]
         stripped = ln.strip()
+
+        if _PYTEST_WARNINGS_START_RE.match(stripped):
+            in_pytest_warnings = True
+            i += 1
+            continue
+        if in_pytest_warnings:
+            if _PYTEST_SECTION_HEADER_RE.match(stripped):
+                in_pytest_warnings = False
+            else:
+                i += 1
+                continue
 
         # 1. ruff
         m = _RUFF_RE.match(stripped)
@@ -229,3 +247,51 @@ def parse_test_failures(raw_text: str, *, max_items: int = 30) -> dict[str, Any]
         "truncated": total > max_items,
         "failures": failures[:max_items],
     }
+
+
+def _is_vendor_path(file_path: str) -> bool:
+    norm = "/" + file_path.replace("\\", "/").lstrip("/")
+    return any(seg in norm for seg in _VENDOR_PATH_SEGMENTS)
+
+
+def select_primary_failure_target(
+    failures: list[dict[str, Any]],
+    *,
+    cwd: str,
+    project_dir: str | None = None,
+) -> tuple[str, int] | None:
+    """Pick the best project-local (file_path, line) target for next_action read_file.
+
+    Skips vendor/venv frames (.venv, site-packages, node_modules) and normalizes
+    relative paths emitted from subdir pipelines (e.g. '../../packages/...') cleanly
+    relative to project_dir so RootGuard never rejects next_action.
+    """
+    if not failures or not cwd:
+        return None
+    base_dir = os.path.realpath(project_dir or cwd)
+    exec_cwd = os.path.realpath(cwd)
+
+    ordered = [f for f in failures if f.get("file") and not _is_vendor_path(str(f["file"]))]
+    if not ordered:
+        ordered = [f for f in failures if f.get("file")]
+
+    for item in ordered:
+        raw_file = str(item.get("file") or "").strip()
+        if not raw_file:
+            continue
+        ln = max(1, int(item.get("line") or 1))
+        if os.path.isabs(raw_file):
+            resolved = os.path.realpath(raw_file)
+        else:
+            cand = os.path.realpath(os.path.join(exec_cwd, raw_file))
+            if os.path.exists(cand):
+                resolved = cand
+            else:
+                resolved = os.path.realpath(os.path.join(base_dir, raw_file))
+        if resolved == base_dir or resolved.startswith(base_dir + os.sep):
+            rel = os.path.relpath(resolved, base_dir).replace("\\", "/")
+            if not rel.startswith(".."):
+                return rel, ln
+        if not os.path.isabs(raw_file) and not raw_file.startswith(".."):
+            return raw_file, ln
+    return None

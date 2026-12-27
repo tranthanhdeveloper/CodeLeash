@@ -368,21 +368,34 @@ def _handle_git_worktree_create(args: dict[str, Any], ctx: ToolContext) -> dict[
 
     # Best-effort binding of worktree_path to an existing conversation when conversation_id is provided or in _meta
     bound_conversation_id: str | None = None
-    from .workflow import _resolve_conversation_id
+    from .workflow import _extract_meta_conversation_id, _resolve_conversation_id
 
-    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    explicit_cid = str(args.get("conversation_id") or "").strip() or _extract_meta_conversation_id(ctx)
+    cid = _resolve_conversation_id(
+        args.get("conversation_id"),
+        ctx,
+        project_dir=main_root,
+        git_branch=matched.get("branch") or branch,
+    )
     if cid:
         try:
             store = WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
             existing = store.get_conversation(conversation_id=cid)
             if existing.get("ok") and existing.get("conversation"):
-                conv_proj = str(existing["conversation"]["project_dir"])
-                store.upsert_conversation(
-                    project_dir=conv_proj,
-                    conversation_id=cid,
-                    metadata={"worktree_path": real_wt, "worktree_name": name, "worktree_branch": matched.get("branch") or branch},
-                )
-                bound_conversation_id = cid
+                conv_obj = existing["conversation"]
+                existing_wt = str((conv_obj.get("metadata") or {}).get("worktree_path") or "").strip()
+                if explicit_cid or not existing_wt or existing_wt == real_wt:
+                    conv_proj = str(conv_obj["project_dir"])
+                    store.upsert_conversation(
+                        project_dir=conv_proj,
+                        conversation_id=cid,
+                        metadata={
+                            "worktree_path": real_wt,
+                            "worktree_name": name,
+                            "worktree_branch": matched.get("branch") or branch,
+                        },
+                    )
+                    bound_conversation_id = cid
         except Exception:
             pass
 
