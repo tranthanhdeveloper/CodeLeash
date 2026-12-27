@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import SERVER_NAME, __version__
 from .agent import call_agent_job_cancel, check_agent_health
 from .config import ServerConfig, redact_secrets
+from .dashboard_ui import DASHBOARD_HTML
 from .gc import run_state_gc
 from .policy import load_policy
 from .quality_gate import QualityGateStore
@@ -89,6 +90,7 @@ def _read_recent_jobs(state_dir: Path, limit: int = 40) -> list[dict[str, Any]]:
                         "status": str(data.get("status") or "unknown"),
                         "exit_code": data.get("exit_code"),
                         "cwd": str(data.get("cwd") or ""),
+                        "project_dir": str(data.get("project_dir") or data.get("cwd") or ""),
                         "conversation_id": str(data.get("conversation_id") or ""),
                         "started_at": started,
                         "finished_at": finished,
@@ -220,21 +222,43 @@ def _collect_repo_context_overview(cfg: ServerConfig, state_dir: Path) -> list[d
             scoped_rules = discover_scoped_rules(root)
             policy = load_policy(root)
             op_guards = policy.get("operational_guards") or {}
-            guards_count = (
-                len(op_guards.get("blocked_commands") or [])
-                + len(op_guards.get("protected_paths") or [])
-                + len(op_guards.get("required_preconditions") or [])
-            )
+            raw_blocked = op_guards.get("blocked_commands")
+            raw_protected = op_guards.get("protected_paths")
+            raw_preconds = op_guards.get("required_preconditions")
+            blocked_cmds = raw_blocked if isinstance(raw_blocked, list) else []
+            protected_paths = raw_protected if isinstance(raw_protected, list) else []
+            preconditions = raw_preconds if isinstance(raw_preconds, list) else []
+            guards_count = len(blocked_cmds) + len(protected_paths) + len(preconditions)
+            req_pipes = policy.get("required_pipelines") or []
+            if isinstance(req_pipes, dict):
+                pipelines_count = len(req_pipes)
+            elif isinstance(req_pipes, list):
+                pipelines_count = len(req_pipes)
+            else:
+                pipelines_count = 0
+            autonomy = policy.get("autonomy_policy") or {}
+            lg_repo = cfg.lifecycle_gate_for(root)
+            sr_repo = cfg.subagent_review_gate_for(root)
             out.append(
                 {
                     "repo": root,
                     "name": Path(root).name,
-                    "lifecycle_gate": cfg.lifecycle_gate_for(root),
-                    "subagent_review_gate": cfg.subagent_review_gate_for(root),
+                    "policy_exists": os.path.isfile(os.path.join(root, ".codeleash", "policy.json")),
+                    "lifecycle_gate": lg_repo,
+                    "lifecycle_gate_override": lg_repo != cfg.lifecycle_gate_for(None),
+                    "subagent_review_gate": sr_repo,
+                    "review_gate_override": sr_repo != cfg.subagent_review_gate_for(None),
+                    "autonomy_mode": str(autonomy.get("mode") or "default"),
+                    "sandbox_mode": str(op_guards.get("sandbox_mode") or "off"),
+                    "required_pipelines_count": pipelines_count,
                     "memories_count": len(memories),
                     "runbooks_count": len(runbooks),
+                    "runbook_names": [str(rb.get("name") or "") for rb in runbooks[:8] if isinstance(rb, dict) and rb.get("name")],
                     "scoped_rules_count": len(scoped_rules),
                     "guards_count": guards_count,
+                    "blocked_commands_count": len(blocked_cmds),
+                    "protected_paths_count": len(protected_paths),
+                    "preconditions_count": len(preconditions),
                 }
             )
         except Exception:
@@ -400,514 +424,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
     }
 
 
-DASHBOARD_HTML = """<!doctype html>
-<html lang="vi">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CodeLeash Mission Control</title>
-<style>
-  :root {
-    --bg: #0b1020; --panel: #121931; --panel-2: #182242; --border: #26335e;
-    --text: #e6ecff; --muted: #8fa1d1; --accent: #6366f1; --cyan: #22d3ee;
-    --green: #10b981; --amber: #f59e0b; --red: #f43f5e; --purple: #a855f7;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
-    background: var(--bg); color: var(--text); line-height: 1.45; }
-  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 14px 22px; background: rgba(18,25,49,0.95); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 20; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: var(--green); box-shadow: 0 0 10px var(--green); }
-  .dot.off { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
-  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  input[type=search] { background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 6px 11px; font-size: 13px; width: 220px; }
-  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer; font-weight: 600; }
-  button:hover { border-color: var(--accent); }
-  button.active { background: var(--accent); border-color: var(--accent); }
-  main { max-width: 1440px; margin: 0 auto; padding: 18px 22px 40px; }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .kpi { background: linear-gradient(180deg, var(--panel) 0%, rgba(24,34,66,0.72) 100%);
-    border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; transition: border-color .15s, transform .15s; }
-  .kpi:hover { border-color: rgba(99,102,241,.65); transform: translateY(-1px); }
-  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-  .kpi-val { font-size: 23px; font-weight: 700; margin-top: 4px; }
-  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  .progress-track { height: 6px; border-radius: 999px; background: rgba(143,161,209,.16); overflow: hidden; margin: 6px 0 8px; }
-  .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--cyan), var(--green)); transition: width .25s ease; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; flex-wrap: wrap; }
-  .grid-2 { display: grid; grid-template-columns: 1.05fr 1.25fr; gap: 16px; }
-  @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
-  .card h3 { margin: 0 0 10px; font-size: 14px; display: flex; align-items: center; justify-content: space-between; }
-  .list-item { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2);
-    margin-bottom: 8px; cursor: pointer; transition: border-color .15s; }
-  .list-item:hover, .list-item.selected { border-color: var(--cyan); }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid transparent; }
-  .b-green { background: rgba(16,185,129,.16); color: #34d399; border-color: rgba(16,185,129,.35); }
-  .b-blue { background: rgba(99,102,241,.18); color: #a5b4fc; border-color: rgba(99,102,241,.4); }
-  .b-amber { background: rgba(245,158,11,.16); color: #fbbf24; border-color: rgba(245,158,11,.4); }
-  .b-red { background: rgba(244,63,94,.16); color: #fb7185; border-color: rgba(244,63,94,.4); }
-  .b-slate { background: rgba(143,161,209,.12); color: var(--muted); border-color: var(--border); }
-  .stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0 14px; }
-  .step-box { padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border); background: var(--bg); font-size: 12px; }
-  .step-box.done { border-color: var(--green); background: rgba(16,185,129,.1); }
-  .step-box.active { border-color: var(--cyan); background: rgba(34,211,238,.1); }
-  .dag-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .dag-node { padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); font-size: 12px; min-width: 135px; }
-  .dag-node.done { border-color: var(--green); }
-  .dag-node.blocked { border-color: var(--red); }
-  .dag-node.in_progress, .dag-node.retrying { border-color: var(--cyan); }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
-  .muted { color: var(--muted); font-size: 12px; }
-  pre.logbox { background: #060914; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
-    max-height: 300px; overflow: auto; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
-  .hidden { display: none; }
-  .btn-danger { background: rgba(244,63,94,.18); border-color: rgba(244,63,94,.45); color: #fda4af; }
-  .btn-danger:hover { background: rgba(244,63,94,.32); border-color: var(--red); }
-  .btn-gc { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.45); color: #6ee7b7; }
-  .btn-gc:hover { background: rgba(16,185,129,.28); border-color: var(--green); }
-  .svg-wrap { overflow-x: auto; background: #070b17; border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin: 8px 0 12px; }
-  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--panel-2); border: 1px solid var(--cyan);
-    color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
-    z-index: 50; display: none; max-width: 380px; }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">
-    <span id="agentDot" class="dot" title="LaunchAgent status"></span>
-    <span>CodeLeash Mission Control</span>
-    <span id="verBadge" class="badge b-blue">v...</span>
-    <span id="srGateBadge" class="badge b-green" title="Global Independent Subagent Code Review Gate">Review Gate: ...</span>
-  </div>
-  <div class="controls">
-    <input id="searchBox" type="search" placeholder="Lọc conversation, task, job... (phím /)" />
-    <button id="btnGc" class="btn-gc" onclick="runGcNow()">Dọn State GC</button>
-    <button id="btnAuto" class="active">Auto-refresh: ON (2s)</button>
-    <button id="btnNow" title="Làm mới ngay (phím r)">Làm mới</button>
-    <span id="clock" class="muted mono">--:--:--</span>
-  </div>
-</header>
-<div id="toast" class="toast"></div>
-<main>
-  <section class="kpis" id="kpiRow"></section>
-  <nav class="tabs">
-    <button class="active" data-tab="lifecycle">Vòng đời & Conversations</button>
-    <button data-tab="tasks">Tasks & DAG</button>
-    <button data-tab="jobs">Background Jobs & Logs</button>
-    <button data-tab="infra">Guards, Telemetry &amp; Audit</button>
-  </nav>
-
-  <section id="tab-lifecycle" class="grid-2">
-    <div class="card">
-      <h3>Conversations <span id="convCount" class="badge b-slate">0</span></h3>
-      <div id="convList"></div>
-    </div>
-    <div class="card">
-      <h3>Chi tiết Vòng đời & Workflows <span id="selConvBadge" class="badge b-slate">Chưa chọn</span></h3>
-      <div id="convDetail"><p class="muted">Chọn một conversation bên trái để xem Requirements Spec, Technical Critique, DAG Workflows và Acceptance Gate.</p></div>
-    </div>
-  </section>
-
-  <section id="tab-tasks" class="hidden">
-    <div class="card">
-      <h3>Biểu đồ DAG Tasks <span id="dagScopeBadge" class="badge b-slate">SVG</span></h3>
-      <div id="tasksDagSvg" class="svg-wrap"><span class="muted">Chưa có task nào để dựng biểu đồ DAG.</span></div>
-    </div>
-    <div class="card">
-      <h3>Danh sách Tasks & Dependencies <span id="taskCount" class="badge b-slate">0</span></h3>
-      <div id="tasksTable"></div>
-    </div>
-  </section>
-
-  <section id="tab-jobs" class="grid-2 hidden">
-    <div class="card">
-      <h3>Background Jobs <span id="jobCount" class="badge b-slate">0</span></h3>
-      <div id="jobsList"></div>
-    </div>
-    <div class="card">
-      <h3>Live Log Tail <span><button onclick="copyJobLog()" style="margin-right:6px">Copy Log</button><span id="logJobBadge" class="badge b-slate">Chọn job</span></span></h3>
-      <pre id="logOutput" class="logbox">Chọn một job bên trái để xem log trực tiếp...</pre>
-    </div>
-  </section>
-
-  <section id="tab-infra" class="hidden">
-    <div class="card">
-      <h3>Per-Repo Context, Operational Guards &amp; Review Gate <span id="repoCtxCount" class="badge b-blue">0 repos</span></h3>
-      <div id="repoContextsBox"></div>
-    </div>
-    <div class="card">
-      <h3>Gate Telemetry &amp; Tuning (14 ngày) <span id="gateModeBadge" class="badge b-blue">tiered</span></h3>
-      <div id="telemetryBox"></div>
-    </div>
-    <div class="grid-2">
-      <div class="card">
-        <h3>Git Worktrees</h3>
-        <div id="worktreesBox"></div>
-      </div>
-      <div class="card">
-        <h3>Quality Gate Stamps</h3>
-        <div id="qgBox"></div>
-      </div>
-    </div>
-    <div class="card">
-      <h3>Audit Trail gần nhất</h3>
-      <div id="auditBox"></div>
-    </div>
-  </section>
-</main>
-<script>
-const CSRF_TOKEN = "__CODELEASH_CSRF__";
-let state = null;
-let selectedConvId = null;
-let selectedJobId = null;
-let autoRefresh = true;
-let activeTab = 'lifecycle';
-let toastTimer = null;
-const renderCache = {};
-
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-const fmtBytes = (b) => b > 1048576 ? (b/1048576).toFixed(1)+' MB' : b > 1024 ? (b/1024).toFixed(1)+' KB' : b+' B';
-const fmtAgo = (ts) => {
-  if (!ts) return '';
-  const diff = Math.max(0, Math.floor(Date.now() / 1000 - Number(ts)));
-  if (diff < 60) return 'vừa xong';
-  if (diff < 3600) return Math.floor(diff / 60) + 'p trước';
-  if (diff < 86400) return Math.floor(diff / 3600) + 'g trước';
-  return Math.floor(diff / 86400) + 'n trước';
-};
-function setHtmlIfChanged(id, html) {
-  if (renderCache[id] === html) return;
-  renderCache[id] = html;
-  const el = document.getElementById(id);
-  if (el) el.innerHTML = html;
-}
-function copyJobLog() {
-  const txt = document.getElementById('logOutput').textContent || '';
-  if (!navigator.clipboard) { showToast('Trình duyệt không hỗ trợ clipboard.', true); return; }
-  navigator.clipboard.writeText(txt).then(() => showToast('Đã copy log vào clipboard.')).catch(() => showToast('Copy thất bại.', true));
-}
-
-function showToast(msg, isErr = false) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.borderColor = isErr ? 'var(--red)' : 'var(--cyan)';
-  el.style.display = 'block';
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4000);
-}
-
-async function postAction(url, body = {}) {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CodeLeash-CSRF': CSRF_TOKEN },
-    body: JSON.stringify(body),
-  });
-  return r.json();
-}
-
-async function runGcNow() {
-  try {
-    const res = await postAction('/api/gc/run', { dry_run: false });
-    if (res.ok) {
-      showToast(`Đã dọn State GC: xóa ${res.total_deleted} mục, giải phóng ${fmtBytes(res.total_freed_bytes || 0)}.`);
-      fetchSnapshot();
-    } else {
-      showToast(res.error || 'Chạy State GC thất bại.', true);
-    }
-  } catch (e) { showToast('Lỗi gọi /api/gc/run', true); }
-}
-
-async function cancelJob(ev, jid) {
-  ev.stopPropagation();
-  try {
-    const res = await postAction('/api/jobs/' + encodeURIComponent(jid) + '/cancel', {});
-    if (res.ok) {
-      showToast(`Đã hủy job ${jid}.`);
-      fetchSnapshot();
-    } else {
-      showToast(res.error || 'Không thể hủy job.', true);
-    }
-  } catch (e) { showToast('Lỗi hủy job.', true); }
-}
-
-function renderDagSvg(items, idKey, labelKey) {
-  if (!items || !items.length) return '<span class="muted">Chưa có node nào.</span>';
-  const byId = {};
-  items.forEach(it => { byId[it[idKey]] = it; });
-  const depthMemo = {};
-  const calcDepth = (id, visiting = new Set()) => {
-    if (depthMemo[id] !== undefined) return depthMemo[id];
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
-    const deps = (byId[id] && byId[id].depends_on) || [];
-    let d = 0;
-    for (const dep of deps) {
-      if (byId[dep]) d = Math.max(d, calcDepth(dep, visiting) + 1);
-    }
-    visiting.delete(id);
-    depthMemo[id] = d;
-    return d;
-  };
-  const cols = {};
-  items.forEach(it => {
-    const d = calcDepth(it[idKey]);
-    (cols[d] = cols[d] || []).push(it);
-  });
-  const colKeys = Object.keys(cols).map(Number).sort((a,b) => a - b);
-  const nodeW = 166, nodeH = 54, gapX = 56, gapY = 20, pad = 16;
-  const pos = {};
-  let maxRows = 1;
-  colKeys.forEach((ck, ci) => {
-    const list = cols[ck];
-    maxRows = Math.max(maxRows, list.length);
-    list.forEach((it, ri) => {
-      pos[it[idKey]] = { x: pad + ci * (nodeW + gapX), y: pad + ri * (nodeH + gapY) };
-    });
-  });
-  const width = Math.max(420, pad * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * gapX);
-  const height = Math.max(90, pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY);
-  const colorFor = (st) => {
-    const s = String(st || '').toLowerCase();
-    if (['done','skipped','completed','passed'].includes(s)) return { stroke: '#10b981', fill: 'rgba(16,185,129,0.14)' };
-    if (['in_progress','running','retrying','active'].includes(s)) return { stroke: '#22d3ee', fill: 'rgba(34,211,238,0.14)' };
-    if (['blocked','failed'].includes(s)) return { stroke: '#f43f5e', fill: 'rgba(244,63,94,0.15)' };
-    return { stroke: '#334155', fill: '#121931' };
-  };
-  let edgesSvg = '';
-  items.forEach(it => {
-    const dst = pos[it[idKey]];
-    (it.depends_on || []).forEach(dep => {
-      const src = pos[dep];
-      if (!src || !dst) return;
-      const x1 = src.x + nodeW, y1 = src.y + nodeH / 2;
-      const x2 = dst.x - 4, y2 = dst.y + nodeH / 2;
-      const mx = (x1 + x2) / 2;
-      edgesSvg += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="#4f639b" stroke-width="1.8" marker-end="url(#dag-arrow)" />`;
-    });
-  });
-  let nodesSvg = '';
-  items.forEach(it => {
-    const p = pos[it[idKey]];
-    const c = colorFor(it.status);
-    const title = String(it[labelKey] || it[idKey] || '').slice(0, 21);
-    const lock = it.gate_level === 'hard_gate' ? '🔒 ' : '';
-    const sub = `${it.status || 'pending'}${(it.done_when && it.done_when.length) ? ' · ' + it.done_when[0] : ''}`.slice(0, 25);
-    nodesSvg += `<g>
-      <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="9" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.6" />
-      <text x="${p.x + 10}" y="${p.y + 22}" fill="#e6ecff" font-size="12" font-weight="600">${esc(lock + title)}</text>
-      <text x="${p.x + 10}" y="${p.y + 40}" fill="#8fa1d1" font-size="10.5">${esc(sub)}</text>
-    </g>`;
-  });
-  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
-    <defs><marker id="dag-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#6366f1"/></marker></defs>
-    ${edgesSvg}${nodesSvg}
-  </svg>`;
-}
-const statusBadge = (st) => {
-  const s = String(st || '').toLowerCase();
-  if (['done','completed','passed','approved','verified','ok'].includes(s)) return `<span class="badge b-green">${esc(st)}</span>`;
-  if (['running','in_progress','active','retrying'].includes(s)) return `<span class="badge b-blue">${esc(st)}</span>`;
-  if (['blocked','failed','rejected','error'].includes(s)) return `<span class="badge b-red">${esc(st)}</span>`;
-  if (['pending','draft','paused','changes_requested'].includes(s)) return `<span class="badge b-amber">${esc(st)}</span>`;
-  return `<span class="badge b-slate">${esc(st)}</span>`;
-};
-
-document.querySelectorAll('nav.tabs button').forEach(btn => {
-  btn.onclick = () => {
-    activeTab = btn.dataset.tab;
-    document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b === btn));
-    ['lifecycle','tasks','jobs','infra'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hidden', t !== activeTab));
-    if (activeTab === 'lifecycle' && selectedConvId) fetchConversationDetail(selectedConvId);
-    if (activeTab === 'jobs' && selectedJobId) fetchJobLog(selectedJobId);
-  };
-});
-document.getElementById('btnAuto').onclick = () => {
-  autoRefresh = !autoRefresh;
-  const b = document.getElementById('btnAuto');
-  b.classList.toggle('active', autoRefresh);
-  b.textContent = autoRefresh ? 'Auto-refresh: ON (2s)' : 'Auto-refresh: PAUSED';
-};
-document.getElementById('btnNow').onclick = () => fetchSnapshot();
-document.getElementById('searchBox').oninput = () => render();
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && autoRefresh) fetchSnapshot();
-});
-document.addEventListener('keydown', (ev) => {
-  const tag = (ev.target && ev.target.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea') {
-    if (ev.key === 'Escape') ev.target.blur();
-    return;
-  }
-  if (ev.key === '/') { ev.preventDefault(); document.getElementById('searchBox').focus(); }
-  else if (ev.key === 'r' || ev.key === 'R') { fetchSnapshot(); }
-  else if (['1','2','3','4'].includes(ev.key)) {
-    const btns = document.querySelectorAll('nav.tabs button');
-    const idx = Number(ev.key) - 1;
-    if (btns[idx]) btns[idx].click();
-  }
-});
-
-async function fetchSnapshot() {
-  try {
-    const r = await fetch('/api/snapshot');
-    state = await r.json();
-    document.getElementById('clock').textContent = new Date().toLocaleTimeString();
-    render();
-    if (selectedConvId && activeTab === 'lifecycle') fetchConversationDetail(selectedConvId);
-    if (selectedJobId && activeTab === 'jobs') fetchJobLog(selectedJobId);
-  } catch (e) { console.error(e); }
-}
-
-async function fetchConversationDetail(cid) {
-  selectedConvId = cid;
-  document.getElementById('selConvBadge').textContent = cid;
-  try {
-    const r = await fetch('/api/conversations/' + encodeURIComponent(cid));
-    const d = await r.json();
-    if (!d.ok) { document.getElementById('convDetail').innerHTML = `<p class="muted">${esc(d.error)}</p>`; return; }
-    const lc = d.lifecycle || {};
-    const phases = [
-      { key: 'requirements', label: '1. Requirements Spec', ok: Boolean(lc.requirements_ok || lc.spec_approved) },
-      { key: 'critique', label: '2. Critique & Subagent Review', ok: Boolean(lc.critique_or_review_ok || lc.critique_passed) },
-      { key: 'delivery', label: '3. Code & Verify', ok: Boolean(lc.code_verify_passed || lc.acceptance_passed) },
-      { key: 'accepted', label: '4. Acceptance Gate', ok: Boolean(lc.acceptance_or_done_ok || lc.acceptance_passed) }
-    ];
-    let html = `<div class="stepper">${phases.map(p => {
-      const cls = p.ok ? 'done' : (lc.phase === p.key ? 'active' : '');
-      return `<div class="step-box ${cls}"><div><strong>${p.label}</strong></div><div class="muted">${p.ok ? 'Passed' : (lc.phase === p.key ? 'In Progress' : 'Pending')}</div></div>`;
-    }).join('')}</div>`;
-
-    if (lc.spec) {
-      const acs = lc.spec.acceptance_criteria || [];
-      html += `<h4>Requirements Spec ${statusBadge(lc.spec.status)}</h4>
-        <p class="muted">${esc(lc.spec.problem_statement || '(Chưa có mô tả)')}</p>
-        ${acs.map(a => `<div class="row" style="margin:4px 0"><span><strong>${esc(a.id)}</strong>: ${esc(a.title)}</span>${statusBadge(a.status)}</div>`).join('')}`;
-    }
-    if (lc.critique) {
-      const fs = lc.critique.findings || [];
-      html += `<h4 style="margin-top:12px">Technical Critique ${statusBadge(lc.critique.decision)} <span class="muted">(${lc.open_blockers} open blockers)</span></h4>
-        ${fs.map(f => `<div class="row" style="margin:4px 0"><span>[${esc(f.severity)}] <strong>${esc(f.id)}</strong>: ${esc(f.description)}</span>${statusBadge(f.status)}</div>`).join('')}`;
-    }
-    const wfs = d.workflows || [];
-    if (wfs.length) {
-      html += `<h4 style="margin-top:12px">Workflows DAG (${wfs.length})</h4>` + wfs.map(w => {
-        const steps = w.steps || [];
-        const doneN = steps.filter(st => ['done','skipped'].includes(String(st.status||'').toLowerCase())).length;
-        const pct = steps.length ? Math.round((doneN / steps.length) * 100) : 0;
-        return `<div style="margin-bottom:10px">
-          <div class="row"><strong>${esc(w.goal)}</strong><span>${statusBadge(w.status)} <span class="badge b-slate">${esc(w.template)} · ${doneN}/${steps.length} (${pct}%)</span></span></div>
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <div class="svg-wrap">${renderDagSvg(steps, 'id', 'id')}</div>
-        </div>`;
-      }).join('');
-    }
-    const tasks = d.tasks || [];
-    html += `<h4 style="margin-top:12px">Tasks (${tasks.length})</h4>` + (tasks.length ? tasks.map(t =>
-      `<div class="row" style="margin:5px 0"><span>${esc(t.title)} ${t.gate_level==='hard_gate'?'🔒':''}</span><span>${statusBadge(t.priority)} ${statusBadge(t.status)}</span></div>`
-    ).join('') : '<p class="muted">Chưa có task nào.</p>');
-    setHtmlIfChanged('convDetail', html);
-  } catch (e) { console.error(e); }
-}
-
-async function fetchJobLog(jid) {
-  selectedJobId = jid;
-  document.getElementById('logJobBadge').textContent = jid;
-  try {
-    const r = await fetch('/api/jobs/' + encodeURIComponent(jid) + '/logs?tail=100');
-    const d = await r.json();
-    document.getElementById('logOutput').textContent = d.ok ? (d.lines || []).join('\\n') || '(log trống)' : d.error;
-  } catch (e) { console.error(e); }
-}
-
-function render() {
-  if (!state) return;
-  const q = (document.getElementById('searchBox').value || '').toLowerCase().trim();
-  const s = state.server || {};
-  const k = state.kpis || {};
-  document.getElementById('verBadge').textContent = 'v' + (s.version || '?');
-  document.getElementById('agentDot').classList.toggle('off', !(s.agent && s.agent.reachable));
-  const srMode = String(s.subagent_review_gate || 'off').toUpperCase();
-  const srEl = document.getElementById('srGateBadge');
-  srEl.textContent = 'Subagent Review: ' + srMode;
-  srEl.className = 'badge ' + (srMode === 'ON' ? 'b-green' : 'b-amber');
-
-  setHtmlIfChanged('kpiRow', [
-    ['Conversations', k.active_conversations, `tổng ${k.total_conversations}`],
-    ['Open Tasks', k.open_tasks, `${k.blocked_tasks} blocked / ${k.total_tasks} tổng`],
-    ['Running Jobs', k.running_jobs, `${k.total_jobs} jobs gần đây`],
-    ['Repo Context', `${k.repo_memories_total || 0} mem`, `${k.runbooks_total || 0} runbooks · ${(s.allowed_roots||[]).length} roots`],
-    ['Worktrees', k.total_worktrees, `Review Gate: ${srMode}`],
-    ['State GC Preview', fmtBytes(k.reclaimable_bytes || 0), `${k.reclaimable_items || 0} mục hết hạn`],
-  ].map(([l,v,sub]) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-val">${v}</div><div class="kpi-sub">${sub}</div></div>`).join(''));
-
-  const convs = (state.conversations || []).filter(c => !q || JSON.stringify(c).toLowerCase().includes(q));
-  document.getElementById('convCount').textContent = convs.length;
-  setHtmlIfChanged('convList', convs.length ? convs.map(c => `
-    <div class="list-item ${selectedConvId===c.conversation_id?'selected':''}" onclick="fetchConversationDetail('${esc(c.conversation_id)}')">
-      <div class="row"><strong>${esc(c.title || c.conversation_id)}</strong><span>${c.subagent_review_passed?'<span class="badge b-green" title="Subagent Review Passed">✓ review</span> ':''}${statusBadge(c.lifecycle_phase)} ${statusBadge(c.status)}</span></div>
-      <div class="row muted" style="margin-top:4px"><span class="mono">${esc(c.git_branch || 'no-branch')} · ${fmtAgo(c.updated_at)}</span><span>AC: ${c.ac_verified}/${c.ac_total} · Tasks: ${(c.task_summary||{}).progress || '0/0'}</span></div>
-    </div>`).join('') : '<p class="muted">Không có conversation nào.</p>');
-  if (!selectedConvId && convs.length) fetchConversationDetail(convs[0].conversation_id);
-
-  const tasks = (state.tasks || []).filter(t => !q || JSON.stringify(t).toLowerCase().includes(q));
-  document.getElementById('taskCount').textContent = tasks.length;
-  const scopedTasks = selectedConvId ? tasks.filter(t => t.conversation_id === selectedConvId) : tasks;
-  const dagNodes = scopedTasks.length ? scopedTasks : tasks;
-  document.getElementById('dagScopeBadge').textContent = selectedConvId && scopedTasks.length ? selectedConvId : `All (${dagNodes.length})`;
-  setHtmlIfChanged('tasksDagSvg', renderDagSvg(dagNodes.slice(0, 30), 'task_id', 'title'));
-  setHtmlIfChanged('tasksTable', tasks.length ? `<table><thead><tr><th>Task</th><th>Status</th><th>Gate</th><th>Depends On</th><th>Done When</th></tr></thead><tbody>` +
-    tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="muted mono">${esc(t.task_id)}</div></td><td>${statusBadge(t.status)}</td><td>${t.gate_level==='hard_gate'?'🔒 hard_gate':'soft'}</td><td class="mono">${esc((t.depends_on||[]).join(', ')||'-')}</td><td class="mono">${esc((t.done_when||[]).join(', ')||'-')}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Không có task nào.</p>');
-
-  const jobs = (state.jobs || []).filter(j => !q || JSON.stringify(j).toLowerCase().includes(q));
-  document.getElementById('jobCount').textContent = jobs.length;
-  setHtmlIfChanged('jobsList', jobs.length ? jobs.map(j => `
-    <div class="list-item ${selectedJobId===j.job_id?'selected':''}" onclick="fetchJobLog('${esc(j.job_id)}')">
-      <div class="row"><strong>${esc(j.name)}</strong><span>${statusBadge(j.status)} <span class="muted mono">${j.duration_sec}s</span>${j.status==='running' ? ` <button class="btn-danger" onclick="cancelJob(event, '${esc(j.job_id)}')">Hủy Job</button>` : ''}</span></div>
-      <div class="muted mono" style="margin-top:3px">${esc(j.job_id)} · exit=${j.exit_code ?? '...'} · ${fmtAgo(j.finished_at || j.started_at)}</div>
-    </div>`).join('') : '<p class="muted">Chưa có background job nào.</p>');
-
-  const rctxs = state.repo_contexts || [];
-  document.getElementById('repoCtxCount').textContent = rctxs.length + ' repos';
-  setHtmlIfChanged('repoContextsBox', rctxs.length ? `<table><thead><tr><th>Repo</th><th>Lifecycle Gate</th><th>Subagent Review</th><th>Memories</th><th>Runbooks</th><th>Scoped Rules</th><th>Op Guards</th></tr></thead><tbody>` +
-    rctxs.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.lifecycle_gate)}</td><td>${statusBadge(r.subagent_review_gate==='on'?'ok':'paused').replace('>ok<','>ON<').replace('>paused<','>OFF<')}</td><td class="mono">${r.memories_count}</td><td class="mono">${r.runbooks_count}</td><td class="mono">${r.scoped_rules_count}</td><td class="mono">${r.guards_count}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có repo nào được cấu hình.</p>');
-
-  const tel = state.gate_telemetry || {};
-  document.getElementById('gateModeBadge').textContent = 'global: ' + (tel.global_gate_mode || 'off');
-  const telRepos = tel.repos || [];
-  const recBadge = (dec) => {
-    if (!dec) return '<span class="badge b-slate">-</span>';
-    const cls = dec.severity === 'danger' ? 'b-red' : dec.severity === 'warn' ? 'b-amber' : dec.severity === 'ok' ? 'b-green' : 'b-slate';
-    return `<span class="badge ${cls}" title="${esc(dec.reason || '')}">${esc(dec.label || dec.recommendation)}</span>`;
-  };
-  setHtmlIfChanged('telemetryBox', telRepos.length ? `<table><thead><tr><th>Repo</th><th>Mode</th><th>Convs</th><th>Fixup 72h</th><th>Churn</th><th>Loops</th><th>Scope Drift</th><th>Overhead</th><th>Khuyến nghị</th></tr></thead><tbody>` +
-    telRepos.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.gate_mode)}</td><td class="mono">${r.conversations_count}</td><td class="mono">${(r.post_commit_fixup_rate*100).toFixed(1)}%</td><td class="mono">${r.patch_churn_ratio}x</td><td class="mono">${r.avg_test_fix_loops}</td><td class="mono">${(r.unplanned_scope_drift*100).toFixed(1)}%</td><td class="mono">${(r.gate_overhead_rate*100).toFixed(1)}%</td><td>${recBadge(r.decision)}<div class="muted" style="font-size:11px;margin-top:2px">${esc((r.decision||{}).reason || '')}</div></td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có dữ liệu telemetry.</p>');
-
-  setHtmlIfChanged('worktreesBox', (state.worktrees || []).map(r => `
-    <div style="margin-bottom:10px"><strong>${esc(r.name)}</strong>
-    ${(r.worktrees||[]).map(w => `<div class="row muted mono" style="margin:3px 0"><span>${w.is_main?'[main]':w.is_managed?'[managed]':'[linked]'} ${esc(w.name)}</span><span>${esc(w.branch || w.head || '')}</span></div>`).join('')}</div>`
-  ).join('') || '<p class="muted">Không phát hiện git repo.</p>');
-
-  setHtmlIfChanged('qgBox', (state.quality_stamps || []).length ? `<table><thead><tr><th>Project</th><th>Kind</th><th>Passed</th><th>Detail</th></tr></thead><tbody>` +
-    state.quality_stamps.map(st => `<tr><td class="mono">${esc(st.project_dir.split('/').pop())}</td><td>${esc(st.kind)}</td><td>${statusBadge(st.passed?'passed':'failed')}</td><td class="muted">${esc(st.detail)}</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có Quality Gate stamp.</p>');
-
-  setHtmlIfChanged('auditBox', (state.audit_recent || []).length ? `<table><thead><tr><th>Tool / Cmd</th><th>Exit</th><th>Duration</th></tr></thead><tbody>` +
-    state.audit_recent.slice(0, 15).map(a => `<tr><td class="mono">${esc((a.cmd||[]).slice(0,4).join(' ') || a.tool || '-')}</td><td>${statusBadge(a.exit_code===0?'ok':'error')}</td><td class="mono">${a.duration_sec ?? '-'}s</td></tr>`).join('') + `</tbody></table>` : '<p class="muted">Chưa có audit log.</p>');
-}
-
-fetchSnapshot();
-setInterval(() => { if (autoRefresh && !document.hidden) fetchSnapshot(); }, 2000);
-</script>
-</body>
-</html>
-"""
+# DASHBOARD_HTML is defined in src/codeleash/dashboard_ui.py and re-exported above.
 
 
 class DashboardServer:

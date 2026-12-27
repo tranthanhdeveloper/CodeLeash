@@ -765,10 +765,10 @@ def evaluate_gate_decision(metrics: dict[str, Any], current_mode: str) -> dict[s
     if count < _MIN_SAMPLE_CONVERSATIONS:
         return {
             "recommendation": "COLLECTING_DATA",
-            "label": "Đang thu thập dữ liệu",
+            "label": "Collecting Data",
             "severity": "info",
             "red_metrics": [],
-            "reason": f"Cần tối thiểu {_MIN_SAMPLE_CONVERSATIONS} conversations trong 14 ngày (hiện có {count}).",
+            "reason": f"Need at least {_MIN_SAMPLE_CONVERSATIONS} conversations within 14 days (currently {count}).",
         }
 
     fixup = float(metrics.get("post_commit_fixup_rate") or 0.0)
@@ -800,8 +800,8 @@ def evaluate_gate_decision(metrics: dict[str, Any], current_mode: str) -> dict[s
             "severity": "warn",
             "red_metrics": red,
             "reason": (
-                "Fixup cao đi kèm Compliance Theater hoặc Gate Overhead lớn — nên tăng test coverage "
-                "và evidence thay vì siết thêm Lifecycle Gate."
+                "High post-commit fixup rate with elevated Compliance Theater or Gate Overhead — "
+                "strengthen test coverage and verification evidence instead of tightening Lifecycle Gate."
             ),
         }
 
@@ -811,7 +811,7 @@ def evaluate_gate_decision(metrics: dict[str, Any], current_mode: str) -> dict[s
             "label": "UPGRADE TO STRICT",
             "severity": "danger",
             "red_metrics": red,
-            "reason": f"{len(red)} chỉ số vượt ngưỡng đỏ ({', '.join(red)}) với Gate Overhead thấp ({overhead * 100:.1f}%).",
+            "reason": f"{len(red)} metrics exceeded red thresholds ({', '.join(red)}) with low Gate Overhead ({overhead * 100:.1f}%).",
         }
 
     if current_mode == "strict":
@@ -820,7 +820,7 @@ def evaluate_gate_decision(metrics: dict[str, Any], current_mode: str) -> dict[s
             "label": "KEEP STRICT",
             "severity": "ok",
             "red_metrics": red,
-            "reason": "Đang vận hành ổn định ở chế độ strict.",
+            "reason": "Operating stably in strict mode.",
         }
 
     return {
@@ -828,7 +828,7 @@ def evaluate_gate_decision(metrics: dict[str, Any], current_mode: str) -> dict[s
         "label": "KEEP TIERED",
         "severity": "ok",
         "red_metrics": red,
-        "reason": "Tỉ lệ bug lọt lưới và rework nằm trong ngưỡng an toàn của chế độ tiered.",
+        "reason": "Escaped-bug and rework rates are within healthy tiered mode thresholds.",
     }
 
 

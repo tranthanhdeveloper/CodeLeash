@@ -257,8 +257,43 @@ class TestDashboard(unittest.TestCase):
         rc = snap["repo_contexts"][0]
         self.assertEqual(rc["subagent_review_gate"], "on")
         self.assertEqual(rc["runbooks_count"], 1)
+        self.assertIn("deploy", rc["runbook_names"])
+        self.assertIn("policy_exists", rc)
+        self.assertIn("autonomy_mode", rc)
+        self.assertIn("sandbox_mode", rc)
         self.assertIn("visibilitychange", DASHBOARD_HTML)
         self.assertIn("repoContextsBox", DASHBOARD_HTML)
+
+    def test_dashboard_ui_is_english_only_and_modular(self) -> None:
+        import re
+        from codeleash.dashboard_ui import DASHBOARD_HTML as UI_HTML
+        from codeleash.telemetry import evaluate_gate_decision
+
+        self.assertIs(DASHBOARD_HTML, UI_HTML)
+        self.assertIn('<html lang="en">', DASHBOARD_HTML)
+        self.assertIn("Work &amp; Lifecycle", DASHBOARD_HTML)
+        self.assertIn("System &amp; Repo Standards", DASHBOARD_HTML)
+        self.assertIn("rootSwitcherBar", DASHBOARD_HTML)
+        self.assertIn("globalDefaultsCard", DASHBOARD_HTML)
+        self.assertIn("renderTasksSection", DASHBOARD_HTML)
+        self.assertNotIn("tab-tasks", DASHBOARD_HTML)
+        self.assertIn("convFilterBar", DASHBOARD_HTML)
+        self.assertIn("table-wrap", DASHBOARD_HTML)
+        self.assertIn("Gate Telemetry &amp; Tuning (14d)", DASHBOARD_HTML)
+
+        vi_re = re.compile(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]")
+        self.assertIsNone(vi_re.search(DASHBOARD_HTML), msg="Found non-English Vietnamese characters in DASHBOARD_HTML")
+
+        for mode in ("off", "tiered", "strict"):
+            for sample in (
+                {"conversations_count": 1},
+                {"conversations_count": 10, "post_commit_fixup_rate": 0.0, "patch_churn_ratio": 1.0, "avg_test_fix_loops": 0.5, "unplanned_scope_drift": 0.0, "deja_vu_rate": 0.0, "gate_overhead_rate": 0.05, "compliance_theater_index": 0.0},
+                {"conversations_count": 10, "post_commit_fixup_rate": 0.30, "patch_churn_ratio": 4.0, "avg_test_fix_loops": 3.0, "unplanned_scope_drift": 0.4, "deja_vu_rate": 0.2, "gate_overhead_rate": 0.05, "compliance_theater_index": 0.0},
+                {"conversations_count": 10, "post_commit_fixup_rate": 0.30, "patch_churn_ratio": 1.0, "avg_test_fix_loops": 1.0, "unplanned_scope_drift": 0.0, "deja_vu_rate": 0.0, "gate_overhead_rate": 0.50, "compliance_theater_index": 0.8},
+            ):
+                dec = evaluate_gate_decision(sample, mode)
+                self.assertIsNone(vi_re.search(str(dec.get("label", ""))), msg=str(dec))
+                self.assertIsNone(vi_re.search(str(dec.get("reason", ""))), msg=str(dec))
 
 
 if __name__ == "__main__":
