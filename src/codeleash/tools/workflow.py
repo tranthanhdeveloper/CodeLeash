@@ -718,12 +718,59 @@ def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     )
 
 
+_CONV_ENSURE_LOCK = threading.Lock()
+
+
+def _ensure_conversation_id(
+    explicit_cid: Any,
+    ctx: ToolContext,
+    project_dir: str,
+    *,
+    default_title: str = "",
+) -> tuple[str, bool]:
+    """Resolve an existing/reusable conversation_id or auto-create a canonical session conversation."""
+    with _CONV_ENSURE_LOCK:
+        cid = _resolve_conversation_id(
+            explicit_cid,
+            ctx,
+            project_dir=project_dir,
+            allow_reusable_lookup=True,
+        )
+        if cid:
+            return cid, False
+
+        git_branch = _detect_git_branch(project_dir, ctx)
+        client_name = str(getattr(ctx, "client_name", "") or "").strip()
+        meta: dict[str, Any] = {"mcp_pid": os.getpid(), "auto_created": True}
+        if client_name:
+            meta["client"] = client_name
+        repo_name = os.path.basename(project_dir.rstrip(os.sep)) or "repo"
+        title = (default_title or f"{repo_name} session").strip()[:160]
+        created = _store(ctx).upsert_conversation(
+            project_dir=project_dir,
+            conversation_id=None,
+            title=title,
+            git_branch=git_branch,
+            metadata=meta,
+        )
+        conv = created.get("conversation") if isinstance(created, dict) else None
+        new_cid = str(conv.get("conversation_id") or "") if isinstance(conv, dict) else ""
+        if not new_cid:
+            raise ValueError("Failed to auto-create conversation_id for session.")
+        _remember_session_conversation(ctx, project_dir, new_cid)
+        return new_cid, True
+
+
 def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
-    if not conversation_id:
-        raise ValueError("Missing required parameter: conversation_id.")
-    return _store(ctx).upsert_spec(
+    default_title = str(args.get("problem_statement") or "").strip()[:120]
+    conversation_id, auto_created = _ensure_conversation_id(
+        args.get("conversation_id"),
+        ctx,
+        project_dir,
+        default_title=default_title,
+    )
+    res = _store(ctx).upsert_spec(
         project_dir=project_dir,
         conversation_id=conversation_id,
         problem_statement=args.get("problem_statement"),
@@ -734,14 +781,22 @@ def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         status=args.get("status"),
         approved_by=args.get("approved_by"),
     )
+    if auto_created and isinstance(res, dict):
+        res["auto_created_conversation"] = True
+        res.setdefault("conversation_id", conversation_id)
+    return res
 
 
 def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
-    if not conversation_id:
-        raise ValueError("Missing required parameter: conversation_id.")
-    return _store(ctx).record_critique(
+    default_title = str(args.get("summary") or "").strip()[:120]
+    conversation_id, auto_created = _ensure_conversation_id(
+        args.get("conversation_id"),
+        ctx,
+        project_dir,
+        default_title=default_title,
+    )
+    res = _store(ctx).record_critique(
         project_dir=project_dir,
         conversation_id=conversation_id,
         summary=args.get("summary"),
@@ -750,16 +805,24 @@ def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         findings=args.get("findings") if isinstance(args.get("findings"), list) else None,
         decision=args.get("decision"),
     )
+    if auto_created and isinstance(res, dict):
+        res["auto_created_conversation"] = True
+        res.setdefault("conversation_id", conversation_id)
+    return res
 
 
 def _handle_acceptance_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    conversation_id = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir)
-    if not conversation_id:
-        raise ValueError("Missing required parameter: conversation_id.")
+    default_title = str(args.get("summary") or "").strip()[:120]
+    conversation_id, auto_created = _ensure_conversation_id(
+        args.get("conversation_id"),
+        ctx,
+        project_dir,
+        default_title=default_title,
+    )
     require_qg = bool(args.get("require_quality_gate", True))
     gate_status = _current_gate_status(project_dir, ctx) if require_qg else None
-    return _store(ctx).verify_acceptance(
+    res = _store(ctx).verify_acceptance(
         project_dir=project_dir,
         conversation_id=conversation_id,
         criteria_updates=args.get("criteria_updates") if isinstance(args.get("criteria_updates"), list) else None,
@@ -768,6 +831,10 @@ def _handle_acceptance_verify(args: dict[str, Any], ctx: ToolContext) -> dict[st
         require_quality_gate=require_qg,
         gate_status=gate_status,
     )
+    if auto_created and isinstance(res, dict):
+        res["auto_created_conversation"] = True
+        res.setdefault("conversation_id", conversation_id)
+    return res
 
 
 def register(registry: Registry) -> None:

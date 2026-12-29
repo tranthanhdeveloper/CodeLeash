@@ -219,6 +219,43 @@ class TestFullLifecycleGovernance(unittest.TestCase):
         self.assertEqual(conv["lifecycle"]["ac_verified"], 2)
         self.assertEqual(conv["lifecycle"]["ac_total"], 2)
 
+    def test_lifecycle_tools_auto_create_and_reuse_session_conversation_when_id_omitted(self) -> None:
+        # Calling spec_upsert without conversation_id on a fresh repo should auto-create a canonical conversation
+        spec_res = self._call(
+            "spec_upsert",
+            {
+                "project_dir": str(self.repo),
+                "problem_statement": "Harden disconnect diagnostics",
+                "acceptance_criteria": [
+                    {"id": "AC-1", "title": "No ValueError on omitted conversation_id", "verification": "unit_test"},
+                ],
+                "status": "approved",
+                "approved_by": "owner",
+            },
+        )
+        self.assertTrue(spec_res["ok"])
+        self.assertTrue(spec_res.get("auto_created_conversation"))
+        cid = spec_res.get("conversation_id")
+        self.assertTrue(cid)
+
+        # Calling critique_record without conversation_id should reuse the same session conversation
+        crit_res = self._call(
+            "critique_record",
+            {
+                "project_dir": str(self.repo),
+                "summary": "Concurrency review",
+                "decision": "approved",
+            },
+        )
+        self.assertTrue(crit_res["ok"])
+        self.assertFalse(crit_res.get("auto_created_conversation", False))
+
+        # Calling acceptance_verify without conversation_id should resolve cleanly (blocked on unverified AC, not ValueError)
+        acc_res = self._call("acceptance_verify", {"project_dir": str(self.repo)})
+        self.assertFalse(acc_res["ok"])
+        self.assertTrue(acc_res.get("blocked"))
+        self.assertEqual(len(acc_res.get("missing_criteria") or []), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,6 +118,10 @@ cat > "${PLIST_PATH}" <<EOF
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
   <key>StandardOutPath</key>
   <string>${STATE_DIR}/agent.stdout.log</string>
   <key>StandardErrorPath</key>

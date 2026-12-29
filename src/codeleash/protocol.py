@@ -73,9 +73,16 @@ class MCPServer:
         self.stdout = stdout or sys.stdout
         self._stdout_lock = threading.Lock()
         self._reload_lock = threading.RLock()
+        self._inflight_cond = threading.Condition(self._reload_lock)
+        self._inflight_count = 0
+        self._draining = False
         self._watcher: HotReloadWatcher | None = None
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="codeleash-rpc")
         self.client_info: dict[str, Any] = {}
+
+    def _snapshot_state(self) -> tuple[Registry, ServerConfig, RootGuard]:
+        with self._reload_lock:
+            return self.registry, self.config, self.guard
 
     def _server_log_path(self) -> Path:
         return self.config.audit_log_path.parent / "server.log"
@@ -126,97 +133,113 @@ class MCPServer:
         reload_code: bool = True,
         reload_config: bool = True,
         notify_client: bool = True,
+        drain_timeout_sec: float = 3.0,
     ) -> dict[str, Any]:
         """Atomically hot-reload modules, registry, and/or config.json without dropping stdio or running jobs."""
         t0 = time.perf_counter()
-        with self._reload_lock:
-            old_version = _current_version()
-            old_tools = {t["name"] for t in self.registry.list_tools()}
-            old_resources = {r["uri"] for r in self.registry.list_resources()}
-            old_prompts = {p["name"] for p in self.registry.list_prompts()}
-
-            reloaded_modules: list[str] = []
-            new_registry = self.registry
-            new_config = self.config
-
+        with self._inflight_cond:
+            self._draining = True
             try:
-                if reload_code:
-                    reloaded_modules, new_registry = reload_code_modules()
+                deadline = time.monotonic() + max(0.0, float(drain_timeout_sec))
+                while self._inflight_count > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._inflight_cond.wait(timeout=remaining)
+                inflight_remaining = self._inflight_count
 
+                old_version = _current_version()
+                old_tools = {t["name"] for t in self.registry.list_tools()}
+                old_resources = {r["uri"] for r in self.registry.list_resources()}
+                old_prompts = {p["name"] for p in self.registry.list_prompts()}
+
+                reloaded_modules: list[str] = []
+                new_registry = self.registry
+                new_config = self.config
+
+                try:
+                    if reload_code:
+                        reloaded_modules, new_registry = reload_code_modules()
+
+                    if reload_config:
+                        cfg_mod = importlib.import_module("codeleash.config")
+                        loader = getattr(cfg_mod, "load_config", load_config)
+                        cfg_path_arg = str(self.config.config_path) if self.config.config_path.is_file() else None
+                        new_config = loader(
+                            config_path_override=cfg_path_arg,
+                            cli_roots=list(self.config.cli_roots) or None,
+                        )
+                        # Preserve runtime watch setting if enabled via --watch
+                        if self.config.hot_reload and not new_config.hot_reload:
+                            new_config.hot_reload = True
+                        # If config file didn't exist (e.g. in-memory test config), preserve allowed_roots & audit_log_path
+                        if cfg_path_arg is None:
+                            new_config.allowed_roots = list(self.config.allowed_roots)
+                            new_config.audit_log_path = self.config.audit_log_path
+                except Exception as exc:
+                    log_stderr(f"Hot reload failed (kept previous state): {exc}")
+                    return {
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "rolled_back": True,
+                        "version": old_version,
+                        "tools_count": len(old_tools),
+                    }
+
+                # Atomic state swap — running services and async jobs remain untouched
+                self.registry = new_registry
                 if reload_config:
                     cfg_mod = importlib.import_module("codeleash.config")
-                    loader = getattr(cfg_mod, "load_config", load_config)
-                    cfg_path_arg = str(self.config.config_path) if self.config.config_path.is_file() else None
-                    new_config = loader(
-                        config_path_override=cfg_path_arg,
-                        cli_roots=list(self.config.cli_roots) or None,
-                    )
-                    # Preserve runtime watch setting if enabled via --watch
-                    if self.config.hot_reload and not new_config.hot_reload:
-                        new_config.hot_reload = True
-                    # If config file didn't exist (e.g. in-memory test config), preserve allowed_roots & audit_log_path
-                    if cfg_path_arg is None:
-                        new_config.allowed_roots = list(self.config.allowed_roots)
-                        new_config.audit_log_path = self.config.audit_log_path
-            except Exception as exc:
-                log_stderr(f"Hot reload failed (kept previous state): {exc}")
+                    guard_cls = getattr(cfg_mod, "RootGuard", RootGuard)
+                    self.config = new_config
+                    self.guard = guard_cls(new_config)
+                    self.runner.config = new_config
+                    self.services.config = new_config
+                    self.jobs.config = new_config
+
+                new_version = _current_version()
+                new_tools = {t["name"] for t in self.registry.list_tools()}
+                new_resources = {r["uri"] for r in self.registry.list_resources()}
+                new_prompts = {p["name"] for p in self.registry.list_prompts()}
+
+                notified: list[str] = []
+                if notify_client:
+                    for method in (
+                        "notifications/tools/list_changed",
+                        "notifications/resources/list_changed",
+                        "notifications/prompts/list_changed",
+                    ):
+                        self.send_notification(method)
+                        notified.append(method)
+
+                duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+                log_stderr(
+                    f"Hot reload OK ({duration_ms}ms) | v{old_version} -> v{new_version} | "
+                    f"modules={len(reloaded_modules)} tools={len(new_tools)}"
+                )
                 return {
-                    "ok": False,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "rolled_back": True,
-                    "version": old_version,
-                    "tools_count": len(old_tools),
+                    "ok": True,
+                    "version_before": old_version,
+                    "version": new_version,
+                    "reloaded_code": reload_code,
+                    "reloaded_config": reload_config,
+                    "reloaded_modules_count": len(reloaded_modules),
+                    "tools_count": len(new_tools),
+                    "tools_added": sorted(new_tools - old_tools),
+                    "tools_removed": sorted(old_tools - new_tools),
+                    "resources_count": len(new_resources),
+                    "resources_added": sorted(new_resources - old_resources),
+                    "prompts_count": len(new_prompts),
+                    "prompts_added": sorted(new_prompts - old_prompts),
+                    "allowed_roots": list(self.config.allowed_roots),
+                    "notified": notified,
+                    "inflight_drained": inflight_remaining == 0,
+                    "inflight_remaining": inflight_remaining,
+                    "duration_ms": duration_ms,
                 }
-
-            # Atomic state swap — running services and async jobs remain untouched
-            self.registry = new_registry
-            if reload_config:
-                cfg_mod = importlib.import_module("codeleash.config")
-                guard_cls = getattr(cfg_mod, "RootGuard", RootGuard)
-                self.config = new_config
-                self.guard = guard_cls(new_config)
-                self.runner.config = new_config
-                self.services.config = new_config
-                self.jobs.config = new_config
-
-            new_version = _current_version()
-            new_tools = {t["name"] for t in self.registry.list_tools()}
-            new_resources = {r["uri"] for r in self.registry.list_resources()}
-            new_prompts = {p["name"] for p in self.registry.list_prompts()}
-
-            notified: list[str] = []
-            if notify_client:
-                for method in (
-                    "notifications/tools/list_changed",
-                    "notifications/resources/list_changed",
-                    "notifications/prompts/list_changed",
-                ):
-                    self.send_notification(method)
-                    notified.append(method)
-
-            duration_ms = round((time.perf_counter() - t0) * 1000, 1)
-            log_stderr(
-                f"Hot reload OK ({duration_ms}ms) | v{old_version} -> v{new_version} | "
-                f"modules={len(reloaded_modules)} tools={len(new_tools)}"
-            )
-            return {
-                "ok": True,
-                "version_before": old_version,
-                "version": new_version,
-                "reloaded_code": reload_code,
-                "reloaded_config": reload_config,
-                "reloaded_modules_count": len(reloaded_modules),
-                "tools_count": len(new_tools),
-                "tools_added": sorted(new_tools - old_tools),
-                "tools_removed": sorted(old_tools - new_tools),
-                "resources_count": len(new_resources),
-                "resources_added": sorted(new_resources - old_resources),
-                "prompts_count": len(new_prompts),
-                "prompts_added": sorted(new_prompts - old_prompts),
-                "allowed_roots": list(self.config.allowed_roots),
-                "notified": notified,
-                "duration_ms": duration_ms,
-            }
+            finally:
+                self._draining = False
+                self._inflight_cond.notify_all()
 
     def start_watcher(self, poll_interval: float = 1.5) -> None:
         if self._watcher is not None:
@@ -305,16 +328,19 @@ class MCPServer:
             return
 
         if method == "tools/list":
-            self.send_result(req_id, {"tools": self.registry.list_tools()})
+            registry, _, _ = self._snapshot_state()
+            self.send_result(req_id, {"tools": registry.list_tools()})
             return
 
         if method == "prompts/list":
-            self.send_result(req_id, {"prompts": self.registry.list_prompts()})
+            registry, _, _ = self._snapshot_state()
+            self.send_result(req_id, {"prompts": registry.list_prompts()})
             return
 
         if method == "prompts/get":
             name = params.get("name", "")
-            spec = self.registry.get_prompt(name)
+            registry, _, _ = self._snapshot_state()
+            spec = registry.get_prompt(name)
             if spec is None:
                 self.send_error(req_id, -32602, f"Unknown prompt: {name}")
                 return
@@ -329,7 +355,8 @@ class MCPServer:
             return
 
         if method == "resources/list":
-            self.send_result(req_id, {"resources": self.registry.list_resources()})
+            registry, _, _ = self._snapshot_state()
+            self.send_result(req_id, {"resources": registry.list_resources()})
             return
 
         if method == "resources/read":
@@ -351,14 +378,22 @@ class MCPServer:
 
     def _dispatch_resource_read(self, req_id: Any, params: dict[str, Any]) -> None:
         uri = params.get("uri", "")
-        spec = self.registry.get_resource(uri)
+        with self._inflight_cond:
+            while self._draining:
+                self._inflight_cond.wait()
+            registry = self.registry
+            config = self.config
+            guard = self.guard
+            spec = registry.get_resource(uri)
+            if spec is not None:
+                self._inflight_count += 1
         if spec is None:
             self.send_error(req_id, -32602, f"Unknown resource URI: {uri}")
             return
         try:
             ctx = ToolContext(
-                config=self.config,
-                guard=self.guard,
+                config=config,
+                guard=guard,
                 runner=self.runner,
                 services=self.services,
                 jobs=self.jobs,
@@ -386,31 +421,47 @@ class MCPServer:
                 self._server_log_path(),
             )
             self.send_error(req_id, -32000, f"Resource read failed: {exc}")
+        finally:
+            with self._inflight_cond:
+                self._inflight_count = max(0, self._inflight_count - 1)
+                if self._inflight_count == 0:
+                    self._inflight_cond.notify_all()
 
     def _dispatch_tool_call(self, req_id: Any, params: dict[str, Any]) -> None:
         name = params.get("name", "")
         arguments = params.get("arguments") or {}
         meta = params.get("_meta") or {}
         progress_token = meta.get("progressToken")
+        track_inflight = name != "reload_server"
 
-        spec = self.registry.get_tool(name)
+        with self._inflight_cond:
+            if track_inflight:
+                while self._draining:
+                    self._inflight_cond.wait()
+            registry = self.registry
+            config = self.config
+            guard = self.guard
+            spec = registry.get_tool(name)
+            if spec is not None and track_inflight:
+                self._inflight_count += 1
+
         if spec is None:
             self.send_error(req_id, -32602, f"Unknown tool: {name}")
             return
 
-        ctx = ToolContext(
-            config=self.config,
-            guard=self.guard,
-            runner=self.runner,
-            services=self.services,
-            jobs=self.jobs,
-            req_id=req_id,
-            on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
-            on_reload=self.hot_reload,
-            client_name=str(self.client_info.get("name") or ""),
-            meta=meta if isinstance(meta, dict) else {},
-        )
         try:
+            ctx = ToolContext(
+                config=config,
+                guard=guard,
+                runner=self.runner,
+                services=self.services,
+                jobs=self.jobs,
+                req_id=req_id,
+                on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
+                on_reload=self.hot_reload,
+                client_name=str(self.client_info.get("name") or ""),
+                meta=meta if isinstance(meta, dict) else {},
+            )
             payload = spec.handler(arguments, ctx)
             is_err = not bool(payload.get("ok", True))
             extra_blocks: list[dict[str, Any]] = []
@@ -448,6 +499,12 @@ class MCPServer:
                     "isError": True,
                 },
             )
+        finally:
+            if track_inflight:
+                with self._inflight_cond:
+                    self._inflight_count = max(0, self._inflight_count - 1)
+                    if self._inflight_count == 0:
+                        self._inflight_cond.notify_all()
 
     def shutdown(self) -> None:
         self.stop_watcher()

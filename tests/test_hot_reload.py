@@ -131,6 +131,87 @@ class TestHotReload(unittest.TestCase):
         finally:
             watcher.stop()
 
+    def test_hot_reload_drains_inflight_tool_call_without_race_or_deadlock(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        reload_done = threading.Event()
+        reload_result: dict = {}
+
+        def _slow_tool(_args: dict, _ctx: object) -> dict:
+            started.set()
+            release.wait(timeout=2.0)
+            return {"ok": True, "done": True}
+
+        self.server.registry.register_tool(
+            name="_test_slow_drain",
+            description="Test slow tool for inflight drain",
+            input_schema={"type": "object", "properties": {}},
+            annotations={"readOnlyHint": True},
+            handler=_slow_tool,
+        )
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "_test_slow_drain", "arguments": {}},
+            },
+            threaded=True,
+        )
+        self.assertTrue(started.wait(timeout=2.0), "Slow tool did not start")
+
+        def _run_reload() -> None:
+            reload_result.update(
+                self.server.hot_reload(
+                    reload_code=False,
+                    reload_config=True,
+                    notify_client=False,
+                    drain_timeout_sec=2.0,
+                )
+            )
+            reload_done.set()
+
+        t = threading.Thread(target=_run_reload, daemon=True)
+        t.start()
+        # Reload should wait while slow tool is in-flight
+        self.assertFalse(reload_done.wait(timeout=0.15))
+
+        # A new RPC arriving while draining should wait for reload instead of starving the drain
+        queued_ran = threading.Event()
+        self.server.registry.register_tool(
+            name="_test_queued_after_drain",
+            description="Test tool queued during drain",
+            input_schema={"type": "object", "properties": {}},
+            annotations={"readOnlyHint": True},
+            handler=lambda _a, _c: (queued_ran.set() or {"ok": True}),
+        )
+        self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": "_test_queued_after_drain", "arguments": {}},
+            },
+            threaded=True,
+        )
+        self.assertFalse(queued_ran.wait(timeout=0.1), "Queued RPC should wait while draining")
+
+        release.set()
+        self.assertTrue(reload_done.wait(timeout=2.0), "hot_reload did not finish after drain")
+        t.join(timeout=1.0)
+        self.assertTrue(queued_ran.wait(timeout=2.0), "Queued RPC did not resume after hot_reload")
+        self.assertTrue(reload_result.get("ok"))
+        self.assertTrue(reload_result.get("inflight_drained"))
+        self.assertEqual(reload_result.get("inflight_remaining"), 0)
+
+    def test_install_mac_plist_has_interactive_process_type_and_throttle_interval(self) -> None:
+        install_script = Path(__file__).resolve().parents[1] / "scripts" / "install_mac.sh"
+        content = install_script.read_text(encoding="utf-8")
+        self.assertIn("<key>ProcessType</key>", content)
+        self.assertIn("<string>Interactive</string>", content)
+        self.assertIn("<key>ThrottleInterval</key>", content)
+        self.assertIn("<integer>5</integer>", content)
+
 
 if __name__ == "__main__":
     unittest.main()
