@@ -88,6 +88,9 @@ class TestFullLifecycleGovernance(unittest.TestCase):
         )
         self.assertTrue(wf["ok"])
         wf_id = wf["workflow"]["workflow_id"]
+        self.assertTrue(wf["workflow"]["next_action"]["ask_user"])
+        self.assertEqual(wf["workflow"]["next_action"]["action"], "request_approval")
+        self.assertTrue(wf["workflow"]["requires_user_decision"])
 
         # 1. Attempting to close requirements_spec before spec_approved must be blocked by Stop-Gate
         blocked_spec = self._call("workflow_advance", {"workflow_id": wf_id, "step_id": "requirements_spec", "outcome": "done"})
@@ -255,6 +258,108 @@ class TestFullLifecycleGovernance(unittest.TestCase):
         self.assertFalse(acc_res["ok"])
         self.assertTrue(acc_res.get("blocked"))
         self.assertEqual(len(acc_res.get("missing_criteria") or []), 1)
+
+    def test_plan_validate_requests_approval_on_high_risk_technical_changes(self) -> None:
+        # Routine single-file edit should stay autonomous (ask_user=False)
+        routine = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "tasks": [{"id": "t1", "title": "Tweak helper", "target_files": ["main.py"]}],
+            },
+        )
+        self.assertTrue(routine["ok"])
+        self.assertFalse(routine["requires_user_decision"])
+        self.assertEqual(routine["approval_triggers"], [])
+        self.assertFalse(routine["next_action"]["ask_user"])
+
+        # Schema migration + dependency change should force ask_user=True & requires_user_decision=True
+        risky = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "title": "Add DB migration and dependency",
+                        "target_files": ["migrations/001_init.sql", "pyproject.toml"],
+                    }
+                ],
+            },
+        )
+        self.assertTrue(risky["ok"])
+        self.assertTrue(risky["requires_user_decision"])
+        kinds = {t["kind"] for t in risky["approval_triggers"]}
+        self.assertIn("schema_or_migration", kinds)
+        self.assertIn("dependency_change", kinds)
+        self.assertTrue(risky["next_action"]["ask_user"])
+        self.assertEqual(risky["next_action"]["action"], "request_approval")
+
+        # High blast radius (>= 6 target files) should also require approval
+        wide = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "title": "Refactor across 6 files",
+                        "target_files": [f"src/mod_{i}.py" for i in range(6)],
+                    }
+                ],
+            },
+        )
+        self.assertTrue(wide["ok"])
+        self.assertTrue(wide["requires_user_decision"])
+        self.assertIn("high_blast_radius", {t["kind"] for t in wide["approval_triggers"]})
+        self.assertTrue(wide["approval_triggers"][0]["files"])
+        self.assertTrue(wide["next_action"]["ask_user"])
+
+        # Auth/security/deploy filename matches should trigger auth_security_or_deploy
+        sec = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "tasks": [
+                    {
+                        "id": "t1",
+                        "title": "Update auth middleware and prod Dockerfile",
+                        "target_files": ["src/auth_middleware.ts", "Dockerfile.prod"],
+                    }
+                ],
+            },
+        )
+        self.assertTrue(sec["ok"])
+        self.assertTrue(sec["requires_user_decision"])
+        self.assertIn("auth_security_or_deploy", {t["kind"] for t in sec["approval_triggers"]})
+
+        # Explicit require_user_approval=True forces request_approval even for routine 1-file edit
+        explicit = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "require_user_approval": True,
+                "tasks": [{"id": "t1", "title": "Need signoff", "target_files": ["main.py"]}],
+            },
+        )
+        self.assertTrue(explicit["ok"])
+        self.assertTrue(explicit["requires_user_decision"])
+        self.assertTrue(explicit["next_action"]["ask_user"])
+        self.assertEqual(explicit["next_action"]["action"], "request_approval")
+
+        # Duplicate target path spellings across tasks should be deduplicated and not inflate blast radius
+        dedup = self._call(
+            "plan_validate",
+            {
+                "project_dir": str(self.repo),
+                "tasks": [
+                    {"id": "t1", "target_files": ["./main.py", "main.py", "./main.py"]},
+                    {"id": "t2", "target_files": ["main.py", "./main.py", "main.py"]},
+                ],
+            },
+        )
+        self.assertTrue(dedup["ok"])
+        self.assertFalse(dedup["requires_user_decision"])
 
 
 if __name__ == "__main__":

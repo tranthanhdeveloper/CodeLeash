@@ -594,7 +594,7 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
 
     for rel in all_target_files:
         try:
-            abs_path = ctx.guard.resolve_file(rel, base_dir=project_dir)
+            abs_path = ctx.guard.resolve_new_file(rel, base_dir=project_dir)
             rel_norm = os.path.relpath(abs_path, project_dir).replace(os.sep, "/")
             resolved_target_set.add(rel_norm)
         except Exception as exc:
@@ -662,6 +662,12 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         )
 
     has_errors = any(i["severity"] == "error" for i in issues)
+    approval_triggers = (
+        []
+        if has_errors
+        else _detect_technical_approval_triggers(sorted(resolved_target_set), missing_impact_files)
+    )
+    requires_user_decision = bool(approval_triggers) or bool(args.get("require_user_approval", False))
     if not has_errors:
         record_plan_validated(
             ctx.config.audit_log_path.parent,
@@ -671,14 +677,25 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
             git_branch=_detect_git_branch(project_dir, ctx),
             explicit_cid=_extract_meta_conversation_id(ctx),
         )
-    next_action = (
-        build_next_action(
+    if has_errors:
+        next_action = build_next_action(
             action="revise_plan",
             ask_user=False,
             reason="Fix error-level DAG or path issues before starting execution.",
         )
-        if has_errors
-        else build_next_action(
+    elif requires_user_decision:
+        trigger_kinds = ", ".join(t["kind"] for t in approval_triggers) or "explicit_request"
+        next_action = build_next_action(
+            action="request_approval",
+            ask_user=True,
+            recommended_tools=["spec_upsert", "critique_record"],
+            reason=(
+                f"Technical solution approval required ({trigger_kinds}). "
+                "Present the proposed approach, trade-offs, and risks, and ask the user to approve before editing code."
+            ),
+        )
+    else:
+        next_action = build_next_action(
             action="start_execution",
             ask_user=False,
             recommended_tools=["workflow_start", "task_upsert"],
@@ -688,7 +705,6 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
                 else "Plan validated."
             ),
         )
-    )
 
     return {
         "ok": not has_errors,
@@ -696,6 +712,8 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         "valid_dag": dag_check["ok"],
         "task_count": len(normalized),
         "ready_task_ids": ready_task_ids,
+        "requires_user_decision": requires_user_decision and not has_errors,
+        "approval_triggers": approval_triggers,
         "issues": issues,
         "missing_impact_files": missing_impact_files[:20],
         "scoped_policy_rules": scoped_policy_rules,
@@ -703,6 +721,114 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         "suggested_gates": suggested_gates,
         "next_action": next_action,
     }
+
+
+_DEPENDENCY_BASENAMES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "cargo.toml",
+    "cargo.lock",
+    "package.swift",
+    "go.mod",
+    "go.sum",
+    "gemfile",
+    "gemfile.lock",
+    "podfile",
+    "podfile.lock",
+    "composer.json",
+    "composer.lock",
+})
+
+_SEC_DEPLOY_TOKENS = frozenset({
+    "auth",
+    "security",
+    "rbac",
+    "iam",
+    "oauth",
+    "jwt",
+    "deploy",
+    "k8s",
+    "terraform",
+    "helm",
+})
+
+
+def _detect_technical_approval_triggers(
+    target_files: list[str],
+    missing_impact_files: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically detect plan changes that require user approval of the technical solution."""
+    schema_files: list[str] = []
+    dep_files: list[str] = []
+    sec_deploy_files: list[str] = []
+
+    for raw in target_files:
+        norm = raw.replace("\\", "/").lower()
+        base = os.path.basename(norm)
+        parts = set(norm.split("/"))
+        stem = os.path.splitext(base)[0]
+        stem_tokens = {tok for tok in stem.replace("-", "_").replace(".", "_").split("_") if tok}
+        if (
+            "migrations" in parts
+            or "alembic" in parts
+            or norm.endswith(".sql")
+            or norm.endswith("schema.prisma")
+            or "prisma/schema" in norm
+        ):
+            schema_files.append(raw)
+        if base in _DEPENDENCY_BASENAMES or (
+            base.startswith("requirements") and base.endswith((".txt", ".in"))
+        ):
+            dep_files.append(raw)
+        if (
+            base == "dockerfile"
+            or base.startswith("dockerfile.")
+            or (base.startswith("docker-compose") and base.endswith((".yml", ".yaml")))
+            or base in {"compose.yml", "compose.yaml", ".gitlab-ci.yml", "wrangler.toml", "wrangler.json"}
+            or norm.endswith((".tf", ".tfvars"))
+            or ".github/workflows/" in norm
+            or bool(parts & _SEC_DEPLOY_TOKENS)
+            or bool(stem_tokens & _SEC_DEPLOY_TOKENS)
+        ):
+            sec_deploy_files.append(raw)
+
+    triggers: list[dict[str, Any]] = []
+    if schema_files:
+        triggers.append({
+            "kind": "schema_or_migration",
+            "reason": "Plan modifies database schema or migration files; obtain user approval before editing.",
+            "files": schema_files[:10],
+        })
+    if dep_files:
+        triggers.append({
+            "kind": "dependency_change",
+            "reason": "Plan modifies dependency or runtime manifest files; obtain user approval before editing.",
+            "files": dep_files[:10],
+        })
+    if sec_deploy_files:
+        triggers.append({
+            "kind": "auth_security_or_deploy",
+            "reason": "Plan touches auth, security, CI/CD, or deployment configuration; obtain user approval before editing.",
+            "files": sec_deploy_files[:10],
+        })
+    if len(target_files) >= 6 or len(missing_impact_files) >= 5:
+        impact_list = [str(item.get("file") or "") for item in missing_impact_files[:10] if item.get("file")]
+        triggers.append({
+            "kind": "high_blast_radius",
+            "reason": (
+                f"Plan spans {len(target_files)} target file(s) with {len(missing_impact_files)} "
+                "unlisted importing file(s); ask the user to confirm the technical approach."
+            ),
+            "files": impact_list or target_files[:10],
+        })
+    return triggers
 
 
 def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -1076,6 +1202,11 @@ def register(registry: Registry) -> None:
             "properties": {
                 "project_dir": {"type": "string"},
                 "check_impact": {"type": "boolean", "default": True, "description": "Run symbol/import blast-radius check for existing target_files."},
+                "require_user_approval": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly require user approval of the technical solution before editing.",
+                },
                 "tasks": {
                     "type": "array",
                     "description": "Proposed task list to validate against the repository.",

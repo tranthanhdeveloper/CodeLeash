@@ -211,13 +211,14 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "id": "requirements_spec",
             "title": "Analyze requirements, scope, and Acceptance Criteria",
             "recommended_tools": ["detect_project", "project_overview", "spec_upsert"],
-            "ask_user": False,
+            "ask_user": True,
             "depends_on": [],
             "gate_level": "hard_gate",
             "done_when": ["spec_approved"],
             "instruction": (
                 "Record problem statement, goals, non-goals, constraints, and testable Acceptance Criteria via "
-                "spec_upsert(status='approved') before planning or coding."
+                "spec_upsert(status='draft'), then pause and ask the user to approve the scope/solution before "
+                "setting status='approved' and advancing."
             ),
         },
         {
@@ -234,13 +235,14 @@ WORKFLOW_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "id": "technical_critique",
             "title": "Adversarial technical critique & risk review",
             "recommended_tools": ["critique_record", "get_symbol_impact", "search_bug_lessons"],
-            "ask_user": False,
+            "ask_user": True,
             "depends_on": ["technical_plan"],
             "gate_level": "hard_gate",
             "done_when": ["critique_passed"],
             "instruction": (
                 "Stress-test the design for edge cases, security, concurrency, and regressions via critique_record. "
-                "Resolve all blocker findings before setting decision='approved'."
+                "Resolve blocker findings, present trade-offs/risks, and ask the user to approve the technical solution "
+                "before moving to implement."
             ),
         },
         {

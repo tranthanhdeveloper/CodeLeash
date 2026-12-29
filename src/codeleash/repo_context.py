@@ -41,6 +41,7 @@ AUTONOMY_POLICY: dict[str, Any] = {
         "merging into main/master or force-push",
         "destructive deletion of user data/volumes",
         "missing credentials/secrets or external auth wall",
+        "technical solution & architecture decisions requiring user approval (DB schema/migrations, new dependencies, auth/security/deploy config, high-blast-radius changes, or plan_validate requires_user_decision=true)",
         "genuine product/architecture ambiguity",
     ],
 }
