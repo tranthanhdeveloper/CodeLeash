@@ -1,0 +1,33 @@
+User-agent: *
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+Sitemap: https://codeleash.tranvanthanh.com/sitemap.xml
+# LLM Discovery Index: https://codeleash.tranvanthanh.com/llms.txt
+# LLM Full Reference: https://codeleash.tranvanthanh.com/llms-full.txt

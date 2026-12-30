@@ -1,0 +1,1209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CodeLeash — Fail-Closed macOS MCP Server for AI Agents</title>
+  <meta name="description" content="100% local, zero-dependency Python macOS MCP server (MIT, 108 tools) with independent subagent review, atomic patching, and repo guards for Gemini, Claude &amp; Cursor." />
+  <meta name="author" content="Trần Văn Thành" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+  <meta name="theme-color" content="#07090f" />
+  <link rel="canonical" href="https://codeleash.tranvanthanh.com/" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <link rel="alternate" type="text/plain" href="https://codeleash.tranvanthanh.com/llms.txt" title="CodeLeash LLMs Summary" />
+  <link rel="alternate" type="text/plain" href="/llms-full.txt" title="CodeLeash LLMs Full Documentation" />
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="CodeLeash" />
+  <meta property="og:title" content="CodeLeash — Fail-Closed macOS MCP Server for AI Agents" />
+  <meta property="og:description" content="100% local, zero-dependency macOS MCP server (MIT, 108 tools) that turns Gemini, Claude, Codex, and Cursor into disciplined fail-closed engineering workflows." />
+  <meta property="og:url" content="https://codeleash.tranvanthanh.com/" />
+  <meta property="og:image" content="/assets/og.svg" />
+  <meta property="og:image:type" content="image/svg+xml" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="CodeLeash v4.4.0 — Fail-Closed macOS MCP Server for AI Coding Agents" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="CodeLeash — Fail-Closed macOS MCP Server for AI Agents" />
+  <meta name="twitter:description" content="Pure Python 3.9+ stdlib, 0 dependencies, 108 MCP tools, mandatory independent subagent code review, atomic 30-file batch patching, and Mission Control UI." />
+  <meta name="twitter:image" content="/assets/og.svg" />
+
+  <!-- Typography (non-blocking display=swap) -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/styles.css" />
+
+  <!-- Structured Data for Search Engines & AI Search (GEO/AEO) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "CodeLeash",
+        "alternateName": "CodeLeash MCP Server",
+        "url": "https://codeleash.tranvanthanh.com/",
+        "codeRepository": "https://github.com/tranthanhdeveloper/CodeLeash",
+        "downloadUrl": "https://github.com/tranthanhdeveloper/CodeLeash/releases/latest",
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "Model Context Protocol (MCP) Server",
+        "operatingSystem": "macOS",
+        "softwareVersion": "4.4.0",
+        "programmingLanguage": "Python 3.9+ (Standard Library Only)",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "description": "100% local, zero-dependency open-source MIT macOS MCP server (pure Python 3.9+ stdlib, 108 tools, 13 resources, 5 prompts, 191 passing tests) enforcing fail-closed engineering gates, mandatory independent subagent code review, transactional 30-file patching, 4-layer repo context, and native Xcode/Docker/Git pipelines for AI coding agents.",
+        "featureList": [
+          "108 MCP Tools, 13 Live MCP Resources, and 5 Built-in MCP Prompts over JSON-RPC 2.0 stdio",
+          "Zero external dependencies — pure Python 3.9+ standard library",
+          "4-Layer Per-Repo Context Engine with deterministic fail-closed operational guards",
+          "Mandatory Independent Subagent Code Review Gate blocking git_push and github_pr_create",
+          "Transactional apply_batch_patch across up to 30 files with automatic rollback on compliance violations",
+          "Anti-Rot Bug Memory anchored to files and symbols with 60-day staleness pruning",
+          "Unsandboxed macOS LaunchAgent daemon for Xcode, iOS Simulator, Docker, Git, and GitHub CLI",
+          "Mission Control local Web UI dashboard with live SVG Workflow and Task DAGs"
+        ],
+        "author": {
+          "@type": "Person",
+          "name": "Trần Văn Thành",
+          "url": "https://tranvanthanh.com/"
+        },
+        "isPartOf": {
+          "@type": "WebSite",
+          "url": "https://tranvanthanh.com/"
+        }
+      },
+      {
+        "@type": "HowTo",
+        "name": "Install and connect CodeLeash on macOS in 60 seconds",
+        "description": "Download the latest CodeLeash macOS release archive, run the zero-dependency installer to copy runtime files to ~/.local/share/codeleash and register the LaunchAgent daemon, connect your AI client via MCP, and launch Mission Control.",
+        "totalTime": "PT1M",
+        "tool": [
+          { "@type": "HowToTool", "name": "macOS with Python 3.9+" },
+          { "@type": "HowToTool", "name": "MCP-compatible AI client (Gemini, Claude Desktop, Claude Code, Codex CLI, or Cursor)" }
+        ],
+        "step": [
+          {
+            "@type": "HowToStep",
+            "position": 1,
+            "name": "Download and extract the latest macOS release",
+            "text": "Download codeleash-v4.4.0-macos.tar.gz from GitHub Releases (https://github.com/tranthanhdeveloper/CodeLeash/releases/latest) and extract with tar -xzf codeleash-v4.4.0-macos.tar.gz."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 2,
+            "name": "Run the macOS installer",
+            "text": "Execute ./scripts/install_mac.sh inside codeleash-v4.4.0 to install into ~/.local/share/codeleash, generate a 256-bit local token, and start the macOS LaunchAgent."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 3,
+            "name": "Connect your MCP AI client",
+            "text": "Register ~/.local/bin/codeleash-mcp in Gemini CLI/Desktop, Claude Code, Claude Desktop, Cursor, or OpenAI Codex CLI."
+          },
+          {
+            "@type": "HowToStep",
+            "position": 4,
+            "name": "Launch Mission Control dashboard",
+            "text": "Run ~/.local/bin/codeleash --dashboard to open the live local web observability UI on 127.0.0.1:47822."
+          }
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is CodeLeash and how is it different from system prompts or CLAUDE.md rules?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "System prompts and markdown rules are advisory—AI agents frequently forget them after context compaction or ignore them under pressure. CodeLeash is a deterministic, fail-closed macOS MCP server that enforces engineering rules at the tool boundary: it physically blocks unreviewed git pushes, rolls back non-compliant patches atomically, blocks forbidden commands or protected paths, and automatically injects repo context and bug lessons on file read."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which AI coding clients work with CodeLeash?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "CodeLeash speaks standard Model Context Protocol (MCP) JSON-RPC 2.0 over stdio and works out of the box with Gemini Desktop and Gemini CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and ChatGPT Desktop on macOS."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does CodeLeash require external Python packages, cloud accounts, or paid API keys?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. CodeLeash is 100% local, open-source under the MIT license, costs $0 extra, and uses pure Python 3.9+ standard library with zero external pip dependencies."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does the Mandatory Independent Subagent Code Review Gate work?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Enabled by default, the review gate blocks git_push and github_pr_create until subagent_review_prepare builds a diff brief, an independent fresh read-only subagent audits the exact diff, and subagent_review_record stamps the workspace fingerprint. Self-review is rejected automatically, and editing even a single line invalidates the stamp."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why does CodeLeash run a macOS LaunchAgent daemon?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Desktop AI sandboxes often block or time out native macOS toolchains. CodeLeash bridges stdio MCP calls over localhost (127.0.0.1:47821, 256-bit 0600 bearer token) to an unsandboxed macOS LaunchAgent so xcodebuild, iOS Simulator screenshots, docker compose, git, gh, and node scripts run natively without timeouts and survive client restarts."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does CodeLeash protect secrets, main branches, and local files?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Every path passes through a strict RootGuard using os.path.realpath() to prevent symlink or ../ traversal outside approved roots. All commands execute with shell=False argv arrays, .env and private key files are blocked, secrets are redacted from logs, and git_push hard-blocks main, master, --force, --no-verify, and already-merged PR branches."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What is Anti-Rot Bug Memory?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Anti-Rot Bug Memory stores verified bug lessons anchored to real file paths, symbols, or error signatures along with a mandatory instead_do alternative. Whenever an agent reads an anchored file, CodeLeash injects the warning automatically, and lessons older than 60 days or tied to deleted files are pruned so memory never rots."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does CodeLeash slow down simple 1-file fixes?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. The Smart Tiered Lifecycle Gate introduces zero ceremony for trivial 1–2 file fixes while automatically activating Spec, Adversarial Critique, Acceptance Verification, and Compliance Gates on larger multi-file or architectural changes."
+            }
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "tranvanthanh.com",
+            "item": "https://tranvanthanh.com/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "CodeLeash",
+            "item": "https://codeleash.tranvanthanh.com/"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+  <!-- Google Analytics 4 (auto-skipped on localhost) -->
+  <script>
+    (function () {
+      var host = location.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1') return;
+      var s = document.createElement('script');
+      s.async = true;
+      s.src = 'https://www.googletagmanager.com/gtag/js?id=G-BVMKFY8E0E';
+      document.head.appendChild(s);
+      window.dataLayer = window.dataLayer || [];
+      function gtag() { window.dataLayer.push(arguments); }
+      window.gtag = gtag;
+      gtag('js', new Date());
+      gtag('config', 'G-BVMKFY8E0E');
+      window.addEventListener('hashchange', function () {
+        gtag('event', 'page_view', {
+          page_path: location.pathname + location.hash,
+          page_location: location.href
+        });
+      });
+      document.addEventListener('click', function (e) {
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var u;
+        try { u = new URL(a.href, location.href); } catch (_) { return; }
+        var h = u.hostname.toLowerCase();
+        if (h === 'github.com' && u.pathname.toLowerCase().indexOf('/tranthanhdeveloper/codeleash') === 0) {
+          gtag('event', 'store_click', { product_name: 'codeleash', store_type: 'github', link_url: u.href });
+        } else if (h === 'buymeacoffee.com') {
+          gtag('event', 'support_click', { product_name: 'codeleash', link_url: u.href });
+        }
+      }, true);
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="/" aria-label="CodeLeash Home">
+        <img src="/assets/favicon.svg" alt="CodeLeash logo" width="30" height="30" />
+        <span>CodeLeash</span>
+        <span class="brand-version">v4.4.0</span>
+      </a>
+
+      <nav id="nav-links" class="nav-links" aria-label="Primary navigation">
+        <a href="#architecture">Architecture</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#tools">Tools</a>
+        <a href="#quickstart">Install</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-hub btn-sm" href="https://tranvanthanh.com/" title="Back to tranvanthanh.com hub">Hub ↗</a>
+        <a class="btn btn-bmc btn-sm" href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer" aria-label="Support CodeLeash on Buy Me a Coffee">☕ Coffee</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <button id="nav-toggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>macOS MCP Server · MIT Open Source · Pure Python 3.9+ Stdlib</span>
+          </div>
+          <h1 id="hero-title">Prompts beg.<br /><span class="gradient-text">CodeLeash enforces.</span></h1>
+          <p class="hero-lead">
+            A <strong>100% local, zero-dependency macOS MCP server</strong> that turns AI coding agents into disciplined, fail-closed engineering workflows—with mandatory independent subagent code review, transactional 30-file patching, 4-layer repo context guards, and a live Mission Control dashboard.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Download v4.4.0 ↗</a>
+            <a class="btn btn-secondary" href="#quickstart">60s Install</a>
+            <a class="btn btn-ghost" href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          </div>
+          <div class="clients-strip">
+            <p class="clients-label">Works natively via MCP JSON-RPC 2.0 stdio</p>
+            <div class="client-pills">
+              <span class="pill">Gemini Desktop &amp; CLI</span>
+              <span class="pill">Claude Desktop</span>
+              <span class="pill">Claude Code</span>
+              <span class="pill">OpenAI Codex CLI</span>
+              <span class="pill">Cursor</span>
+              <span class="pill">ChatGPT Desktop</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Enforcement Console -->
+        <aside class="console-card" aria-label="Live fail-closed gate examples">
+          <div class="console-bar">
+            <div class="console-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <div class="console-title">codeleash-mcp · 127.0.0.1:47821 · fail-closed</div>
+          </div>
+          <div class="console-tabs" role="tablist" data-tablist aria-label="Enforcement scenarios">
+            <button class="console-tab" role="tab" id="tab-review" aria-selected="true" aria-controls="panel-review" type="button">Subagent Review Gate</button>
+            <button class="console-tab" role="tab" id="tab-batch" aria-selected="false" aria-controls="panel-batch" type="button">Atomic Rollback</button>
+            <button class="console-tab" role="tab" id="tab-guard" aria-selected="false" aria-controls="panel-guard" type="button">Operational Guard</button>
+          </div>
+          <div class="console-body">
+            <div class="console-panel" id="panel-review" role="tabpanel" aria-labelledby="tab-review">
+              <span class="log-line c-cmd">&gt; git_push(branch="feat/auth-refresh")</span>
+              <span class="log-line c-err">BLOCKED [subagent_review_required]: No valid independent review stamp for workspace fingerprint sha256:9f4a...c12e.</span>
+              <span class="log-line c-dim">hint: Run subagent_review_prepare -&gt; fresh read-only reviewer -&gt; subagent_review_record(reviewer_type="subagent")</span>
+              <span class="log-line c-cmd">&gt; subagent_review_record(reviewer_type="self", verdict="approve")</span>
+              <span class="log-line c-err">REJECTED: Self-review is prohibited. Independent subagent reviewer required.</span>
+              <span class="log-line c-cmd">&gt; subagent_review_record(reviewer_type="subagent", verdict="approve")</span>
+              <span class="log-line c-ok">STAMPED [subagent_review]: fingerprint sha256:9f4a...c12e verified.</span>
+              <span class="log-line c-ok">&gt; git_push(branch="feat/auth-refresh") -&gt; 200 OK (pushed safely)</span>
+            </div>
+            <div class="console-panel" id="panel-batch" role="tabpanel" aria-labelledby="tab-batch" hidden>
+              <span class="log-line c-cmd">&gt; apply_batch_patch(files=14, verify_compliance=true)</span>
+              <span class="log-line c-info">checkpoint saved: cp_batch_8a91c0 (14 files validated in memory)</span>
+              <span class="log-line c-warn">compliance scan: src/api/billing.py:42 -&gt; banned call os.system()</span>
+              <span class="log-line c-err">ROLLBACK EXECUTED: All 14 files atomically restored to cp_batch_8a91c0.</span>
+              <span class="log-line c-dim">Zero half-written state left on disk. Fix violation and retry.</span>
+              <span class="log-line c-cmd">&gt; apply_batch_patch(files=14, verify_compliance=true)</span>
+              <span class="log-line c-ok">PASS: 14/14 files patched, 0 compliance violations, 0 duplicates.</span>
+            </div>
+            <div class="console-panel" id="panel-guard" role="tabpanel" aria-labelledby="tab-guard" hidden>
+              <span class="log-line c-cmd">&gt; docker_compose_up(project_dir="/Users/dev/prod-api")</span>
+              <span class="log-line c-err">BLOCKED [required_precondition]: Runbook ".codeleash/runbooks/deploy.md" must be acknowledged before docker_compose_up.</span>
+              <span class="log-line c-cmd">&gt; repo_runbook_get(name="deploy")</span>
+              <span class="log-line c-info">ACK recorded for session: deploy.md (migration &amp; backup checklist loaded)</span>
+              <span class="log-line c-cmd">&gt; git_push(branch="main", force=true)</span>
+              <span class="log-line c-err">BLOCKED [protected_branch]: Direct or --force push to "main" is hard-disabled.</span>
+              <span class="log-line c-ok">audit.jsonl updated · 0 secrets leaked · 100% deterministic</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Metrics Strip -->
+    <section class="stats-band" aria-label="Verified CodeLeash v4.4.0 metrics">
+      <div class="container stats-grid">
+        <div class="stat-card">
+          <div class="stat-value">108</div>
+          <div class="stat-label">MCP Tools · 13 Resources · 5 Prompts</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value emerald">0 Deps</div>
+          <div class="stat-label">Pure Python 3.9+ Standard Library</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value indigo">191</div>
+          <div class="stat-label">Passing Automated Tests</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value sky">30 Files</div>
+          <div class="stat-label">Atomic Multi-File Patch + Rollback</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value emerald">$0</div>
+          <div class="stat-label">100% Local · MIT Open Source</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison Table -->
+    <section id="why" class="section" aria-labelledby="why-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Why CodeLeash</p>
+          <h2 id="why-title">Advisory prompts fail under pressure. Tool-level gates don't.</h2>
+          <p class="section-desc">
+            Every AI agent eventually forgets a markdown rule after context compaction, skips tests, or pushes straight to a protected branch. CodeLeash moves engineering discipline out of wishful prompts and into deterministic runtime code.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Failure Mode</th>
+                <th scope="col">Prompting / Markdown Rules Only</th>
+                <th scope="col">CodeLeash Deterministic Enforcement</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Agent skips code review</td>
+                <td><span class="badge-fail">Advised</span>"Please double-check your diff before pushing."</td>
+                <td><span class="badge-pass">Enforced</span><code>git_push</code> and <code>github_pr_create</code> stay blocked until an independent fresh subagent stamps the exact diff fingerprint.</td>
+              </tr>
+              <tr>
+                <td>Context compaction amnesia</td>
+                <td><span class="badge-fail">Lost</span>Repo rules, deploy warnings, and constraints vanish in long threads.</td>
+                <td><span class="badge-pass">Persistent</span>4-Layer Per-Repo Context Engine + SQLite <code>repo_memory</code> auto-inject digests, glob rules, and required runbooks every session.</td>
+              </tr>
+              <tr>
+                <td>Half-broken multi-file edits</td>
+                <td><span class="badge-fail">Partial</span>File 7 of 12 fails syntax or policy, leaving a dirty working tree.</td>
+                <td><span class="badge-pass">Atomic</span><code>apply_batch_patch</code> validates up to 30 files in memory, checkpoints, scans compliance, and rolls back ALL files on any error.</td>
+              </tr>
+              <tr>
+                <td>Repeating the same bug</td>
+                <td><span class="badge-fail">Forgotten</span>Past lessons sit unread in chat logs or stale wikis.</td>
+                <td><span class="badge-pass">Anchored</span>Anti-Rot Bug Memory injects verified <code>instead_do</code> warnings whenever an anchored file is read, pruning stale lessons after 60 days.</td>
+              </tr>
+              <tr>
+                <td>Dangerous Git &amp; shell commands</td>
+                <td><span class="badge-fail">Hope</span>Agent runs <code>git push --force</code>, <code>--no-verify</code>, or destructive shell pipes.</td>
+                <td><span class="badge-pass">Blocked</span><code>shell=False</code> argv execution, <code>RootGuard</code> realpath confinement, and hard blocks on <code>main</code>/<code>master</code>/<code>--force</code>/merged PR branches.</td>
+              </tr>
+              <tr>
+                <td>Sandbox blocks Xcode / Docker</td>
+                <td><span class="badge-fail">Timeout</span>Desktop AI sandboxes kill <code>xcodebuild</code>, Simulator, and Docker builds.</td>
+                <td><span class="badge-pass">Native</span>Unsandboxed macOS LaunchAgent runs Xcode, Simulator screenshots (native MCP image blocks), Docker Compose, and persistent async jobs.</td>
+              </tr>
+              <tr>
+                <td>Opaque agent progress</td>
+                <td><span class="badge-fail">Guessing</span>No visibility into active tasks, gate failures, or background logs.</td>
+                <td><span class="badge-pass">Observable</span>Mission Control Web UI (<code>127.0.0.1:47822</code>) renders live SVG Workflow/Task DAGs, 14-day gate telemetry, and O(1) log tails.</td>
+              </tr>
+              <tr>
+                <td>Heavy runtime overhead</td>
+                <td><span class="badge-fail">Bloated</span>Requires Node/Docker/cloud relays, API keys, and fragile dependencies.</td>
+                <td><span class="badge-pass">0 Deps</span>Pure Python 3.9+ stdlib, 100% local on macOS, auto-reloading <code>config.json</code>, and $0 extra operating cost.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture Diagram -->
+    <section id="architecture" class="section" aria-labelledby="arch-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">System Architecture</p>
+          <h2 id="arch-title">Zero-dependency local bridge with 4 fail-closed gates</h2>
+          <p class="section-desc">
+            Every tool call travels over local JSON-RPC 2.0 stdio through deterministic security, context, compliance, and review gates before touching your macOS toolchain or Git repositories.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <svg class="arch-svg" viewBox="0 0 1080 340" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+            <title id="arch-svg-title">CodeLeash Local Architecture Diagram</title>
+            <desc id="arch-svg-desc">AI Clients connect via MCP JSON-RPC stdio to CodeLeash MCP Server, which enforces RootGuard, 4-Layer Context, Atomic Compliance, and Independent Subagent Review before dispatching to the macOS LaunchAgent Daemon and Mission Control Web UI.</desc>
+
+            <!-- Column 1: AI Clients -->
+            <rect x="16" y="34" width="210" height="272" rx="16" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+            <text x="36" y="66" fill="#818CF8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">01 · AI CLIENTS</text>
+            <text x="36" y="90" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="16" font-weight="700">MCP Host Apps</text>
+            <rect x="34" y="108" width="174" height="32" rx="8" fill="#080C15" stroke="#1E293B"/>
+            <text x="48" y="129" fill="#CBD5E1" font-family="JetBrains Mono, monospace" font-size="12">Gemini Desktop / CLI</text>
+            <rect x="34" y="148" width="174" height="32" rx="8" fill="#080C15" stroke="#1E293B"/>
+            <text x="48" y="169" fill="#CBD5E1" font-family="JetBrains Mono, monospace" font-size="12">Claude Desktop / Code</text>
+            <rect x="34" y="188" width="174" height="32" rx="8" fill="#080C15" stroke="#1E293B"/>
+            <text x="48" y="209" fill="#CBD5E1" font-family="JetBrains Mono, monospace" font-size="12">OpenAI Codex CLI</text>
+            <rect x="34" y="228" width="174" height="32" rx="8" fill="#080C15" stroke="#1E293B"/>
+            <text x="48" y="249" fill="#CBD5E1" font-family="JetBrains Mono, monospace" font-size="12">Cursor / ChatGPT</text>
+            <text x="36" y="288" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="11">JSON-RPC 2.0 (stdio)</text>
+
+            <!-- Arrow 1 -> 2 -->
+            <path d="M226 170H278" stroke="#818CF8" stroke-width="2" stroke-dasharray="5 4"/>
+            <polygon points="282,170 272,164 272,176" fill="#818CF8"/>
+
+            <!-- Column 2: CodeLeash Core + 4 Gates -->
+            <rect x="284" y="20" width="440" height="300" rx="18" fill="#0B1324" stroke="#4F46E5" stroke-width="1.8"/>
+            <text x="306" y="52" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">02 · CODELEASH CORE (PYTHON 3.9+ STDLIB · 0 DEPS)</text>
+            <text x="306" y="76" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="17" font-weight="700">108 Tools · 13 Resources · 5 Prompts · SQLite WAL</text>
+
+            <!-- 4 Gate Boxes -->
+            <rect x="306" y="96" width="192" height="92" rx="12" fill="#080C15" stroke="#1E293B"/>
+            <text x="320" y="120" fill="#38BDF8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">Gate 1 · Context &amp; Guards</text>
+            <text x="320" y="142" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">4-Layer Repo Digest, glob rules,</text>
+            <text x="320" y="160" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">required runbooks, blocked cmds</text>
+
+            <rect x="510" y="96" width="192" height="92" rx="12" fill="#080C15" stroke="#1E293B"/>
+            <text x="524" y="120" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">Gate 2 · Atomic Compliance</text>
+            <text x="524" y="142" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">30-file batch patch, syntax &amp; IDF</text>
+            <text x="524" y="160" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">duplicates, instant rollback</text>
+
+            <rect x="306" y="200" width="192" height="96" rx="12" fill="#080C15" stroke="#1E293B"/>
+            <text x="320" y="224" fill="#A5B4FC" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">Gate 3 · Subagent Review</text>
+            <text x="320" y="246" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">Fresh read-only reviewer stamp</text>
+            <text x="320" y="264" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">bound to diff SHA; no self-review</text>
+
+            <rect x="510" y="200" width="192" height="96" rx="12" fill="#080C15" stroke="#1E293B"/>
+            <text x="524" y="224" fill="#FBBF24" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">Gate 4 · RootGuard + Audit</text>
+            <text x="524" y="246" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">realpath confinement, shell=False,</text>
+            <text x="524" y="264" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">secret redaction, audit.jsonl</text>
+
+            <!-- Arrow 2 -> 3 -->
+            <path d="M724 120H776" stroke="#34D399" stroke-width="2"/>
+            <polygon points="780,120 770,114 770,126" fill="#34D399"/>
+            <path d="M724 252H776" stroke="#38BDF8" stroke-width="2"/>
+            <polygon points="780,252 770,246 770,258" fill="#38BDF8"/>
+
+            <!-- Column 3: LaunchAgent + Mission Control -->
+            <rect x="784" y="34" width="280" height="148" rx="16" fill="#0F172A" stroke="#10B981" stroke-width="1.5"/>
+            <text x="804" y="64" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">03 · MACOS LAUNCHAGENT</text>
+            <text x="804" y="88" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="15" font-weight="700">127.0.0.1:47821 (256-bit Token)</text>
+            <text x="804" y="114" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">xcodebuild · iOS Simulator · Swift</text>
+            <text x="804" y="134" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">Docker Compose · Git · gh · Node</text>
+            <text x="804" y="156" fill="#6EE7B7" font-family="JetBrains Mono, monospace" font-size="11">Auto-reload config + persistent jobs</text>
+
+            <rect x="784" y="200" width="280" height="106" rx="16" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
+            <text x="804" y="228" fill="#38BDF8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">04 · MISSION CONTROL UI</text>
+            <text x="804" y="252" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="15" font-weight="700">127.0.0.1:47822 (CSRF Protected)</text>
+            <text x="804" y="278" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">Live SVG DAGs · 14d Gate Telemetry</text>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Capabilities -->
+    <section id="capabilities" class="section" aria-labelledby="cap-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Core Capabilities</p>
+          <h2 id="cap-title">Built to ship real production repositories without babysitting</h2>
+          <p class="section-desc">
+            CodeLeash literally builds, reviews, tests, and ships itself from inside Gemini—combining five integrated subsystems into one zero-dependency binary.
+          </p>
+        </div>
+
+        <div class="cap-grid">
+          <article class="cap-card">
+            <span class="cap-tag">Context &amp; Policy</span>
+            <h3>4-Layer Per-Repo Context Engine &amp; Operational Guards</h3>
+            <p>Never repeat project rules after a context compaction. CodeLeash compiles and enforces repository knowledge across four layers:</p>
+            <ul class="cap-list">
+              <li><strong>Layer 1 — Always-On Digest:</strong> Merges <code>.codeleash/context.md</code>, <code>AGENTS.md</code>, and <code>CLAUDE.md</code> automatically.</li>
+              <li><strong>Layer 2 — Glob-Scoped Rules:</strong> Injects <code>.codeleash/rules/*.md</code>, <code>.claude/rules/*.md</code>, and <code>.cursor/rules/*.mdc</code> when matching files are read.</li>
+              <li><strong>Layer 3 — On-Demand Runbooks:</strong> Blocks risky tools until required deploy or migration runbooks are acknowledged.</li>
+              <li><strong>Layer 4 — Durable Repo Memory &amp; Guards:</strong> SQLite <code>repo_memory_*</code> plus <code>.mcp-policy.json</code> <code>operational_guards</code> blocking commands and protected paths.</li>
+            </ul>
+          </article>
+
+          <article class="cap-card">
+            <span class="cap-tag">Independent Verification</span>
+            <h3>Mandatory Independent Subagent Code Review Gate</h3>
+            <p>Enabled by default so no AI agent can rubber-stamp its own diff and push straight to GitHub:</p>
+            <ul class="cap-list">
+              <li><strong>Hard Gate on Push &amp; PR:</strong> Blocks <code>git_push</code> and <code>github_pr_create</code> without an active review stamp.</li>
+              <li><strong>Self-Review Rejected:</strong> Requires a fresh read-only subagent via <code>subagent_review_prepare</code> and <code>subagent_review_record(reviewer_type="subagent")</code>.</li>
+              <li><strong>Fingerprint-Bound:</strong> Cryptographically tied to the exact workspace diff; editing a single character invalidates the stamp immediately.</li>
+            </ul>
+          </article>
+
+          <article class="cap-card">
+            <span class="cap-tag">Transactional Editing</span>
+            <h3>Tiered Lifecycle Gate, Atomic 30-File Patching &amp; Anti-Rot Bug Memory</h3>
+            <p>Zero friction on quick fixes; strict engineering rigor when changes span multiple modules:</p>
+            <ul class="cap-list">
+              <li><strong>Smart Tiered Gate:</strong> Trivial 1–2 file fixes pass smoothly; complex refactors enforce Spec, Adversarial Critique, and Acceptance Verification.</li>
+              <li><strong>Atomic Multi-File Patching:</strong> <code>apply_batch_patch</code> edits up to 30 files in one transaction with syntax, banned-call, architecture boundary, and boilerplate-aware IDF duplicate checks.</li>
+              <li><strong>Anti-Rot Bug Memory:</strong> <code>record_bug_lesson</code> requires an <code>instead_do</code> alternative anchored to files/symbols, warns on file read, and auto-prunes stale entries after 60 days.</li>
+            </ul>
+          </article>
+
+          <article class="cap-card">
+            <span class="cap-tag">Native macOS Execution</span>
+            <h3>Unsandboxed LaunchAgent, Seatbelt Sandbox &amp; Auto-Reload</h3>
+            <p>Break free from desktop AI client timeouts without sacrificing local machine safety:</p>
+            <ul class="cap-list">
+              <li><strong>Full macOS Toolchain:</strong> Native <code>xcodebuild</code>, iOS Simulator control + screenshot inspection via MCP image blocks, <code>swift test</code>, Docker Compose, Node, Git, and <code>gh</code>.</li>
+              <li><strong>Persistent Async Jobs:</strong> Long builds run in background process groups and survive client restarts, with clean <code>os.killpg</code> teardown.</li>
+              <li><strong>Live Config Reload:</strong> LaunchAgent automatically reloads <code>config.json</code> on <code>mtime</code> change or <code>POST /reload-config</code>, plus optional macOS Seatbelt confinement.</li>
+            </ul>
+          </article>
+
+          <article class="cap-card wide mc-card">
+            <div class="mc-header">
+              <div>
+                <span class="cap-tag">Observability</span>
+                <h3>Mission Control Web Dashboard (<code>codeleash --dashboard</code>)</h3>
+                <p>
+                  Detached, CSRF-protected local dashboard on <code>127.0.0.1:47822</code> rendering live SVG Workflow &amp; Task DAGs, the 4-Phase Lifecycle Stepper, per-repo operational guards, 14-day Gate Telemetry, and O(1) background job log tails.
+                </p>
+              </div>
+              <div class="mc-pill-row">
+                <span class="mc-live-pill"><span class="eyebrow-dot" aria-hidden="true"></span>127.0.0.1:47822</span>
+                <span class="mc-meta-pill">Zero External JS</span>
+              </div>
+            </div>
+
+            <!-- Mission Control Visualisation (DAG + Lifecycle Stepper + 14d Gate Telemetry) -->
+            <div class="viz-frame" aria-label="Mission Control Dashboard Visualisation">
+              <svg class="viz-svg" viewBox="0 0 1040 310" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mc-viz-title mc-viz-desc">
+                <title id="mc-viz-title">CodeLeash Mission Control Live DAG &amp; Telemetry Preview</title>
+                <desc id="mc-viz-desc">Visualisation of the 4-Phase Lifecycle Stepper, Workflow Task DAG from spec_upsert through atomic batch patch, compliance and pytest verification, independent subagent code review, and safe git push, alongside 14-day gate telemetry bars.</desc>
+
+                <!-- Window Chrome -->
+                <rect x="1" y="1" width="1038" height="308" rx="14" fill="#080C15" stroke="#1E293B" stroke-width="1.5"/>
+                <rect x="1" y="1" width="1038" height="38" rx="14" fill="#0C1322"/>
+                <line x1="1" y1="39" x2="1039" y2="39" stroke="#1E293B"/>
+                <circle cx="22" cy="20" r="4.5" fill="#FB7185"/>
+                <circle cx="38" cy="20" r="4.5" fill="#FBBF24"/>
+                <circle cx="54" cy="20" r="4.5" fill="#34D399"/>
+                <text x="76" y="24" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="11.5">Mission Control · feat/auth-refresh · QualityGate: VERIFIED</text>
+                <rect x="862" y="10" width="160" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-opacity="0.5"/>
+                <text x="876" y="24" fill="#6EE7B7" font-family="JetBrains Mono, monospace" font-size="10.5">SHA: 9f4a...c12e · LIVE</text>
+
+                <!-- Top Row: 4-Phase Lifecycle Stepper -->
+                <rect x="20" y="54" width="656" height="54" rx="10" fill="#0D1424" stroke="#1E293B"/>
+                <text x="34" y="72" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">4-PHASE LIFECYCLE STEPPER</text>
+                <!-- Step 1 -->
+                <rect x="34" y="80" width="136" height="20" rx="6" fill="#064E3B" stroke="#10B981" stroke-opacity="0.45"/>
+                <text x="44" y="94" fill="#6EE7B7" font-family="JetBrains Mono, monospace" font-size="10.5">✓ 1. Spec</text>
+                <line x1="170" y1="90" x2="194" y2="90" stroke="#10B981" stroke-width="1.5"/>
+                <!-- Step 2 -->
+                <rect x="194" y="80" width="144" height="20" rx="6" fill="#064E3B" stroke="#10B981" stroke-opacity="0.45"/>
+                <text x="204" y="94" fill="#6EE7B7" font-family="JetBrains Mono, monospace" font-size="10.5">✓ 2. Critique</text>
+                <line x1="338" y1="90" x2="362" y2="90" stroke="#10B981" stroke-width="1.5"/>
+                <!-- Step 3 -->
+                <rect x="362" y="80" width="150" height="20" rx="6" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.7"/>
+                <text x="372" y="94" fill="#C7D2FE" font-family="JetBrains Mono, monospace" font-size="10.5">✓ 3. Subagent</text>
+                <line x1="512" y1="90" x2="536" y2="90" stroke="#38BDF8" stroke-width="1.5"/>
+                <!-- Step 4 -->
+                <rect x="536" y="80" width="126" height="20" rx="6" fill="#0C4A6E" stroke="#38BDF8" stroke-opacity="0.6"/>
+                <text x="546" y="94" fill="#BAE6FD" font-family="JetBrains Mono, monospace" font-size="10.5">✓ 4. Push OK</text>
+
+                <!-- Left Main Panel: Live Task DAG -->
+                <rect x="20" y="120" width="656" height="172" rx="10" fill="#0D1424" stroke="#1E293B"/>
+                <text x="34" y="140" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">LIVE WORKFLOW &amp; TASK DAG (FAIL-CLOSED EDGES)</text>
+
+                <!-- Node 1: Batch Patch -->
+                <rect x="34" y="180" width="132" height="58" rx="9" fill="#080C15" stroke="#34D399" stroke-width="1.4"/>
+                <text x="45" y="201" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="10">DONE · 0.4s</text>
+                <text x="45" y="218" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="12" font-weight="600">apply_batch_patch</text>
+                <text x="45" y="231" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">14 files · atomic</text>
+
+                <!-- Edges 1 -> 2a & 2b -->
+                <path d="M166 202 C188 202, 188 176, 210 176" stroke="#34D399" stroke-width="1.6"/>
+                <path d="M166 216 C188 216, 188 242, 210 242" stroke="#34D399" stroke-width="1.6"/>
+
+                <!-- Node 2a: Compliance -->
+                <rect x="210" y="150" width="142" height="52" rx="9" fill="#080C15" stroke="#38BDF8" stroke-width="1.4"/>
+                <text x="221" y="168" fill="#38BDF8" font-family="JetBrains Mono, monospace" font-size="10">PASS · 0 errors</text>
+                <text x="221" y="185" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="12" font-weight="600">check_compliance</text>
+                <text x="221" y="196" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">IDF dupes · policy</text>
+
+                <!-- Node 2b: Tests -->
+                <rect x="210" y="216" width="142" height="52" rx="9" fill="#080C15" stroke="#34D399" stroke-width="1.4"/>
+                <text x="221" y="234" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="10">PASS · 191/191</text>
+                <text x="221" y="251" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="12" font-weight="600">run_verify / pytest</text>
+                <text x="221" y="262" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">LaunchAgent job</text>
+
+                <!-- Edges 2a/2b -> 3 -->
+                <path d="M352 176 C374 176, 374 202, 394 202" stroke="#818CF8" stroke-width="1.6"/>
+                <path d="M352 242 C374 242, 374 216, 394 216" stroke="#818CF8" stroke-width="1.6"/>
+
+                <!-- Node 3: Subagent Review -->
+                <rect x="394" y="180" width="140" height="58" rx="9" fill="#131633" stroke="#818CF8" stroke-width="1.6"/>
+                <text x="405" y="201" fill="#A5B4FC" font-family="JetBrains Mono, monospace" font-size="10">STAMPED · FRESH</text>
+                <text x="405" y="218" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="12" font-weight="600">subagent_review</text>
+                <text x="405" y="231" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">independent audit</text>
+
+                <!-- Edge 3 -> 4 -->
+                <path d="M534 209 H562" stroke="#34D399" stroke-width="1.8"/>
+                <polygon points="566,209 558,204 558,214" fill="#34D399"/>
+
+                <!-- Node 4: Git Push -->
+                <rect x="566" y="180" width="96" height="58" rx="9" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-width="1.5"/>
+                <text x="577" y="201" fill="#6EE7B7" font-family="JetBrains Mono, monospace" font-size="10">200 OK</text>
+                <text x="577" y="218" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="12" font-weight="700">git_push</text>
+                <text x="577" y="231" fill="#A7F3D0" font-family="JetBrains Mono, monospace" font-size="9.5">PR ready</text>
+
+                <!-- Right Panel: 14-Day Gate Telemetry -->
+                <rect x="692" y="54" width="328" height="238" rx="10" fill="#0D1424" stroke="#1E293B"/>
+                <text x="708" y="74" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600">14-DAY GATE TELEMETRY</text>
+
+                <!-- KPI mini row -->
+                <rect x="708" y="86" width="142" height="52" rx="8" fill="#080C15" stroke="#1E293B"/>
+                <text x="718" y="104" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">COMPLIANCE PASS</text>
+                <text x="718" y="126" fill="#34D399" font-family="Inter, sans-serif" font-size="18" font-weight="800">98.4%</text>
+
+                <rect x="862" y="86" width="142" height="52" rx="8" fill="#080C15" stroke="#1E293B"/>
+                <text x="872" y="104" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">BLOCKED RISKS</text>
+                <text x="872" y="126" fill="#FBBF24" font-family="Inter, sans-serif" font-size="18" font-weight="800">12 caught</text>
+
+                <!-- 14-day Bar Chart -->
+                <text x="708" y="160" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">DAILY VERIFIED TOOL RUNS (14D)</text>
+                <g transform="translate(708, 170)">
+                  <rect x="0" y="34" width="14" height="44" rx="3" fill="#4F46E5" fill-opacity="0.75"/>
+                  <rect x="21" y="24" width="14" height="54" rx="3" fill="#4F46E5" fill-opacity="0.8"/>
+                  <rect x="42" y="40" width="14" height="38" rx="3" fill="#4F46E5" fill-opacity="0.7"/>
+                  <rect x="63" y="18" width="14" height="60" rx="3" fill="#6366F1"/>
+                  <rect x="84" y="28" width="14" height="50" rx="3" fill="#6366F1"/>
+                  <rect x="105" y="14" width="14" height="64" rx="3" fill="#38BDF8"/>
+                  <rect x="126" y="22" width="14" height="56" rx="3" fill="#38BDF8"/>
+                  <rect x="147" y="30" width="14" height="48" rx="3" fill="#6366F1"/>
+                  <rect x="168" y="12" width="14" height="66" rx="3" fill="#34D399"/>
+                  <rect x="189" y="20" width="14" height="58" rx="3" fill="#34D399"/>
+                  <rect x="210" y="16" width="14" height="62" rx="3" fill="#34D399"/>
+                  <rect x="231" y="8" width="14" height="70" rx="3" fill="#10B981"/>
+                  <rect x="252" y="14" width="14" height="64" rx="3" fill="#10B981"/>
+                  <rect x="273" y="4" width="14" height="74" rx="3" fill="#34D399"/>
+                  <line x1="0" y1="82" x2="294" y2="82" stroke="#1E293B"/>
+                </g>
+                <text x="708" y="276" fill="#64748B" font-family="JetBrains Mono, monospace" font-size="9.5">0 secrets leaked · 0 unreviewed pushes · SQLite WAL</text>
+              </svg>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive 108-Tool Catalog -->
+    <section id="tools" class="section" aria-labelledby="tools-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Complete MCP Surface</p>
+          <h2 id="tools-title">108 MCP Tools, 13 Live Resources &amp; 5 Built-in Prompts</h2>
+          <p class="section-desc">
+            Filter by workflow domain or search any tool name. Every tool is statically indexed for developers and AI search engines.
+          </p>
+        </div>
+
+        <!-- Visual Tool Surface Breakdown Bar -->
+        <div class="tool-dist-card" aria-label="108 MCP Tools breakdown by domain">
+          <div class="tool-dist-head">
+            <span class="tool-dist-title">108 MCP Tools Distribution by Engineering Domain</span>
+            <span class="tool-dist-meta">Pure Python 3.9+ Stdlib · 11 Groups</span>
+          </div>
+          <div class="tool-dist-bar" role="img" aria-label="Editing & Git/GitHub 28%, Xcode/Docker/Node 24%, Governance & Context 21%, Workflows & Runtime 18%, Inspection & Search 9%">
+            <span class="dist-seg seg-indigo" style="width: 28%" title="Editing &amp; Git/GitHub: 30 tools"></span>
+            <span class="dist-seg seg-emerald" style="width: 24%" title="Xcode, Docker &amp; Node: 26 tools"></span>
+            <span class="dist-seg seg-sky" style="width: 21%" title="Governance, Context &amp; Review: 23 tools"></span>
+            <span class="dist-seg seg-amber" style="width: 18%" title="Workflows, Jobs &amp; Runtime: 19 tools"></span>
+            <span class="dist-seg seg-rose" style="width: 9%" title="Code Search &amp; Impact: 10 tools"></span>
+          </div>
+          <div class="tool-dist-legend">
+            <span><i class="dot seg-indigo"></i>Editing &amp; Git/GitHub <strong>30</strong></span>
+            <span><i class="dot seg-emerald"></i>Xcode / Docker / Node <strong>26</strong></span>
+            <span><i class="dot seg-sky"></i>Governance &amp; Review <strong>23</strong></span>
+            <span><i class="dot seg-amber"></i>Workflows &amp; Runtime <strong>19</strong></span>
+            <span><i class="dot seg-rose"></i>Inspection &amp; Search <strong>10</strong></span>
+          </div>
+        </div>
+
+        <div class="explorer-controls">
+          <div class="filter-pills" role="group" aria-label="Filter tool categories">
+            <button class="filter-btn" type="button" data-filter="all" aria-pressed="true">All (11 groups)</button>
+            <button class="filter-btn" type="button" data-filter="governance" aria-pressed="false">Governance &amp; Context</button>
+            <button class="filter-btn" type="button" data-filter="code" aria-pressed="false">Editing &amp; Git/GitHub</button>
+            <button class="filter-btn" type="button" data-filter="toolchains" aria-pressed="false">Xcode / Docker / Node</button>
+            <button class="filter-btn" type="button" data-filter="runtime" aria-pressed="false">Workflows &amp; Runtime</button>
+          </div>
+          <label for="tool-search" class="skip-link">Search MCP tools</label>
+          <input id="tool-search" class="search-input" type="search" placeholder="Search tools (e.g. subagent, batch, xcode)..." autocomplete="off" />
+        </div>
+
+        <div class="tools-grid">
+          <article class="tool-group" data-tool-group data-category="governance">
+            <div class="tool-group-head">
+              <h3>Context, Runbooks &amp; Subagent Review</h3>
+              <span class="tool-count">9 tools</span>
+            </div>
+            <p>4-layer repo context digests, durable operational memory, required runbooks, and independent subagent diff review gates.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">repo_context_get</span>
+              <span class="tool-chip">repo_memory_upsert</span>
+              <span class="tool-chip">repo_memory_list</span>
+              <span class="tool-chip">repo_memory_delete</span>
+              <span class="tool-chip">promote_memory_to_guard</span>
+              <span class="tool-chip">repo_runbook_list</span>
+              <span class="tool-chip">repo_runbook_get</span>
+              <span class="tool-chip">subagent_review_prepare</span>
+              <span class="tool-chip">subagent_review_record</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="governance">
+            <div class="tool-group-head">
+              <h3>Compliance, Policy &amp; Bug Memory</h3>
+              <span class="tool-count">6 tools</span>
+            </div>
+            <p>Hierarchical monorepo policies, deterministic compliance scans, and anti-rot anchored bug lessons.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">check_compliance</span>
+              <span class="tool-chip">init_policy</span>
+              <span class="tool-chip">list_policies</span>
+              <span class="tool-chip">record_bug_lesson</span>
+              <span class="tool-chip">search_bug_lessons</span>
+              <span class="tool-chip">promote_lesson_to_policy</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="code">
+            <div class="tool-group-head">
+              <h3>Surgical Editor &amp; Safe Git Operations</h3>
+              <span class="tool-count">15 tools</span>
+            </div>
+            <p>Atomic single and 30-file batch patches, checkpoints, rollback, and fail-closed Git operations.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">apply_patch</span>
+              <span class="tool-chip">apply_batch_patch</span>
+              <span class="tool-chip">rollback_checkpoint</span>
+              <span class="tool-chip">git_inspect</span>
+              <span class="tool-chip">git_show</span>
+              <span class="tool-chip">git_branch</span>
+              <span class="tool-chip">git_checkout</span>
+              <span class="tool-chip">git_commit</span>
+              <span class="tool-chip">git_push</span>
+              <span class="tool-chip">git_fetch</span>
+              <span class="tool-chip">git_pull</span>
+              <span class="tool-chip">git_stash</span>
+              <span class="tool-chip">git_restore</span>
+              <span class="tool-chip">git_rm</span>
+              <span class="tool-chip">git_mv</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="code">
+            <div class="tool-group-head">
+              <h3>GitHub Pull Requests, Issues &amp; CI</h3>
+              <span class="tool-count">12 tools</span>
+            </div>
+            <p>Token-efficient PR diffs, CI failure parsing, issue tracking, and fail-closed PR merges via authenticated <code>gh</code>.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">github_auth_status</span>
+              <span class="tool-chip">github_repo_info</span>
+              <span class="tool-chip">github_pr_list</span>
+              <span class="tool-chip">github_pr_view</span>
+              <span class="tool-chip">github_pr_diff</span>
+              <span class="tool-chip">github_pr_create</span>
+              <span class="tool-chip">github_pr_comment</span>
+              <span class="tool-chip">github_pr_merge</span>
+              <span class="tool-chip">github_ci_status</span>
+              <span class="tool-chip">github_issue_list</span>
+              <span class="tool-chip">github_issue_view</span>
+              <span class="tool-chip">github_issue_create</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="code">
+            <div class="tool-group-head">
+              <h3>Workspace Reading &amp; Code Intelligence</h3>
+              <span class="tool-count">12 tools</span>
+            </div>
+            <p>Root-guarded file reads, native image blocks, ripgrep search, structural outlines, symbol blast-radius, and fast verification.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">list_allowed_roots</span>
+              <span class="tool-chip">project_overview</span>
+              <span class="tool-chip">detect_project</span>
+              <span class="tool-chip">find_files</span>
+              <span class="tool-chip">grep_code</span>
+              <span class="tool-chip">read_file</span>
+              <span class="tool-chip">read_image</span>
+              <span class="tool-chip">get_file_outline</span>
+              <span class="tool-chip">get_symbol_impact</span>
+              <span class="tool-chip">find_reusable</span>
+              <span class="tool-chip">run_verify</span>
+              <span class="tool-chip">server_diagnostics</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="runtime">
+            <div class="tool-group-head">
+              <h3>Lifecycle, Workflows, Worktrees &amp; Tasks</h3>
+              <span class="tool-count">17 tools</span>
+            </div>
+            <p>4-phase governance, grounded DAG validation, isolated parallel Git worktrees, persistent conversations, and task tracking.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">plan_validate</span>
+              <span class="tool-chip">spec_upsert</span>
+              <span class="tool-chip">critique_record</span>
+              <span class="tool-chip">acceptance_verify</span>
+              <span class="tool-chip">workflow_start</span>
+              <span class="tool-chip">workflow_status</span>
+              <span class="tool-chip">workflow_advance</span>
+              <span class="tool-chip">conversation_upsert</span>
+              <span class="tool-chip">conversation_get</span>
+              <span class="tool-chip">conversation_list</span>
+              <span class="tool-chip">conversation_close</span>
+              <span class="tool-chip">task_upsert</span>
+              <span class="tool-chip">task_list</span>
+              <span class="tool-chip">git_worktree_create</span>
+              <span class="tool-chip">git_worktree_list</span>
+              <span class="tool-chip">git_worktree_remove</span>
+              <span class="tool-chip">git_worktree_prune</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="toolchains">
+            <div class="tool-group-head">
+              <h3>Xcode, iOS Simulator &amp; Swift</h3>
+              <span class="tool-count">6 tools</span>
+            </div>
+            <p>Native macOS iOS builds, structured <code>xcresulttool</code> test diagnostics, Simulator boot/screenshots, and SwiftPM.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">xcode_list_schemes</span>
+              <span class="tool-chip">xcode_list_simulators</span>
+              <span class="tool-chip">xcode_build</span>
+              <span class="tool-chip">xcode_test</span>
+              <span class="tool-chip">xcode_simulator_control</span>
+              <span class="tool-chip">swift_test</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="toolchains">
+            <div class="tool-group-head">
+              <h3>Docker &amp; Docker Compose</h3>
+              <span class="tool-count">11 tools</span>
+            </div>
+            <p>Safe container lifecycle, image builds, secret-redacted logs, health inspection, and non-destructive Compose orchestration.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">docker_status</span>
+              <span class="tool-chip">docker_ps</span>
+              <span class="tool-chip">docker_inspect</span>
+              <span class="tool-chip">docker_logs</span>
+              <span class="tool-chip">docker_build</span>
+              <span class="tool-chip">docker_exec</span>
+              <span class="tool-chip">docker_compose_ps</span>
+              <span class="tool-chip">docker_compose_up</span>
+              <span class="tool-chip">docker_compose_down</span>
+              <span class="tool-chip">docker_compose_restart</span>
+              <span class="tool-chip">docker_compose_logs</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="toolchains">
+            <div class="tool-group-head">
+              <h3>Node.js, TypeScript &amp; Package Scripts</h3>
+              <span class="tool-count">6 tools</span>
+            </div>
+            <p>Auto-detects npm, pnpm, yarn, or bun for dependency installs, typechecks, linters, tests, and custom scripts.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">node_info</span>
+              <span class="tool-chip">node_list_scripts</span>
+              <span class="tool-chip">node_install</span>
+              <span class="tool-chip">node_lint_typecheck</span>
+              <span class="tool-chip">node_test</span>
+              <span class="tool-chip">node_run_script</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="runtime">
+            <div class="tool-group-head">
+              <h3>Async Jobs, Dev Services, Hot Reload &amp; GC</h3>
+              <span class="tool-count">14 tools</span>
+            </div>
+            <p>Long-running background builds, declarative verification pipelines, managed dev servers, tool feedback, and hot server reload.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">job_start</span>
+              <span class="tool-chip">job_status</span>
+              <span class="tool-chip">job_list</span>
+              <span class="tool-chip">job_cancel</span>
+              <span class="tool-chip">verify_pipeline</span>
+              <span class="tool-chip">service_start</span>
+              <span class="tool-chip">service_stop</span>
+              <span class="tool-chip">service_list</span>
+              <span class="tool-chip">service_logs</span>
+              <span class="tool-chip">reload_server</span>
+              <span class="tool-chip">workspace_gc</span>
+              <span class="tool-chip">submit_tool_feedback</span>
+              <span class="tool-chip">review_tool_feedback</span>
+              <span class="tool-chip">update_feedback_status</span>
+            </div>
+          </article>
+
+          <article class="tool-group" data-tool-group data-category="governance">
+            <div class="tool-group-head">
+              <h3>13 Live MCP Resources &amp; 5 Built-in Prompts</h3>
+              <span class="tool-count">18 endpoints</span>
+            </div>
+            <p>Direct URI resources for repo policy, active workflows, telemetry, lessons, and pre-built engineering prompts.</p>
+            <div class="tool-chips">
+              <span class="tool-chip">codeleash://roots</span>
+              <span class="tool-chip">codeleash://workflows</span>
+              <span class="tool-chip">codeleash://jobs</span>
+              <span class="tool-chip">codeleash://services</span>
+              <span class="tool-chip">codeleash://lessons</span>
+              <span class="tool-chip">prompt:implement_feature</span>
+              <span class="tool-chip">prompt:fix_bug</span>
+              <span class="tool-chip">prompt:review_pr</span>
+              <span class="tool-chip">prompt:audit_repo</span>
+              <span class="tool-chip">prompt:release_prep</span>
+            </div>
+          </article>
+        </div>
+
+        <p id="tool-empty" class="tool-empty" hidden>No matching tools found. Try searching for <code>git</code>, <code>subagent</code>, <code>docker</code>, or <code>xcode</code>.</p>
+      </div>
+    </section>
+
+    <!-- 60-Second Quick Start -->
+    <section id="quickstart" class="section" aria-labelledby="qs-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">60-Second Quick Start</p>
+          <h2 id="qs-title">Zero pip install. Zero API keys. Ready in 60 seconds.</h2>
+          <p class="section-desc">
+            Requires only macOS and Python 3.9+. The installer configures your approved project roots, generates a <code>0600</code> 256-bit local bearer token, and registers the macOS LaunchAgent.
+          </p>
+        </div>
+
+        <div class="quickstart-grid">
+          <div class="step-card">
+            <h3><span class="step-num">1</span>Download Release &amp; Install LaunchAgent</h3>
+            <p>Download the standalone <a href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer" style="color: var(--emerald); text-decoration: underline;">v4.4.0 macOS release archive</a> (<code>.tar.gz</code> or <code>.zip</code>) — no <code>git clone</code> required. Runtime files install cleanly into <code>~/.local/share/codeleash</code>:</p>
+            <div class="code-block">
+              <button class="copy-btn" type="button" data-copy-target="code-install">Copy</button>
+              <pre id="code-install"><code>curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
+tar -xzf codeleash-v4.4.0-macos.tar.gz
+cd codeleash-v4.4.0 &amp;&amp; ./scripts/install_mac.sh</code></pre>
+            </div>
+            <p style="margin-top: 14px;">Approve a repository and open the live Mission Control dashboard:</p>
+            <div class="code-block">
+              <button class="copy-btn" type="button" data-copy-target="code-dash">Copy</button>
+              <pre id="code-dash"><code>~/.local/bin/codeleash-mcp --add-root /path/to/MyProject
+~/.local/bin/codeleash --dashboard   # 127.0.0.1:47822</code></pre>
+            </div>
+          </div>
+
+          <div class="step-card">
+            <h3><span class="step-num">2</span>Connect Your AI Client</h3>
+            <p>Select your MCP host to copy the exact local configuration:</p>
+
+            <div class="client-tabs" role="tablist" data-tablist aria-label="AI client MCP configuration">
+              <button class="client-tab" role="tab" id="ctab-gemini" aria-selected="true" aria-controls="cpanel-gemini" type="button">Gemini CLI / Desktop</button>
+              <button class="client-tab" role="tab" id="ctab-claude-code" aria-selected="false" aria-controls="cpanel-claude-code" type="button">Claude Code</button>
+              <button class="client-tab" role="tab" id="ctab-claude-cursor" aria-selected="false" aria-controls="cpanel-claude-cursor" type="button">Claude Desktop / Cursor</button>
+              <button class="client-tab" role="tab" id="ctab-codex" aria-selected="false" aria-controls="cpanel-codex" type="button">Codex CLI</button>
+            </div>
+
+            <div class="client-panel" id="cpanel-gemini" role="tabpanel" aria-labelledby="ctab-gemini">
+              <div class="code-block">
+                <button class="copy-btn" type="button" data-copy-target="code-gemini">Copy</button>
+                <pre id="code-gemini"><code>{
+  "mcpServers": {
+    "codeleash": {
+      "command": "/Users/&lt;your-username&gt;/.local/bin/codeleash-mcp"
+    }
+  }
+}</code></pre>
+              </div>
+            </div>
+
+            <div class="client-panel" id="cpanel-claude-code" role="tabpanel" aria-labelledby="ctab-claude-code" hidden>
+              <div class="code-block">
+                <button class="copy-btn" type="button" data-copy-target="code-claude-code">Copy</button>
+                <pre id="code-claude-code"><code>claude mcp add codeleash -- ~/.local/bin/codeleash-mcp</code></pre>
+              </div>
+            </div>
+
+            <div class="client-panel" id="cpanel-claude-cursor" role="tabpanel" aria-labelledby="ctab-claude-cursor" hidden>
+              <div class="code-block">
+                <button class="copy-btn" type="button" data-copy-target="code-claude-cursor">Copy</button>
+                <pre id="code-claude-cursor"><code>{
+  "mcpServers": {
+    "codeleash": {
+      "command": "/Users/&lt;your-username&gt;/.local/bin/codeleash-mcp"
+    }
+  }
+}</code></pre>
+              </div>
+            </div>
+
+            <div class="client-panel" id="cpanel-codex" role="tabpanel" aria-labelledby="ctab-codex" hidden>
+              <div class="code-block">
+                <button class="copy-btn" type="button" data-copy-target="code-codex">Copy</button>
+                <pre id="code-codex"><code>codex mcp add codeleash -- ~/.local/bin/codeleash-mcp</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Fail-Closed Security Model -->
+    <section id="security" class="section" aria-labelledby="sec-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Fail-Closed Security Model</p>
+          <h2 id="sec-title">Local-first by architecture, defensive by default</h2>
+          <p class="section-desc">
+            CodeLeash never sends your source code to a third-party relay. Every filesystem, process, Git, and HTTP boundary is locked down with six deterministic invariants.
+          </p>
+        </div>
+
+        <div class="security-grid">
+          <article class="sec-card">
+            <h3>Strict RootGuard Confinement</h3>
+            <p>Every path is canonicalized with <code>os.path.realpath()</code> against approved project roots, neutralizing symlink escapes and <code>../</code> path traversal.</p>
+          </article>
+          <article class="sec-card">
+            <h3>Zero Shell Injection (<code>shell=False</code>)</h3>
+            <p>All subprocess calls use explicit allowlisted argv arrays with <code>shell=False</code> and clean <code>os.killpg</code> process-group termination.</p>
+          </article>
+          <article class="sec-card">
+            <h3>Secret &amp; Key Protection</h3>
+            <p>Reads and patches block <code>.env*</code> and private key files automatically, while logs, stdout, and stderr redact bearer tokens and credentials.</p>
+          </article>
+          <article class="sec-card">
+            <h3>Protected Branch Hard-Blocks</h3>
+            <p><code>git_push</code> refuses <code>main</code>, <code>master</code>, <code>--force</code>, <code>--no-verify</code>, and already-merged PR branches—and <code>git_commit</code> never runs <code>git add -A</code>.</p>
+          </article>
+          <article class="sec-card">
+            <h3>Loopback-Only 256-Bit Auth</h3>
+            <p>The macOS LaunchAgent binds strictly to <code>127.0.0.1:47821</code> with a <code>0600</code> 256-bit bearer token, and Mission Control enforces CSRF protection.</p>
+          </article>
+          <article class="sec-card">
+            <h3>Full Audit Trail &amp; Diagnostics</h3>
+            <p>Every tool invocation, gate block, and checkpoint writes to <code>audit.jsonl</code>, paired with live <code>server_diagnostics</code> health inspection.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Structured FAQ -->
+    <section id="faq" class="section" aria-labelledby="faq-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Frequently Asked Questions</p>
+          <h2 id="faq-title">Direct answers for engineers &amp; AI assistants</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>What is CodeLeash and how is it different from system prompts or CLAUDE.md rules?</summary>
+            <p>System prompts and markdown rules are advisory—AI agents frequently forget them after context compaction or ignore them under pressure. CodeLeash is a deterministic, fail-closed macOS MCP server that enforces engineering rules at the tool boundary: it physically blocks unreviewed git pushes, rolls back non-compliant patches atomically, blocks forbidden commands or protected paths, and automatically injects repo context and bug lessons on file read.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Which AI coding clients work with CodeLeash?</summary>
+            <p>CodeLeash speaks standard Model Context Protocol (MCP) JSON-RPC 2.0 over stdio and works out of the box with Gemini Desktop and Gemini CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and ChatGPT Desktop on macOS.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Does CodeLeash require external Python packages, cloud accounts, or paid API keys?</summary>
+            <p>No. CodeLeash is 100% local, open-source under the MIT license, costs $0 extra, and uses pure Python 3.9+ standard library with zero external pip dependencies.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>How does the Mandatory Independent Subagent Code Review Gate work?</summary>
+            <p>Enabled by default, the review gate blocks <code>git_push</code> and <code>github_pr_create</code> until <code>subagent_review_prepare</code> builds a diff brief, an independent fresh read-only subagent audits the exact diff, and <code>subagent_review_record</code> stamps the workspace fingerprint. Self-review is rejected automatically, and editing even a single line invalidates the stamp.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why does CodeLeash run a macOS LaunchAgent daemon?</summary>
+            <p>Desktop AI sandboxes often block or time out native macOS toolchains. CodeLeash bridges stdio MCP calls over localhost (<code>127.0.0.1:47821</code>, 256-bit <code>0600</code> bearer token) to an unsandboxed macOS LaunchAgent so <code>xcodebuild</code>, iOS Simulator screenshots, <code>docker compose</code>, <code>git</code>, <code>gh</code>, and <code>node</code> scripts run natively without timeouts and survive client restarts.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>How does CodeLeash protect secrets, main branches, and local files?</summary>
+            <p>Every path passes through a strict <code>RootGuard</code> using <code>os.path.realpath()</code> to prevent symlink or <code>../</code> traversal outside approved roots. All commands execute with <code>shell=False</code> argv arrays, <code>.env</code> and private key files are blocked, secrets are redacted from logs, and <code>git_push</code> hard-blocks <code>main</code>, <code>master</code>, <code>--force</code>, <code>--no-verify</code>, and already-merged PR branches.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>What is Anti-Rot Bug Memory?</summary>
+            <p>Anti-Rot Bug Memory stores verified bug lessons anchored to real file paths, symbols, or error signatures along with a mandatory <code>instead_do</code> alternative. Whenever an agent reads an anchored file, CodeLeash injects the warning automatically, and lessons older than 60 days or tied to deleted files are pruned so memory never rots.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Does CodeLeash slow down simple 1-file fixes?</summary>
+            <p>No. The Smart Tiered Lifecycle Gate introduces zero ceremony for trivial 1–2 file fixes while automatically activating Spec, Adversarial Critique, Acceptance Verification, and Compliance Gates on larger multi-file or architectural changes.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Closing CTA -->
+    <section class="section" aria-label="Get started with CodeLeash">
+      <div class="container">
+        <div class="cta-banner">
+          <div>
+            <h2>Put your AI coding agents on a deterministic leash.</h2>
+            <p>100% local, MIT-licensed, pure Python 3.9+ stdlib. Download the release archive, run one script, and ship safer code in 60 seconds. If CodeLeash saves you hours of babysitting AI agents, consider supporting development with a coffee.</p>
+          </div>
+          <div class="hero-ctas" style="margin-top: 0;">
+            <a class="btn btn-primary" href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Download v4.4.0 Release ↗</a>
+            <a class="btn btn-bmc" href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer">☕ Buy Me a Coffee</a>
+            <a class="btn btn-secondary" href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub Source ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>CodeLeash v4.4.0</strong> · MIT License · Built by <a href="https://tranvanthanh.com/">Trần Văn Thành</a>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer">Buy Me a Coffee</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="/llms-full.txt">llms-full.txt</a>
+        <a href="/sitemap.xml">sitemap.xml</a>
+        <a href="https://tranvanthanh.com/">Studio Hub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
