@@ -23,6 +23,7 @@ _FORBIDDEN_RESTORE_KEYS = ("force", "f", "ours", "theirs", "patch", "p", "args",
 _FORBIDDEN_STASH_KEYS = ("all", "a", "clear", "force", "f", "args", "extra_args")
 _FORBIDDEN_FETCH_KEYS = ("force", "f", "all", "args", "extra_args")
 _FORBIDDEN_BRANCH_KEYS = ("force", "f", "copy", "c", "args", "extra_args")
+_FORBIDDEN_INIT_KEYS = ("bare", "template", "separate_git_dir", "shared", "args", "extra_args")
 _STASH_REF_RE = re.compile(r"^stash@\{\d+\}$")
 _SAFE_COMMIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^@-]{0,254}$")
 
@@ -569,6 +570,95 @@ def _handle_git_remote(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     }
 
 
+def _handle_git_init(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    for fk in _FORBIDDEN_INIT_KEYS:
+        if args.get(fk):
+            raise PermissionError(f"Option '{fk}' is blocked in git_init.")
+
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    raw_branch = args.get("initial_branch")
+    if raw_branch is None:
+        branch_candidate = "main"
+    elif isinstance(raw_branch, str):
+        branch_candidate = raw_branch.strip() or "main"
+    else:
+        raise ValueError("'initial_branch' must be a string.")
+    initial_branch = _validate_git_ref_name(
+        branch_candidate,
+        allow_protected=True,
+        label="initial_branch",
+    )
+
+    git_entry = os.path.join(project_dir, ".git")
+    if os.path.lexists(git_entry):
+        try:
+            branch = _git_current_branch(project_dir, ctx, allow_non_git=False)
+        except RuntimeError as exc:
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "error": f"Existing '.git' entry in '{project_dir}' is not a valid git repository: {exc}",
+            }
+        return {
+            "ok": True,
+            "project_dir": project_dir,
+            "branch": branch,
+            "already_initialized": True,
+            "exit_code": 0,
+            "stdout": "",
+            "stderr": "",
+        }
+
+    # Prevent accidental nested git repo initialization inside an existing parent git repository
+    top_res = ctx.runner.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if top_res.get("ok"):
+        toplevel = (top_res.get("stdout") or "").strip()
+        if toplevel and os.path.realpath(toplevel) != os.path.realpath(project_dir):
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "parent_git_root": toplevel,
+                "error": (
+                    f"Refusing to create a nested git repository inside existing git repo '{toplevel}'. "
+                    "Run git_init only on a standalone approved project directory."
+                ),
+            }
+    else:
+        top_err = (top_res.get("stderr") or top_res.get("error") or "").strip()
+        if "not a git repository" not in top_err.lower():
+            return {
+                "ok": False,
+                "project_dir": project_dir,
+                "error": redact_secrets(top_err or "Failed to inspect parent git repository state."),
+            }
+
+    res = ctx.runner.run(
+        ["git", "init", "-b", initial_branch],
+        cwd=project_dir,
+        timeout_sec=15,
+        req_id=ctx.req_id,
+    )
+    stdout = redact_secrets(truncate_output(res.get("stdout") or "", limit=4_000))
+    stderr = redact_secrets(truncate_output(res.get("stderr") or "", limit=4_000))
+    ok = bool(res.get("ok"))
+    branch = (_git_current_branch(project_dir, ctx, allow_non_git=True) or initial_branch) if ok else ""
+    return {
+        "ok": ok,
+        "project_dir": project_dir,
+        "branch": branch,
+        "already_initialized": False,
+        "exit_code": res.get("exit_code"),
+        "stdout": stdout,
+        "stderr": stderr,
+        **({} if ok else {"error": stderr or res.get("error") or "git init failed."}),
+    }
+
+
 def register(registry: Registry) -> None:
     registry.register_tool(
         name="git_restore",
@@ -714,4 +804,26 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_remote,
+    )
+    registry.register_tool(
+        name="git_init",
+        description=(
+            "Safely initialize a new Git repository (`git init -b <initial_branch>`) inside an approved project folder. "
+            "Idempotent if `.git` already exists in project_dir; blocks nested repo creation inside a parent git repo "
+            "and disallows `--bare`, `--template`, `--separate-git-dir`, and raw flags."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "initial_branch": {
+                    "type": "string",
+                    "default": "main",
+                    "description": "Initial branch name for the new repository (default: main).",
+                },
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_git_init,
     )

@@ -663,6 +663,115 @@ def _handle_github_pr_merge(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     }
 
 
+def _handle_github_pr_close(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    """Safely close an open GitHub Pull Request with an optional closing comment and branch deletion."""
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    pr_number = _validate_positive_int(args.get("pr_number"), "pr_number")
+    repo = _validate_repo_arg(args.get("repo"))
+    delete_branch = bool(args.get("delete_branch", False))
+    dry_run = bool(args.get("dry_run", False))
+
+    raw_comment = args.get("comment")
+    comment: str | None = None
+    if raw_comment is not None:
+        if not isinstance(raw_comment, str):
+            raise ValueError("'comment' must be a string.")
+        comment_str = raw_comment.strip()
+        if "\x00" in comment_str:
+            raise ValueError("'comment' contains invalid null byte.")
+        if len(comment_str) > 65_536:
+            raise ValueError("'comment' exceeds maximum length of 65536 characters.")
+        if comment_str:
+            comment = comment_str
+
+    view_fields = "number,title,state,headRefName,baseRefName,url"
+    view_cmd = ["gh", "pr", "view", str(pr_number), "--json", view_fields]
+    if repo:
+        view_cmd.extend(["--repo", repo])
+    view_res = ctx.runner.run(view_cmd, cwd=project_dir, timeout_sec=25, req_id=ctx.req_id)
+    if not view_res.get("ok"):
+        return _classify_gh_error(view_res)
+    try:
+        pr = json.loads(view_res.get("stdout") or "{}")
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"Failed to parse gh pr view JSON: {exc}"}
+    if not isinstance(pr, dict):
+        return {"ok": False, "error": "Unexpected non-object JSON payload from gh pr view."}
+
+    state = str(pr.get("state") or "").upper()
+    if state == "MERGED":
+        return {
+            "ok": False,
+            "pr_number": pr_number,
+            "state": state,
+            "url": pr.get("url"),
+            "error": f"PR #{pr_number} is already MERGED and cannot be closed.",
+        }
+    if state == "CLOSED":
+        return {
+            "ok": True,
+            "closed": False,
+            "already_closed": True,
+            "project_dir": project_dir,
+            "pr_number": pr_number,
+            "state": state,
+            "title": pr.get("title"),
+            "head": pr.get("headRefName"),
+            "base": pr.get("baseRefName"),
+            "url": pr.get("url"),
+        }
+    if state != "OPEN":
+        return {
+            "ok": False,
+            "pr_number": pr_number,
+            "state": state or "UNKNOWN",
+            "url": pr.get("url"),
+            "error": f"PR #{pr_number} is in unexpected state '{state or 'UNKNOWN'}' and cannot be closed.",
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "ready_to_close": True,
+            "project_dir": project_dir,
+            "pr_number": pr_number,
+            "title": pr.get("title"),
+            "head": pr.get("headRefName"),
+            "base": pr.get("baseRefName"),
+            "delete_branch": delete_branch,
+            "comment_provided": bool(comment),
+            "url": pr.get("url"),
+        }
+
+    close_cmd = ["gh", "pr", "close", str(pr_number)]
+    if comment:
+        close_cmd.append(f"--comment={comment}")
+    if delete_branch:
+        close_cmd.append("--delete-branch")
+    if repo:
+        close_cmd.extend(["--repo", repo])
+
+    close_res = ctx.runner.run(close_cmd, cwd=project_dir, timeout_sec=30, req_id=ctx.req_id)
+    if not close_res.get("ok"):
+        return _classify_gh_error(close_res)
+
+    return {
+        "ok": True,
+        "closed": True,
+        "already_closed": False,
+        "project_dir": project_dir,
+        "pr_number": pr_number,
+        "title": pr.get("title"),
+        "head": pr.get("headRefName"),
+        "base": pr.get("baseRefName"),
+        "delete_branch": delete_branch,
+        "comment_posted": bool(comment),
+        "url": pr.get("url"),
+        "output": redact_secrets(truncate_output((close_res.get("stdout") or "").strip(), limit=2000)),
+    }
+
+
 def _handle_github_ci_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     repo = _validate_repo_arg(args.get("repo"))
@@ -984,6 +1093,28 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         handler=_handle_github_pr_merge,
+    )
+    registry.register_tool(
+        name="github_pr_close",
+        description=(
+            "Close an open GitHub Pull Request (e.g. superseded or obsolete PR) with an optional closing comment "
+            "and optional remote branch deletion (`delete_branch=true`). Idempotent if already closed; refuses closing "
+            "MERGED PRs; supports `dry_run=true`."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "pr_number": {"type": "integer"},
+                "comment": {"type": "string", "description": "Optional closing comment explaining why the PR is closed."},
+                "delete_branch": {"type": "boolean", "default": False, "description": "Delete the PR's head branch after closing (default: false)."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview close action without closing the PR."},
+                "repo": {"type": "string"},
+            },
+            "required": ["project_dir", "pr_number"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        handler=_handle_github_pr_close,
     )
     registry.register_tool(
         name="github_ci_status",

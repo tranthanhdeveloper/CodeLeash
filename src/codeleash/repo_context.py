@@ -1000,7 +1000,12 @@ def _extract_target_rel_paths(project_dir: str, tool_name: str, args: dict[str, 
 def _current_git_branch(project_dir: str, ctx: ToolContext) -> str:
     res = ctx.runner.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=project_dir, timeout_sec=5)
     if res.get("ok"):
-        return (res.get("stdout") or "").strip()
+        branch = (res.get("stdout") or "").strip()
+        if branch:
+            return branch
+    sym = ctx.runner.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=project_dir, timeout_sec=5)
+    if sym.get("ok"):
+        return (sym.get("stdout") or "").strip()
     return ""
 
 

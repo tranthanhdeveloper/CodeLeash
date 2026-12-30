@@ -670,6 +670,172 @@ class TestSafeGitWorkflow(unittest.TestCase):
         deleted = self._call("git_branch", {"project_dir": str(self.repo), "action": "delete", "branch": "feat/temp-two"})
         self.assertTrue(deleted["ok"], deleted)
 
+    def test_non_git_root_git_init_and_unborn_head_workflow(self) -> None:
+        fresh = self.root / "fresh_project"
+        fresh.mkdir(parents=True, exist_ok=True)
+        nested = self.repo / "nested_sub"
+        nested.mkdir(parents=True, exist_ok=True)
+
+        fresh_cfg = ServerConfig(
+            allowed_roots=[str(fresh), str(self.repo)],
+            audit_log_path=self.state_dir / "audit_fresh.jsonl",
+            agent_mode="off",
+        )
+        fresh_out = io.StringIO()
+        fresh_server = MCPServer(fresh_cfg, self.registry, stdout=fresh_out)
+        try:
+            def call_fresh(name: str, arguments: dict) -> dict:
+                fresh_out.seek(0)
+                fresh_out.truncate(0)
+                fresh_server.handle_message(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+                    threaded=False,
+                )
+                return json.loads(fresh_out.getvalue().strip())["result"]["structuredContent"]
+
+            # 1. Non-git approved root: apply_patch & apply_batch_patch succeed without RuntimeError
+            p1 = call_fresh(
+                "apply_patch",
+                {
+                    "project_dir": str(fresh),
+                    "file_path": "hello.py",
+                    "create_content": "def hello() -> str:\n    return 'hi'\n",
+                },
+            )
+            self.assertTrue(p1["ok"], p1)
+            self.assertEqual((fresh / "hello.py").read_text(encoding="utf-8"), "def hello() -> str:\n    return 'hi'\n")
+
+            b1 = call_fresh(
+                "apply_batch_patch",
+                {
+                    "project_dir": str(fresh),
+                    "files": [
+                        {"file_path": "a.py", "create_content": "VAL_A = 1\n"},
+                        {"file_path": "b.py", "create_content": "VAL_B = 2\n"},
+                    ],
+                },
+            )
+            self.assertTrue(b1["ok"], b1)
+            self.assertEqual((fresh / "a.py").read_text(encoding="utf-8"), "VAL_A = 1\n")
+            self.assertEqual((fresh / "b.py").read_text(encoding="utf-8"), "VAL_B = 2\n")
+
+            # git_commit must still fail cleanly on a non-git root
+            non_git_commit = call_fresh(
+                "git_commit",
+                {
+                    "project_dir": str(fresh),
+                    "files": ["hello.py"],
+                    "subject": "chore: should fail",
+                    "allow_protected_branch": True,
+                    "skip_quality_gate": True,
+                },
+            )
+            self.assertFalse(non_git_commit["ok"])
+            self.assertIn("not a git repository", non_git_commit["error"].lower())
+
+            # 2. git_init guards: forbidden flags, invalid branch names, and nested repo inside existing git repo
+            bad_opt = call_fresh("git_init", {"project_dir": str(fresh), "bare": True})
+            self.assertFalse(bad_opt["ok"])
+            self.assertIn("blocked", bad_opt["error"].lower())
+
+            bad_branch = call_fresh("git_init", {"project_dir": str(fresh), "initial_branch": "--bad"})
+            self.assertFalse(bad_branch["ok"])
+
+            non_str_branch = call_fresh("git_init", {"project_dir": str(fresh), "initial_branch": 123})
+            self.assertFalse(non_str_branch["ok"])
+
+            nested_res = call_fresh("git_init", {"project_dir": str(nested)})
+            self.assertFalse(nested_res["ok"])
+            self.assertIn("nested", nested_res["error"].lower())
+            self.assertFalse((nested / ".git").exists())
+
+            # 3. git_init creates a real .git repo with initial_branch='main' and is idempotent
+            init_res = call_fresh("git_init", {"project_dir": str(fresh), "initial_branch": "main"})
+            self.assertTrue(init_res["ok"], init_res)
+            self.assertFalse(init_res["already_initialized"])
+            self.assertEqual(init_res["branch"], "main")
+            self.assertTrue((fresh / ".git").is_dir())
+
+            init_again = call_fresh("git_init", {"project_dir": str(fresh), "initial_branch": "main"})
+            self.assertTrue(init_again["ok"], init_again)
+            self.assertTrue(init_again["already_initialized"])
+            self.assertEqual(init_again["branch"], "main")
+
+            # 4. Unborn HEAD (0 commits): apply_patch, apply_batch_patch, real Quality Gate, and initial git_commit
+            p2 = call_fresh(
+                "apply_patch",
+                {
+                    "project_dir": str(fresh),
+                    "file_path": "hello.py",
+                    "edits": [{"old_text": "'hi'", "new_text": "'hello world'"}],
+                },
+            )
+            self.assertTrue(p2["ok"], p2)
+            self.assertIn("'hello world'", (fresh / "hello.py").read_text(encoding="utf-8"))
+
+            b2 = call_fresh(
+                "apply_batch_patch",
+                {
+                    "project_dir": str(fresh),
+                    "files": [
+                        {"file_path": "a.py", "edits": [{"old_text": "VAL_A = 1", "new_text": "VAL_A = 10"}]},
+                        {"file_path": "c.py", "create_content": "VAL_C = 3\n"},
+                        {"file_path": ".gitignore", "create_content": "__pycache__/\n"},
+                    ],
+                },
+            )
+            self.assertTrue(b2["ok"], b2)
+            self.assertEqual((fresh / "a.py").read_text(encoding="utf-8"), "VAL_A = 10\n")
+            self.assertEqual((fresh / "c.py").read_text(encoding="utf-8"), "VAL_C = 3\n")
+
+            self._git(fresh, "config", "user.email", "dev@example.com")
+            self._git(fresh, "config", "user.name", "CodeLeash Dev")
+
+            # Quality Gate blocks unborn-HEAD commit before verification
+            blocked_commit = call_fresh(
+                "git_commit",
+                {
+                    "project_dir": str(fresh),
+                    "files": ["hello.py", "a.py", "b.py", "c.py"],
+                    "subject": "chore: initial commit",
+                    "allow_protected_branch": True,
+                },
+            )
+            self.assertFalse(blocked_commit["ok"])
+            self.assertTrue(blocked_commit.get("quality_gate_blocked"), blocked_commit)
+
+            # Stamp unborn-HEAD fingerprint with real compliance + verification, then commit WITHOUT skip_quality_gate
+            comp = call_fresh("check_compliance", {"project_dir": str(fresh)})
+            self.assertTrue(comp["ok"], comp)
+            ver = call_fresh(
+                "run_verify",
+                {
+                    "project_dir": str(fresh),
+                    "binary": "python3",
+                    "args": ["-m", "py_compile", "hello.py", "a.py", "b.py", "c.py"],
+                },
+            )
+            self.assertTrue(ver["ok"], ver)
+
+            commit_res = call_fresh(
+                "git_commit",
+                {
+                    "project_dir": str(fresh),
+                    "files": ["hello.py", "a.py", "b.py", "c.py", ".gitignore"],
+                    "subject": "chore: initial commit",
+                    "allow_protected_branch": True,
+                },
+            )
+            self.assertTrue(commit_res["ok"], commit_res)
+            self.assertEqual(commit_res["branch"], "main")
+            self.assertEqual(self._git(fresh, "rev-parse", "HEAD"), commit_res["sha"])
+            self.assertEqual(self._git(fresh, "status", "--porcelain"), "")
+            self.assertEqual(self._git(fresh, "log", "-1", "--pretty=%s"), "chore: initial commit")
+            committed_files = set(self._git(fresh, "show", "--name-only", "--pretty=", "HEAD").splitlines())
+            self.assertEqual(committed_files, {"hello.py", "a.py", "b.py", "c.py", ".gitignore"})
+        finally:
+            fresh_server.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

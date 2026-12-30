@@ -28,6 +28,8 @@ class _FakeRunner:
         self.pr_diff_text: str = ""
         self.ci_failed_log: str = ""
         self.pr_view_override: dict[str, Any] | None = None
+        self.pr_view_raw_stdout: str | None = None
+        self.pr_close_error: str | None = None
 
     def run(
         self,
@@ -96,6 +98,8 @@ class _FakeRunner:
                     "stderr": "",
                 }
             if cmd[1:3] == ["pr", "view"]:
+                if self.pr_view_raw_stdout is not None:
+                    return {"ok": True, "exit_code": 0, "stdout": self.pr_view_raw_stdout, "stderr": ""}
                 if self.pr_view_override is not None:
                     return {"ok": True, "exit_code": 0, "stdout": json.dumps(self.pr_view_override), "stderr": ""}
                 return {
@@ -114,6 +118,10 @@ class _FakeRunner:
                 }
             if cmd[1:3] == ["pr", "merge"]:
                 return {"ok": True, "exit_code": 0, "stdout": "✓ Squashed and merged pull request #42\n", "stderr": ""}
+            if cmd[1:3] == ["pr", "close"]:
+                if self.pr_close_error is not None:
+                    return {"ok": False, "exit_code": 1, "stdout": "", "stderr": self.pr_close_error}
+                return {"ok": True, "exit_code": 0, "stdout": "✓ Closed pull request #42\n", "stderr": ""}
             if cmd[1:3] == ["pr", "diff"]:
                 return {"ok": True, "exit_code": 0, "stdout": self.pr_diff_text, "stderr": ""}
             if cmd[1:3] == ["pr", "create"]:
@@ -201,6 +209,7 @@ class TestGitHubToolset(unittest.TestCase):
             "github_pr_create",
             "github_pr_comment",
             "github_pr_merge",
+            "github_pr_close",
             "github_ci_status",
             "github_issue_list",
             "github_issue_view",
@@ -396,6 +405,132 @@ class TestGitHubToolset(unittest.TestCase):
         self.assertIn("--squash", last_cmd)
         self.assertIn("--delete-branch", last_cmd)
         self.assertNotIn("--admin", last_cmd)
+
+    def test_github_pr_close_lifecycle_and_guards(self) -> None:
+        # 1. Input validation guards
+        with self.assertRaises(ValueError):
+            self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 0})
+        with self.assertRaises(ValueError):
+            self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42, "comment": 123})
+        with self.assertRaises(ValueError):
+            self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42, "comment": "bad\x00comment"})
+        with self.assertRaises(ValueError):
+            self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42, "comment": "x" * 65_537})
+
+        # 2. Malformed and non-object JSON from gh pr view
+        self.runner.pr_view_raw_stdout = "not-json"
+        bad_json = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(bad_json["ok"])
+        self.assertIn("json", bad_json["error"].lower())
+
+        self.runner.pr_view_raw_stdout = "null"
+        null_json = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(null_json["ok"])
+        self.assertIn("non-object", null_json["error"].lower())
+        self.runner.pr_view_raw_stdout = None
+
+        # 3. Refuses closing an already MERGED PR and unexpected states
+        self.runner.calls.clear()
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Merged PR",
+            "state": "MERGED",
+            "headRefName": "feat/done",
+            "baseRefName": "main",
+            "url": "https://github.com/owner/CodeLeash/pull/42",
+        }
+        merged_err = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(merged_err["ok"])
+        self.assertIn("merged", merged_err["error"].lower())
+
+        self.runner.pr_view_override = {"number": 42, "state": "UNKNOWN"}
+        unknown_err = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertFalse(unknown_err["ok"])
+        self.assertIn("unexpected state", unknown_err["error"].lower())
+
+        # 4. Idempotent when PR is already CLOSED
+        self.runner.calls.clear()
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Closed PR",
+            "state": "CLOSED",
+            "headRefName": "feat/old",
+            "baseRefName": "main",
+            "url": "https://github.com/owner/CodeLeash/pull/42",
+        }
+        already = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.assertTrue(already["ok"], already)
+        self.assertTrue(already["already_closed"])
+        self.assertFalse(already["closed"])
+        self.assertFalse(any(c[1:3] == ["pr", "close"] for c in self.runner.calls))
+
+        # 5. dry_run previews without calling gh pr close
+        self.runner.calls.clear()
+        self.runner.pr_view_override = {
+            "number": 42,
+            "title": "Superseded PR",
+            "state": "OPEN",
+            "headRefName": "feat/superseded",
+            "baseRefName": "main",
+            "url": "https://github.com/owner/CodeLeash/pull/42",
+        }
+        dry = self._invoke(
+            "github_pr_close",
+            {
+                "project_dir": str(self.repo),
+                "pr_number": 42,
+                "comment": "Superseded by #45",
+                "delete_branch": True,
+                "dry_run": True,
+            },
+        )
+        self.assertTrue(dry["ok"], dry)
+        self.assertTrue(dry["dry_run"])
+        self.assertTrue(dry["ready_to_close"])
+        self.assertTrue(dry["comment_provided"])
+        self.assertFalse(any(c[1:3] == ["pr", "close"] for c in self.runner.calls))
+
+        # 6. Default close omits --delete-branch and whitespace-only comment
+        self.runner.calls.clear()
+        default_close = self._invoke(
+            "github_pr_close",
+            {"project_dir": str(self.repo), "pr_number": 42, "comment": "   "},
+        )
+        self.assertTrue(default_close["ok"], default_close)
+        self.assertTrue(default_close["closed"])
+        self.assertFalse(default_close["delete_branch"])
+        self.assertFalse(default_close["comment_posted"])
+        self.assertEqual(self.runner.calls[-1], ["gh", "pr", "close", "42"])
+
+        # 7. Live close with leading-dash comment, delete_branch=True, and repo passes exact bound args
+        self.runner.calls.clear()
+        closed = self._invoke(
+            "github_pr_close",
+            {
+                "project_dir": str(self.repo),
+                "pr_number": 42,
+                "comment": "--superseded by #45",
+                "delete_branch": True,
+                "repo": "owner/CodeLeash",
+            },
+        )
+        self.assertTrue(closed["ok"], closed)
+        self.assertTrue(closed["closed"])
+        self.assertFalse(closed["already_closed"])
+        self.assertTrue(closed["comment_posted"])
+        self.assertTrue(closed["delete_branch"])
+        self.assertEqual(
+            self.runner.calls[-1],
+            ["gh", "pr", "close", "42", "--comment=--superseded by #45", "--delete-branch", "--repo", "owner/CodeLeash"],
+        )
+
+        # 8. Error propagation when gh pr close fails
+        self.runner.calls.clear()
+        self.runner.pr_close_error = "HTTP 403: Resource not accessible"
+        close_err = self._invoke("github_pr_close", {"project_dir": str(self.repo), "pr_number": 42})
+        self.runner.pr_close_error = None
+        self.assertFalse(close_err["ok"])
+        self.assertIn("403", close_err["error"])
 
 
 if __name__ == "__main__":

@@ -203,7 +203,7 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
     state_dir = ctx.config.audit_log_path.parent
     gate_mode = ctx.config.lifecycle_gate_for(project_dir)
-    current_branch = _git_current_branch(project_dir, ctx) if gate_mode != "off" else ""
+    current_branch = _git_current_branch(project_dir, ctx, allow_non_git=True) if gate_mode != "off" else ""
     meta = getattr(ctx, "meta", None) or {}
     explicit_cid = str(meta.get("conversationId") or meta.get("conversation_id") or "") if isinstance(meta, dict) else ""
     gate_block = check_lifecycle_gate_for_edit(
@@ -589,7 +589,7 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
     # Phase 1.5: Lifecycle Gate check (fail-closed before any disk write)
     state_dir = ctx.config.audit_log_path.parent
     gate_mode = ctx.config.lifecycle_gate_for(project_dir)
-    current_branch = _git_current_branch(project_dir, ctx) if gate_mode != "off" else ""
+    current_branch = _git_current_branch(project_dir, ctx, allow_non_git=True) if gate_mode != "off" else ""
     meta = getattr(ctx, "meta", None) or {}
     explicit_cid = str(meta.get("conversationId") or meta.get("conversation_id") or "") if isinstance(meta, dict) else ""
     batch_rel_paths = [item["rel_path"] for item in prepared]
@@ -1135,16 +1135,32 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     }
 
 
-def _git_current_branch(project_dir: str, ctx: ToolContext) -> str:
+def _git_current_branch(project_dir: str, ctx: ToolContext, *, allow_non_git: bool = False) -> str:
     head_res = ctx.runner.run(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=project_dir,
         timeout_sec=10,
         req_id=ctx.req_id,
     )
-    if not head_res.get("ok"):
-        raise RuntimeError(head_res.get("stderr") or head_res.get("error") or "Not a git repository.")
-    return (head_res.get("stdout") or "").strip()
+    if head_res.get("ok"):
+        branch = (head_res.get("stdout") or "").strip()
+        if branch:
+            return branch
+    # Fallback for newly initialized repos with 0 commits (unborn HEAD)
+    sym_res = ctx.runner.run(
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+        cwd=project_dir,
+        timeout_sec=10,
+        req_id=ctx.req_id,
+    )
+    if sym_res.get("ok"):
+        branch = (sym_res.get("stdout") or "").strip()
+        if branch:
+            return branch
+    err_text = (head_res.get("stderr") or head_res.get("error") or "").strip()
+    if allow_non_git and "not a git repository" in err_text.lower():
+        return ""
+    raise RuntimeError(err_text or "Not a git repository.")
 
 
 def _git_porcelain_lines(project_dir: str, ctx: ToolContext) -> list[str]:
