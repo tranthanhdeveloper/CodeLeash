@@ -561,6 +561,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="CodeLeash MCP Server & LaunchAgent for code compliance, Xcode, Docker, and Node.js on macOS.",
     )
     parser.add_argument("--config", help="Path to config.json")
+    parser.add_argument(
+        "--profile",
+        choices=["full", "planner", "executor", "reviewer", "compact"],
+        help="Active MCP tool profile to expose (default: full)",
+    )
+    parser.add_argument(
+        "--toolsets",
+        help="Comma-separated extra toolsets to enable on top of --profile (e.g. docker,github)",
+    )
     parser.add_argument("--root", action="append", dest="roots", help="Approved root folder for this session (repeatable)")
     parser.add_argument("--add-root", action="append", dest="add_roots", help="Persistently add an approved folder to config.json (repeatable)")
     parser.add_argument("--remove-root", action="append", dest="remove_roots", help="Persistently remove an approved folder from config.json (repeatable)")
@@ -598,7 +607,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_roots:
         return _cmd_list_roots(args.config)
 
-    cfg = load_config(config_path_override=args.config, cli_roots=args.roots)
+    cli_toolsets = (
+        [t.strip() for t in args.toolsets.split(",") if t.strip()]
+        if args.toolsets
+        else None
+    )
+    cfg = load_config(
+        config_path_override=args.config,
+        cli_roots=args.roots,
+        cli_profile=args.profile,
+        cli_toolsets=cli_toolsets,
+    )
     if args.feedback_report:
         from .feedback import FeedbackStore
 
@@ -649,7 +668,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     registry = build_registry()
     if args.list_tools:
-        for tool in registry.list_tools():
+        from .profiles import resolve_active_tools
+
+        active_names = resolve_active_tools(
+            registry.tool_names(),
+            profile=cfg.tool_profile,
+            enabled_toolsets=cfg.enabled_toolsets,
+            tool_categories=registry.tool_categories(),
+        )
+        for tool in registry.list_tools(allowed_names=active_names):
             print(f"{tool['name']}: {tool['description']}")
         return 0
 

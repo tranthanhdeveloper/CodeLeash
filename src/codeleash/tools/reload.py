@@ -4,7 +4,27 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..profiles import VALID_PROFILES, VALID_TOOLSETS
 from ..registry import Registry, ToolContext
+
+
+def _handle_manage_toolsets(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    if ctx.on_toolsets_change is None:
+        return {
+            "ok": False,
+            "error": "Dynamic toolset management callback is not attached to this server instance.",
+        }
+    action = str(args.get("action") or "list").strip().lower()
+    profile = args.get("profile")
+    raw_toolsets = args.get("toolsets")
+    toolsets = [str(t) for t in raw_toolsets] if isinstance(raw_toolsets, list) else None
+    notify_client = bool(args.get("notify_client", True))
+    return ctx.on_toolsets_change(
+        action=action,
+        profile=str(profile) if profile is not None else None,
+        toolsets=toolsets,
+        notify_client=notify_client,
+    )
 
 
 def _handle_reload_server(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -101,4 +121,57 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_server_diagnostics,
+    )
+    registry.register_tool(
+        name="manage_toolsets",
+        title="Manage Toolsets & Profile",
+        description=(
+            "Inspect or dynamically switch the active CodeLeash tool profile ('full', 'planner', 'executor', "
+            "'reviewer', 'compact') or enable/disable specific domain toolsets (e.g. 'docker', 'xcode', 'node', "
+            "'github', 'planning') for the current MCP session. Emits notifications/tools/list_changed so clients "
+            "refresh immediately without reconnecting."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "enable", "disable", "set_profile"],
+                    "default": "list",
+                    "description": "Operation to perform on the current session's active toolsets.",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": sorted(VALID_PROFILES),
+                    "description": "Target profile when action='set_profile'.",
+                    "examples": ["planner", "executor", "compact", "full"],
+                },
+                "toolsets": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": sorted(VALID_TOOLSETS)},
+                    "description": "Toolset names to enable or disable when action='enable' or 'disable'.",
+                    "examples": [["docker"], ["github", "worktree"]],
+                },
+                "notify_client": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Emit notifications/tools/list_changed after changing active tools.",
+                },
+            },
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "action": {"type": "string"},
+                "changed": {"type": "boolean"},
+                "notified": {"type": "boolean"},
+                "profile": {"type": "string"},
+                "active_tools_count": {"type": "integer"},
+                "total_tools_count": {"type": "integer"},
+            },
+            "required": ["ok"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_manage_toolsets,
     )

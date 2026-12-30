@@ -972,16 +972,24 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="run_verify",
         description=(
-            "Run a fast allowlisted verification command (pytest, python3 -m <unittest|pytest|py_compile|mypy|ruff> "
+            "Run a fast (<15s) allowlisted verification command (pytest, python3 -m <unittest|pytest|py_compile|mypy|ruff> "
             "or python3 .agent/rules/*.py check scripts, swift, npm, pnpm, yarn, bun, npx, go, cargo, ruff, docker read-only) "
-            "in an approved folder. For long builds/tests or other repo scripts, use job_start."
+            "in an approved folder. Do NOT use for long builds (>15s), Docker image builds, or full test suites; use job_start instead."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "binary": {"type": "string", "enum": sorted(set(ALLOWED_VERIFIERS.keys()) | set(merged_local_wrappers().keys()))},
-                "args": {"type": "array", "items": {"type": "string"}},
+                "binary": {
+                    "type": "string",
+                    "enum": sorted(set(ALLOWED_VERIFIERS.keys()) | set(merged_local_wrappers().keys())),
+                    "examples": ["python3", "pytest", "ruff", "npm"],
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "examples": [["-m", "unittest", "tests/test_example.py"], ["check", "src/"]],
+                },
                 "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory."},
                 "pythonpath": {
                     "type": "array",
@@ -992,6 +1000,16 @@ def register(registry: Registry) -> None:
                 "timeout_sec": {"type": "integer", "default": 180},
             },
             "required": ["project_dir", "binary"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "exit_code": {"type": ["integer", "null"]},
+                "stdout": {"type": "string"},
+                "stderr": {"type": "string"},
+            },
+            "required": ["ok"],
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_run_verify,

@@ -769,18 +769,33 @@ def register(registry: Registry) -> None:
         name="git_show",
         description=(
             "Read-only, token-efficient inspection of a specific commit (`git show <ref>`) or branch/commit range "
-            "diff (`git diff <base>...<head>`). Automatically filters lockfiles/noisy artifacts and redacts secrets."
+            "diff (`git diff <base>...<head>`). Automatically filters lockfiles/noisy artifacts and redacts secrets. "
+            "Do NOT use for uncommitted working-tree or staged status; use git_inspect instead."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "ref": {"type": "string", "default": "HEAD", "description": "Commit SHA, ref (e.g. 'HEAD~1'), or range (e.g. 'origin/main...HEAD')."},
+                "ref": {
+                    "type": "string",
+                    "default": "HEAD",
+                    "description": "Commit SHA, ref (e.g. 'HEAD~1'), or range (e.g. 'origin/main...HEAD').",
+                    "examples": ["HEAD", "HEAD~1", "origin/main...HEAD"],
+                },
                 "stat_only": {"type": "boolean", "default": False, "description": "Return diffstat summary only."},
                 "file_path": {"type": "string", "description": "Optional file path inside project_dir to filter the diff."},
                 "max_chars": {"type": "integer", "default": 12000, "description": "Maximum output characters (1000-40000)."},
             },
             "required": ["project_dir"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "ref": {"type": "string"},
+                "output": {"type": "string"},
+            },
+            "required": ["ok"],
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_show,

@@ -107,6 +107,8 @@ class ServerConfig:
     subagent_review_gate_overrides: dict[str, str] = field(default_factory=dict)
     sandbox_mode: str = "off"  # "off" | "on" (macOS Seatbelt sandbox for local build/test commands)
     sandbox_mode_overrides: dict[str, str] = field(default_factory=dict)
+    tool_profile: str = "full"  # "full" | "planner" | "executor" | "reviewer" | "compact"
+    enabled_toolsets: list[str] = field(default_factory=list)
 
     @property
     def agent_url(self) -> str:
@@ -316,6 +318,8 @@ def detect_developer_dir(explicit: Optional[str] = None) -> Optional[str]:
 def load_config(
     config_path_override: Optional[str] = None,
     cli_roots: Optional[list[str]] = None,
+    cli_profile: Optional[str] = None,
+    cli_toolsets: Optional[list[str]] = None,
 ) -> ServerConfig:
     """Load config from env vars, config file, and optional CLI overrides."""
     cfg_path = Path(
@@ -449,6 +453,17 @@ def load_config(
             if v_norm in SANDBOX_MODES and raw_k.strip():
                 sandbox_mode_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
 
+    from .profiles import normalize_profile, parse_toolset_list
+
+    raw_profile = cli_profile or os.environ.get("CODELEASH_PROFILE") or file_data.get("tool_profile", "full")
+    tool_profile = normalize_profile(raw_profile)
+    raw_toolsets = (
+        cli_toolsets
+        if cli_toolsets is not None
+        else (os.environ.get("CODELEASH_TOOLSETS") or file_data.get("enabled_toolsets") or [])
+    )
+    enabled_toolsets = parse_toolset_list(raw_toolsets)
+
     return ServerConfig(
         allowed_roots=unique_roots,
         developer_dir=detect_developer_dir(file_data.get("developer_dir")),
@@ -472,6 +487,8 @@ def load_config(
         subagent_review_gate_overrides=subagent_review_gate_overrides,
         sandbox_mode=sandbox_mode,
         sandbox_mode_overrides=sandbox_mode_overrides,
+        tool_profile=tool_profile,
+        enabled_toolsets=enabled_toolsets,
     )
 
 

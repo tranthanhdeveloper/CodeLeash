@@ -34,6 +34,7 @@ _ORDERED_CORE_MODULES = (
     "codeleash.stacks.java",
     "codeleash.stacks.dotnet",
     "codeleash.lexer",
+    "codeleash.profiles",
     "codeleash.config",
     "codeleash.gc",
     "codeleash.failure_parser",

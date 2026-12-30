@@ -522,14 +522,23 @@ def register(registry: Registry) -> None:
         description=(
             "Start a long-running build, Docker image build, full test suite, or repo check script "
             "(e.g. 'docker build', 'pytest --cov', 'xcodebuild test', 'python3 .agent/rules/run_checks.py') "
-            f"asynchronously so it NEVER hits MCP client timeouts. Poll with job_status(job_id, wait_sec={DEFAULT_POLL_WAIT_SEC})."
+            f"asynchronously so it NEVER hits MCP client timeouts. Poll with job_status(job_id, wait_sec={DEFAULT_POLL_WAIT_SEC}). "
+            "Do NOT use for quick <10s single-file checks or linters; use run_verify instead."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "binary": {"type": "string", "enum": sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(merged_local_wrappers().keys()))},
-                "args": {"type": "array", "items": {"type": "string"}},
+                "binary": {
+                    "type": "string",
+                    "enum": sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(merged_local_wrappers().keys())),
+                    "examples": ["python3", "pytest", "xcodebuild", "docker"],
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "examples": [["-m", "unittest", "discover", "-s", "tests"], ["build", "."]],
+                },
                 "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory (e.g. 'engine', 'services/market-data-feed')."},
                 "pythonpath": {
                     "type": "array",
@@ -551,6 +560,16 @@ def register(registry: Registry) -> None:
                 "conversation_id": {"type": "string", "description": "Optional conversation/session ID to bind this job for safe teardown (auto-inherited from _meta when omitted)."},
             },
             "required": ["project_dir", "binary"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "job_id": {"type": "string"},
+                "status": {"type": "string"},
+                "exit_code": {"type": ["integer", "null"]},
+            },
+            "required": ["ok", "job_id", "status"],
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_job_start,

@@ -17,6 +17,16 @@ from typing import Any, TextIO
 from . import SERVER_NAME, SUPPORTED_PROTOCOLS
 from .config import RootGuard, ServerConfig, load_config
 from .jobs import JobManager
+from .profiles import (
+    PROFILES,
+    VALID_PROFILES,
+    VALID_TOOLSETS,
+    build_toolsets_summary,
+    normalize_profile,
+    resolve_active_tools,
+    suggest_similar_tools,
+    tool_category,
+)
 from .registry import Registry, ToolContext
 from .reloader import HotReloadWatcher, package_root_dir, reload_code_modules
 from .runner import CommandRunner, log_server_event, log_stderr
@@ -86,6 +96,108 @@ class MCPServer:
         self._watcher: HotReloadWatcher | None = None
         self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="codeleash-rpc")
         self.client_info: dict[str, Any] = {}
+        self._active_profile: str = normalize_profile(config.tool_profile)
+        self._extra_toolsets: set[str] = set(config.enabled_toolsets)
+        self._disabled_toolsets: set[str] = set()
+
+    def _active_tool_names(self, registry: Registry) -> set[str]:
+        with self._reload_lock:
+            return resolve_active_tools(
+                registry.tool_names(),
+                profile=self._active_profile,
+                enabled_toolsets=sorted(self._extra_toolsets),
+                disabled_toolsets=sorted(self._disabled_toolsets),
+                tool_categories=registry.tool_categories(),
+            )
+
+    def manage_toolsets(
+        self,
+        *,
+        action: str = "list",
+        profile: str | None = None,
+        toolsets: list[str] | None = None,
+        notify_client: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect or dynamically change active MCP toolsets/profile for the current session."""
+        act = str(action or "list").strip().lower()
+        if act not in {"list", "enable", "disable", "set_profile"}:
+            return {
+                "ok": False,
+                "error": f"Invalid action '{act}'. Expected one of: list, enable, disable, set_profile.",
+            }
+
+        changed = False
+        with self._reload_lock:
+            if act == "set_profile":
+                req_prof = str(profile or "").strip().lower()
+                if req_prof not in VALID_PROFILES:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown profile '{req_prof}'. Valid profiles: {sorted(VALID_PROFILES)}.",
+                    }
+                changed = (
+                    self._active_profile != req_prof
+                    or bool(self._extra_toolsets)
+                    or bool(self._disabled_toolsets)
+                )
+                self._active_profile = req_prof
+                self._extra_toolsets.clear()
+                self._disabled_toolsets.clear()
+            elif act in {"enable", "disable"}:
+                raw_ts = [str(t).strip().lower() for t in (toolsets or []) if str(t).strip()]
+                if not raw_ts:
+                    return {
+                        "ok": False,
+                        "error": f"action='{act}' requires a non-empty 'toolsets' list. Valid toolsets: {sorted(VALID_TOOLSETS)}.",
+                    }
+                invalid = [t for t in raw_ts if t not in VALID_TOOLSETS]
+                if invalid:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown toolset(s): {invalid}. Valid toolsets: {sorted(VALID_TOOLSETS)}.",
+                    }
+                for ts in raw_ts:
+                    if act == "enable":
+                        if ts in self._disabled_toolsets:
+                            self._disabled_toolsets.discard(ts)
+                            changed = True
+                        if ts not in self._extra_toolsets:
+                            self._extra_toolsets.add(ts)
+                            changed = True
+                    else:
+                        if ts in self._extra_toolsets:
+                            self._extra_toolsets.discard(ts)
+                            changed = True
+                        if ts not in self._disabled_toolsets:
+                            self._disabled_toolsets.add(ts)
+                            changed = True
+
+            registry = self.registry
+            active_names = self._active_tool_names(registry)
+            all_names = registry.tool_names()
+            summary = build_toolsets_summary(all_names, active_names, registry.tool_categories())
+            active_profile = self._active_profile
+            extra_list = sorted(self._extra_toolsets)
+            disabled_list = sorted(self._disabled_toolsets)
+
+        notified = False
+        if changed and notify_client:
+            self.send_notification("notifications/tools/list_changed")
+            notified = True
+
+        return {
+            "ok": True,
+            "action": act,
+            "changed": changed,
+            "notified": notified,
+            "profile": active_profile,
+            "available_profiles": {k: v["description"] for k, v in PROFILES.items()},
+            "enabled_toolsets": extra_list,
+            "disabled_toolsets": disabled_list,
+            "active_tools_count": len(active_names),
+            "total_tools_count": len(all_names),
+            "toolsets": summary,
+        }
 
     def _snapshot_state(self) -> tuple[Registry, ServerConfig, RootGuard]:
         with self._reload_lock:
@@ -336,7 +448,8 @@ class MCPServer:
 
         if method == "tools/list":
             registry, _, _ = self._snapshot_state()
-            self.send_result(req_id, {"tools": registry.list_tools()})
+            active_names = self._active_tool_names(registry)
+            self.send_result(req_id, {"tools": registry.list_tools(allowed_names=active_names)})
             return
 
         if method == "prompts/list":
@@ -449,11 +562,40 @@ class MCPServer:
             config = self.config
             guard = self.guard
             spec = registry.get_tool(name)
-            if spec is not None and track_inflight:
+            active_names = self._active_tool_names(registry)
+            active_profile = self._active_profile
+            if spec is not None and name in active_names and track_inflight:
                 self._inflight_count += 1
 
         if spec is None:
-            self.send_error(req_id, -32602, f"Unknown tool: {name}")
+            suggestions = suggest_similar_tools(name, sorted(active_names))
+            hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+            self.send_error(req_id, -32602, f"Unknown tool: {name}.{hint}")
+            return
+
+        if name not in active_names:
+            cat = tool_category(name, spec.category)
+            disabled_payload = {
+                "ok": False,
+                "error": f"Tool '{name}' (toolset '{cat}') is disabled in active profile '{active_profile}'.",
+                "tool": name,
+                "toolset": cat,
+                "profile": active_profile,
+                "recovery_hint": (
+                    f"Call manage_toolsets(action='enable', toolsets=['{cat}']) "
+                    "or manage_toolsets(action='set_profile', profile='full') to activate it."
+                ),
+            }
+            self.send_result(
+                req_id,
+                {
+                    "content": [
+                        {"type": "text", "text": json.dumps(disabled_payload, indent=2, ensure_ascii=False)}
+                    ],
+                    "structuredContent": disabled_payload,
+                    "isError": True,
+                },
+            )
             return
 
         try:
@@ -466,6 +608,7 @@ class MCPServer:
                 req_id=req_id,
                 on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
                 on_reload=self.hot_reload,
+                on_toolsets_change=self.manage_toolsets,
                 client_name=str(self.client_info.get("name") or ""),
                 meta=meta if isinstance(meta, dict) else {},
             )
@@ -495,7 +638,17 @@ class MCPServer:
                 f"Tool '{name}' (req_id={req_id}) raised {type(exc).__name__}: {exc}\n{traceback.format_exc()}",
                 self._server_log_path(),
             )
-            err_payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            err_payload: dict[str, Any] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            if isinstance(exc, ValueError):
+                req_fields = spec.input_schema.get("required") or []
+                if req_fields:
+                    err_payload["recovery_hint"] = (
+                        f"Check parameter types and required fields for '{name}': {', '.join(req_fields)}."
+                    )
+            elif isinstance(exc, FileNotFoundError):
+                err_payload["recovery_hint"] = (
+                    "Verify the relative path with find_files or project_overview before retrying."
+                )
             self.send_result(
                 req_id,
                 {

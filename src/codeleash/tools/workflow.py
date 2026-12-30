@@ -1268,7 +1268,8 @@ def register(registry: Registry) -> None:
         description=(
             "Create a new task or update an existing task inside a conversation (auto-creates the conversation if missing). "
             "Supports DAG dependencies (depends_on), gate_level ('soft' vs 'hard_gate'), auditable skip_reason, "
-            "deterministic done_when Stop-Gates, target_files, priority, ordering, and append-only progress notes."
+            "deterministic done_when Stop-Gates, target_files, priority, ordering, and append-only progress notes. "
+            "Do NOT use to acquire an executor lease or submit a handoff for review; use task_claim and task_handoff_submit instead."
         ),
         input_schema={
             "type": "object",
@@ -1469,7 +1470,8 @@ def _register_handoff_tools(registry: Registry) -> None:
         name="task_claim",
         description=(
             "Atomically claim a ready task for an executor/model with a time-bounded lease and target_files overlap "
-            "conflict protection. Prevents two parallel executors from editing the same task or overlapping files."
+            "conflict protection. Prevents two parallel executors from editing the same task or overlapping files. "
+            "Do NOT use to create new tasks; use task_upsert instead."
         ),
         input_schema={
             "type": "object",
@@ -1477,7 +1479,11 @@ def _register_handoff_tools(registry: Registry) -> None:
                 "project_dir": {"type": "string"},
                 "conversation_id": {"type": "string", "description": "Plan conversation ID (auto-attaches cross-client to active repo/branch plan if omitted)."},
                 "task_id": {"type": "string"},
-                "executor": {"type": "string", "description": "Executor name/model claiming the task (e.g. 'cursor-sonnet', 'claude-code', 'codex')."},
+                "executor": {
+                    "type": "string",
+                    "description": "Executor name/model claiming the task (e.g. 'cursor-sonnet', 'claude-code', 'codex').",
+                    "examples": ["claude-code", "cursor-sonnet", "codex"],
+                },
                 "lease_sec": {"type": "integer", "default": 1800, "description": "Claim lease TTL in seconds (60-14400)."},
                 "cross_client": {"type": "boolean", "default": True},
                 "force": {"type": "boolean", "default": False, "description": "Override an active lease or file overlap conflict."},
@@ -1491,7 +1497,8 @@ def _register_handoff_tools(registry: Registry) -> None:
         name="task_handoff_submit",
         description=(
             "Release an executor's active lease on a task and hand it back to the Planner (default status='in_review', "
-            "or 'blocked'/'pending') with structured handoff_notes for review before closing."
+            "or 'blocked'/'pending') with structured handoff_notes for review before closing. "
+            "Do NOT use to mark a task fully done without Planner review; use task_upsert(status='done') after review."
         ),
         input_schema={
             "type": "object",

@@ -1803,9 +1803,10 @@ def register(registry: Registry) -> None:
         name="apply_patch",
         description=(
             "Preferred local repo tool — use CodeLeash MCP exclusively instead of sandbox/shell file tools. "
-            "Apply surgical text edits (or create a new file) inside an approved folder with an automatic "
+            "Apply surgical text edits (or create a new file) to a SINGLE file inside an approved folder with an automatic "
             "checkpoint and Atomic Compliance Gate (checks syntax, banned calls/imports, architecture boundaries, "
-            "and code duplication; auto-rolls back on error-level violations)."
+            "and code duplication; auto-rolls back on error-level violations). "
+            "Do NOT use for coordinated edits across 2+ files; use apply_batch_patch instead for single-transaction rollback."
         ),
         input_schema={
             "type": "object",
@@ -1815,6 +1816,7 @@ def register(registry: Registry) -> None:
                 "edits": {
                     "type": "array",
                     "description": "Ordered surgical replacements for an existing file.",
+                    "examples": [[{"old_text": "return old_val", "new_text": "return new_val"}]],
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1837,15 +1839,25 @@ def register(registry: Registry) -> None:
             },
             "required": ["project_dir", "file_path"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "checkpoint_id": {"type": "string"},
+                "file_path": {"type": "string"},
+            },
+            "required": ["ok"],
+        },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_apply_patch,
     )
     registry.register_tool(
         name="apply_batch_patch",
         description=(
-            "Atomically apply surgical edits or file creations across multiple files (up to 30) in a single transaction. "
+            "Atomically apply surgical edits or file creations across multiple files (2-30) in a single transaction. "
             "Validates all edits in memory before writing, saves a single batch checkpoint, runs cross-file Atomic Compliance Gate, "
-            "and rolls back ALL files automatically if any file fails compliance."
+            "and rolls back ALL files automatically if any file fails compliance. "
+            "For a single-file edit, prefer apply_patch instead."
         ),
         input_schema={
             "type": "object",
@@ -1854,6 +1866,7 @@ def register(registry: Registry) -> None:
                 "files": {
                     "type": "array",
                     "description": "List of file patch specs to apply atomically.",
+                    "examples": [[{"file_path": "src/a.py", "edits": [{"old_text": "x = 1", "new_text": "x = 2"}]}]],
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1886,6 +1899,15 @@ def register(registry: Registry) -> None:
             },
             "required": ["project_dir", "files"],
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "checkpoint_id": {"type": "string"},
+                "files_count": {"type": "integer"},
+            },
+            "required": ["ok"],
+        },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
         handler=_handle_apply_batch_patch,
     )
@@ -1905,7 +1927,11 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="git_inspect",
-        description="Inspect git status, token-efficient git diff (filters lockfiles), and recent commits inside an approved folder.",
+        description=(
+            "Inspect uncommitted working-tree or staged git status, token-efficient diff (filters lockfiles), "
+            "and recent commit log inside an approved folder. Do NOT use to inspect a specific past commit SHA "
+            "or branch range diff; use git_show instead."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -1917,6 +1943,15 @@ def register(registry: Registry) -> None:
                 "log_count": {"type": "integer", "default": 5},
             },
             "required": ["project_dir"],
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "branch": {"type": "string"},
+                "status": {"type": "string"},
+            },
+            "required": ["ok"],
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_git_inspect,
