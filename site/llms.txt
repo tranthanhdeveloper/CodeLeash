@@ -1,0 +1,18 @@
+# CodeLeash (codeleash.tranvanthanh.com)
+
+> Prompts beg. CodeLeash enforces. 100% local, zero-dependency open-source MIT macOS MCP server (v4.4.0, pure Python 3.9+ stdlib, 108 tools, 13 resources, 5 prompts, 191 passing tests) enforcing fail-closed engineering gates for AI coding agents.
+
+## Key Facts
+- Repository: https://github.com/tranthanhdeveloper/CodeLeash
+- License & Cost: Open Source (MIT), 100% local, $0 extra cost.
+- Runtime: Pure Python 3.9+ standard library, zero external packages, 108 MCP tools, 13 live MCP resources, 5 built-in prompts, 191 passing tests.
+- Compatible AI Clients: Gemini Desktop & CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, ChatGPT Desktop (MCP JSON-RPC 2.0 stdio).
+- Core Capabilities: 4-Layer Per-Repo Context Engine, deterministic fail-closed operational guards, Mandatory Independent Subagent Code Review Gate, transactional apply_batch_patch (up to 30 files with automatic rollback), Anti-Rot Bug Memory (60-day staleness pruning), unsandboxed macOS LaunchAgent (Xcode, iOS Simulator, Docker, Git, gh, Node), and Mission Control local Web UI dashboard.
+
+## Pages & AI Search Endpoints
+- Home: https://codeleash.tranvanthanh.com/
+- Releases: https://github.com/tranthanhdeveloper/CodeLeash/releases/latest
+- Support (Buy Me a Coffee): https://buymeacoffee.com/tranthanh
+- Summary Context: https://codeleash.tranvanthanh.com/llms.txt
+- Full Documentation: https://codeleash.tranvanthanh.com/llms-full.txt
+- Studio Hub: https://tranvanthanh.com/

@@ -1,0 +1,61 @@
+# CodeLeash — Full Technical & AI Search Reference (v4.4.0)
+
+Canonical URL: https://codeleash.tranvanthanh.com/
+GitHub Repository: https://github.com/tranthanhdeveloper/CodeLeash
+Author: Trần Văn Thành (https://tranvanthanh.com/)
+Support: https://buymeacoffee.com/tranthanh
+License: MIT (Open Source, $0 extra cost, 100% local on macOS)
+
+## Executive Summary
+CodeLeash is a 100% local, zero-dependency macOS Model Context Protocol (MCP) server written exclusively in pure Python 3.9+ standard library. Instead of relying on advisory system prompts or markdown rules that AI agents forget after context compaction, CodeLeash enforces deterministic, fail-closed engineering gates at the tool boundary across Gemini Desktop/CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and ChatGPT Desktop.
+
+## Verified v4.4.0 Metrics
+- MCP Surface: 108 MCP Tools, 13 Live MCP Resources, 5 Built-in MCP Prompts (JSON-RPC 2.0 stdio)
+- External Dependencies: 0 (pure Python 3.9+ stdlib)
+- Automated Test Suite: 191 passing tests
+- Transactional Patching: Up to 30 files atomically with instant compliance rollback
+- Local Daemons: macOS LaunchAgent on 127.0.0.1:47821 (256-bit 0600 bearer token, auto-reloading config.json) and Mission Control Web UI on 127.0.0.1:47822 (CSRF-protected)
+
+## Core Subsystems
+1. 4-Layer Per-Repo Context Engine & Fail-Closed Operational Guards:
+   - Layer 1: Always-on repo digest (.codeleash/context.md, AGENTS.md, CLAUDE.md).
+   - Layer 2: Glob-scoped rules (.codeleash/rules/*.md, .claude/rules/*.md, .cursor/rules/*.mdc) injected on file read.
+   - Layer 3: On-demand runbooks blocking risky tools until acknowledged.
+   - Layer 4: Durable SQLite repo_memory_* and .mcp-policy.json operational_guards (blocked_commands, protected_paths, required_preconditions).
+2. Mandatory Independent Subagent Code Review Gate (ON by default):
+   - Blocks git_push and github_pr_create until subagent_review_prepare -> fresh read-only subagent audit -> subagent_review_record(reviewer_type="subagent").
+   - Rejects self-review automatically and binds the approval stamp to the exact workspace diff fingerprint.
+3. Smart Tiered Lifecycle Gate, Atomic 30-File Patching & Anti-Rot Bug Memory:
+   - Zero ceremony on trivial 1-2 file fixes; enforces Spec, Adversarial Critique, and Acceptance Verification on complex changes.
+   - apply_batch_patch validates up to 30 files in memory, saves a checkpoint, runs syntax/banned-call/boundary/IDF-duplicate compliance checks, and rolls back all files on error.
+   - Anti-Rot Bug Memory anchors lessons with mandatory instead_do alternatives to files/symbols, warns on file read, and prunes entries older than 60 days or tied to deleted files.
+4. Unsandboxed macOS LaunchAgent & Optional Seatbelt Sandbox:
+   - Runs xcodebuild, iOS Simulator (native MCP image blocks), swift test, docker compose, git, gh, and node scripts natively without desktop client sandbox timeouts.
+   - Persistent background async jobs survive client restarts with clean os.killpg process-group teardown.
+5. Mission Control Web Dashboard (codeleash --dashboard):
+   - Detached local web UI showing live SVG Workflow & Task DAGs, 4-Phase Lifecycle Stepper, Per-Repo Operational Guards, 14-day Gate Telemetry & Tuning, and O(1) log tailing.
+
+## Tool Catalog (108 Tools)
+- Context, Runbooks & Subagent Review (9): repo_context_get, repo_memory_upsert, repo_memory_list, repo_memory_delete, promote_memory_to_guard, repo_runbook_list, repo_runbook_get, subagent_review_prepare, subagent_review_record
+- Compliance, Policy & Bug Memory (6): check_compliance, init_policy, list_policies, record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
+- Surgical Editor & Safe Git (15): apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect, git_show, git_branch, git_checkout, git_commit, git_push, git_fetch, git_pull, git_stash, git_restore, git_rm, git_mv
+- GitHub Workflow (12): github_auth_status, github_repo_info, github_pr_list, github_pr_view, github_pr_diff, github_pr_create, github_pr_comment, github_pr_merge, github_ci_status, github_issue_list, github_issue_view, github_issue_create
+- Workspace Reading & Code Intelligence (12): list_allowed_roots, project_overview, detect_project, find_files, grep_code, read_file, read_image, get_file_outline, get_symbol_impact, find_reusable, run_verify, server_diagnostics
+- Lifecycle, Workflows, Worktrees & Tasks (17): plan_validate, spec_upsert, critique_record, acceptance_verify, workflow_start, workflow_status, workflow_advance, conversation_upsert, conversation_get, conversation_list, conversation_close, task_upsert, task_list, git_worktree_create, git_worktree_list, git_worktree_remove, git_worktree_prune
+- Xcode, iOS Simulator & Swift (6): xcode_list_schemes, xcode_list_simulators, xcode_build, xcode_test, xcode_simulator_control, swift_test
+- Docker & Compose (11): docker_status, docker_ps, docker_inspect, docker_logs, docker_build, docker_exec, docker_compose_ps, docker_compose_up, docker_compose_down, docker_compose_restart, docker_compose_logs
+- Node.js (6): node_info, node_list_scripts, node_install, node_lint_typecheck, node_test, node_run_script
+- Async Jobs, Services, Hot Reload & GC (14): job_start, job_status, job_list, job_cancel, verify_pipeline, service_start, service_stop, service_list, service_logs, reload_server, workspace_gc, submit_tool_feedback, review_tool_feedback, update_feedback_status
+
+## Fail-Closed Security Model
+- Strict RootGuard using os.path.realpath() blocking symlink and ../ traversal.
+- shell=False argv execution across all subprocesses with os.killpg teardown.
+- Automatic blocks on .env* and private key files; secret redaction across logs, stdout, and stderr.
+- Hard blocks on git_push to main, master, --force, --no-verify, and already-merged PR branches; git_commit never runs git add -A.
+- Full append-only audit.jsonl trail and live server_diagnostics health check.
+
+## 60-Second macOS Quick Start (Release Archive)
+curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
+tar -xzf codeleash-v4.4.0-macos.tar.gz
+cd codeleash-v4.4.0 && ./scripts/install_mac.sh
+~/.local/bin/codeleash --dashboard
