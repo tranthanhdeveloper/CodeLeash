@@ -15,6 +15,7 @@ from ..jobs import JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_PO
 DEFAULT_POLL_WAIT_SEC = int(getattr(_jobs_mod, "DEFAULT_POLL_WAIT_SEC", 12))
 from ..lessons import LessonStore
 from ..policy import load_policy
+from ..post_edit_pipeline import VerifyRetryBudgetStore, build_failure_signature
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..sandbox import (
@@ -268,6 +269,8 @@ def _attach_job_postprocessing(
             failed=False,
             deja_vu_matched=False,
         )
+        scope_key = f"pipeline:{pipeline_name}" if pipeline_name else f"job:{job_name or 'default'}"
+        res["retry_budget"] = VerifyRetryBudgetStore(ctx.config.audit_log_path.parent).record_pass(cwd, scope_key)
         nxt = build_post_verify_next_action(cwd, ctx, fp, gate_store)
         if nxt is not None:
             res["next_action"] = nxt
@@ -297,10 +300,49 @@ def _attach_job_postprocessing(
                 failed=True,
                 deja_vu_matched=bool(known),
             )
-        stage_cwd = cwd
         psummary = res.get("pipeline_summary")
+        failed_stage_name = psummary.get("failed_stage") if isinstance(psummary, dict) else None
+        retry_budget: dict[str, Any] | None = None
+        if cwd:
+            pol = load_policy(cwd)
+            max_retries = int(pol.get("max_verify_retries", 2))
+            job_name = str(res.get("name") or "")
+            p_name = str(psummary.get("pipeline") or "").strip() if isinstance(psummary, dict) else ""
+            if not p_name and job_name.startswith("pipeline:"):
+                p_name = job_name[len("pipeline:") :].strip()
+            scope_key = f"pipeline:{p_name}" if p_name else f"job:{job_name or 'default'}"
+            sig = build_failure_signature(
+                failed_stage=str(failed_stage_name or ""),
+                parsed_failures=parsed,
+                exit_code=res.get("exit_code"),
+            )
+            first_msg = ""
+            if parsed.get("failures"):
+                first_msg = str(parsed["failures"][0].get("message") or "")
+            retry_budget = VerifyRetryBudgetStore(ctx.config.audit_log_path.parent).record_failure(
+                cwd,
+                scope_key,
+                failure_signature=sig,
+                detail=first_msg or str(failed_stage_name or f"exit={res.get('exit_code')}"),
+                max_retries=max_retries,
+                job_id=str(res.get("job_id") or ""),
+            )
+            res["retry_budget"] = retry_budget
+            if retry_budget.get("escalate_to_human"):
+                res["escalate_to_human"] = True
+                res["next_action"] = build_next_action(
+                    action="escalate_to_human",
+                    ask_user=True,
+                    reason=(
+                        f"Verification retry budget exhausted ({retry_budget['consecutive_failures']}/"
+                        f"{retry_budget['max_retries']} consecutive failures on '{scope_key}'). "
+                        "Stop retrying and escalate to the user with the failure history."
+                    ),
+                )
+                return res
+
+        stage_cwd = cwd
         if isinstance(psummary, dict):
-            failed_stage_name = psummary.get("failed_stage")
             for st in psummary.get("stages") or []:
                 if isinstance(st, dict) and (st.get("name") == failed_stage_name or st.get("ok") is False):
                     if st.get("cwd"):

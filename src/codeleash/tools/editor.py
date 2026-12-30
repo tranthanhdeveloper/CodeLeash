@@ -17,6 +17,7 @@ from ..gc import prune_checkpoints, should_run_lazy_gc
 from ..indexer import CodeIndexer
 from ..lessons import check_test_regression_integrity
 from ..policy import evaluate_file_compliance, load_policy
+from ..post_edit_pipeline import run_post_edit_hooks
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..telemetry import (
@@ -306,11 +307,21 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(after_text, encoding="utf-8")
 
+    # Optional deterministic post-edit hooks (e.g. auto-format / fast lint) before compliance
+    pol = load_policy(project_dir, rel_path=rel_path)
+    hook_report: dict[str, Any] | None = None
+    if bool(args.get("run_hooks", True)):
+        hook_report = run_post_edit_hooks(project_dir, [rel_path], pol, ctx.runner)
+        if rel_path in (hook_report.get("modified_files") or []):
+            try:
+                after_text = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                hook_report.setdefault("errors", []).append({"hook": "post_read", "error": str(exc)})
+
     # Atomic Compliance Gate
     compliance_report: dict[str, Any] | None = None
     indexer = _indexer_for(ctx)
     if verify_compliance:
-        pol = load_policy(project_dir, rel_path=rel_path)
         compliance_report = evaluate_file_compliance(
             project_dir,
             rel_path,
@@ -410,7 +421,100 @@ def _handle_apply_patch(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     }
     if reusable_hints:
         result["reusable_hints"] = reusable_hints
+    hook_errors = (hook_report or {}).get("errors") or []
+    if hook_report and (hook_report.get("ran") or hook_errors or hook_report.get("skipped")):
+        result["post_edit_hooks"] = hook_report
+    req_pipeline = str(args.get("pipeline") or "").strip()
+    if hook_errors:
+        result["harness_verdict"] = "red_fix_required"
+        if req_pipeline:
+            result["pipeline_result"] = {
+                "ok": False,
+                "error": "Blocked by required post_edit_hooks error(s); fix hook errors before running pipeline.",
+                "hook_errors": hook_errors,
+            }
+    elif req_pipeline:
+        _attach_post_edit_pipeline_run(
+            result,
+            project_dir=project_dir,
+            requested_pipeline=req_pipeline,
+            policy=pol,
+            ctx=ctx,
+            wait_sec=int(args.get("pipeline_wait_sec", 12)),
+            compliance_passed=bool(verify_compliance and compliance_report and compliance_report.get("ok")),
+        )
     return result
+
+
+def _attach_post_edit_pipeline_run(
+    result: dict[str, Any],
+    *,
+    project_dir: str,
+    requested_pipeline: str,
+    policy: dict[str, Any],
+    ctx: ToolContext,
+    wait_sec: int = 12,
+    compliance_passed: bool = False,
+) -> None:
+    """Execute a configured verify_pipeline directly after a clean patch (Thinker -> Submit -> Pipeline)."""
+    resolved = requested_pipeline
+    if resolved.lower() == "auto":
+        resolved = str(policy.get("default_pipeline") or "").strip()
+        if not resolved:
+            pipelines = policy.get("pipelines") if isinstance(policy.get("pipelines"), dict) else {}
+            resolved = "default" if "default" in pipelines else (next(iter(pipelines.keys()), ""))
+    if not resolved:
+        result["pipeline_result"] = {
+            "ok": False,
+            "error": "No pipeline configured in .mcp-policy.json ('default_pipeline' or 'pipelines').",
+        }
+        result["harness_verdict"] = "red_fix_required"
+        return
+
+    if compliance_passed:
+        fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+        QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+            project_dir=project_dir,
+            kind="compliance",
+            fingerprint=fp["fingerprint"],
+            passed=True,
+            detail="post_edit_atomic_compliance",
+        )
+
+    from .jobs import _handle_verify_pipeline
+
+    pipe_res = _handle_verify_pipeline(
+        {
+            "project_dir": project_dir,
+            "pipeline": resolved,
+            "initial_wait_sec": max(1, min(int(wait_sec), 12)),
+        },
+        ctx,
+    )
+    result["pipeline_result"] = pipe_res
+
+    status = str(pipe_res.get("status") or "")
+    if status == "running":
+        result["harness_verdict"] = "running"
+        if pipe_res.get("next_action"):
+            result["next_action"] = pipe_res["next_action"]
+    elif pipe_res.get("ok") and pipe_res.get("exit_code") == 0:
+        result["harness_verdict"] = "green_ready_for_review"
+        if pipe_res.get("next_action"):
+            result["next_action"] = pipe_res["next_action"]
+        if ctx.on_phase_event is not None:
+            phase_change = ctx.on_phase_event("review")
+            if phase_change:
+                result["phase_transition"] = phase_change
+    elif pipe_res.get("escalate_to_human") or (pipe_res.get("retry_budget") or {}).get("escalate_to_human"):
+        result["harness_verdict"] = "escalate_to_human"
+        result["escalate_to_human"] = True
+        if pipe_res.get("next_action"):
+            result["next_action"] = pipe_res["next_action"]
+    else:
+        result["harness_verdict"] = "red_fix_required"
+        if pipe_res.get("next_action"):
+            result["next_action"] = pipe_res["next_action"]
 
 
 def _save_batch_checkpoint(
@@ -615,6 +719,22 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(item["after_text"], encoding="utf-8")
 
+    # Phase 3.5: Deterministic post-edit hooks (e.g. auto-format / fast lint) before compliance
+    root_pol = load_policy(project_dir)
+    hook_report: dict[str, Any] | None = None
+    if bool(args.get("run_hooks", True)):
+        hook_report = run_post_edit_hooks(project_dir, batch_rel_paths, root_pol, ctx.runner)
+        modified_set = set(hook_report.get("modified_files") or [])
+        if modified_set:
+            for item in prepared:
+                if item["rel_path"] in modified_set:
+                    try:
+                        item["after_text"] = Path(item["target_path"]).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        hook_report.setdefault("errors", []).append(
+                            {"hook": "post_read", "file": item["rel_path"], "error": str(exc)}
+                        )
+
     # Phase 4: Sync index for all modified files, then evaluate compliance across the whole batch
     indexer = _indexer_for(ctx)
     for item in prepared:
@@ -693,7 +813,7 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
         test_integrity_warnings.extend(
             check_test_regression_integrity(item["rel_path"], item["before_text"], item["after_text"])
         )
-    return {
+    batch_result: dict[str, Any] = {
         "ok": True,
         "checkpoint_id": checkpoint_id,
         "files_count": len(prepared),
@@ -709,6 +829,29 @@ def _handle_apply_batch_patch(args: dict[str, Any], ctx: ToolContext) -> dict[st
             reason="Batch patch succeeded atomically. Continue directly to tests/compliance verification without asking the user.",
         ),
     }
+    batch_hook_errors = (hook_report or {}).get("errors") or []
+    if hook_report and (hook_report.get("ran") or batch_hook_errors or hook_report.get("skipped")):
+        batch_result["post_edit_hooks"] = hook_report
+    req_pipeline = str(args.get("pipeline") or "").strip()
+    if batch_hook_errors:
+        batch_result["harness_verdict"] = "red_fix_required"
+        if req_pipeline:
+            batch_result["pipeline_result"] = {
+                "ok": False,
+                "error": "Blocked by required post_edit_hooks error(s); fix hook errors before running pipeline.",
+                "hook_errors": batch_hook_errors,
+            }
+    elif req_pipeline:
+        _attach_post_edit_pipeline_run(
+            batch_result,
+            project_dir=project_dir,
+            requested_pipeline=req_pipeline,
+            policy=root_pol,
+            ctx=ctx,
+            wait_sec=int(args.get("pipeline_wait_sec", 12)),
+            compliance_passed=bool(verify_compliance and not errors_by_file),
+        )
+    return batch_result
 
 
 def _handle_rollback_checkpoint(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -1836,6 +1979,17 @@ def register(registry: Registry) -> None:
                     "description": "Set to false on large monorepos to skip duplicate-code scanning while keeping syntax/banned-call/boundary checks.",
                 },
                 "allow_violations": {"type": "boolean", "default": False},
+                "run_hooks": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run configured .mcp-policy.json post_edit_hooks (auto-format/fast lint) before Atomic Compliance Gate.",
+                },
+                "pipeline": {
+                    "type": "string",
+                    "description": "Optional verify_pipeline name (or 'auto') to run immediately after compliance passes.",
+                    "examples": ["auto", "default", "fast"],
+                },
+                "pipeline_wait_sec": {"type": "integer", "default": 12},
             },
             "required": ["project_dir", "file_path"],
         },
@@ -1896,6 +2050,17 @@ def register(registry: Registry) -> None:
                     "description": "Set to false on large monorepos to skip duplicate-code scanning while keeping syntax/banned-call/boundary checks.",
                 },
                 "allow_violations": {"type": "boolean", "default": False},
+                "run_hooks": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run configured .mcp-policy.json post_edit_hooks (auto-format/fast lint) before Atomic Compliance Gate.",
+                },
+                "pipeline": {
+                    "type": "string",
+                    "description": "Optional verify_pipeline name (or 'auto') to run immediately after compliance passes, stamping Quality Gate and returning a unified harness_verdict.",
+                    "examples": ["auto", "default", "fast"],
+                },
+                "pipeline_wait_sec": {"type": "integer", "default": 12},
             },
             "required": ["project_dir", "files"],
         },
