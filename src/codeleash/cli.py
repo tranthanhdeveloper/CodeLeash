@@ -72,16 +72,17 @@ def _cmd_init_config(config_path: Optional[str], roots: Optional[list[str]]) -> 
     if target.exists():
         print(f"Config already exists at: {target}", file=sys.stderr)
         return 1
+    is_macos = sys.platform == "darwin"
     template = {
         "allowed_roots": roots or [str(Path.home() / "devs")],
-        "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+        "developer_dir": "/Applications/Xcode.app/Contents/Developer" if is_macos else None,
         "extra_paths": [],
         "allow_dotenv_read": False,
         "allow_docker_exec": True,
         "allow_docker_compose_down_volumes": False,
         "max_timeout_sec": 900,
         "max_concurrent_services": 5,
-        "agent_mode": "auto",
+        "agent_mode": "auto" if is_macos else "off",
         "agent_port": 47821,
     }
     target.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -558,7 +559,7 @@ def run_diagnose(cfg: ServerConfig, tail_lines: int = 25) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="codeleash",
-        description="CodeLeash MCP Server & LaunchAgent for code compliance, Xcode, Docker, and Node.js on macOS.",
+        description="CodeLeash — Zero-dependency local MCP execution harness & CI compliance gate for macOS, Linux, and WSL2.",
     )
     parser.add_argument("--config", help="Path to config.json")
     parser.add_argument(
@@ -602,12 +603,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--dashboard-stop", action="store_true", help="Stop the background Mission Control dashboard daemon and exit")
     parser.add_argument("--dashboard-port", type=int, default=47822, help="Port for --dashboard (default: 47822)")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser when starting --dashboard")
+    parser.add_argument(
+        "--setup",
+        choices=["claude-code", "cursor", "codex", "gemini", "vscode", "all"],
+        help="Print ready-to-paste MCP client configuration (defaults to --profile auto) and exit",
+    )
+    parser.add_argument(
+        "--ci-check",
+        metavar="PROJECT_DIR",
+        help="Run headless compliance + policy freshness gate for CI/Linux/macOS and exit (0=pass, 1=fail)",
+    )
+    parser.add_argument(
+        "--fail-on-stale-policy",
+        action="store_true",
+        help="Fail --ci-check if policy freshness audit reports stale paths or bloated docs",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="output_json",
+        help="Emit machine-readable JSON output for --setup or --ci-check",
+    )
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args = parser.parse_args(argv)
 
     if args.version:
         print(f"{SERVER_NAME} {__version__}")
         return 0
+    if args.setup:
+        from .onboarding import generate_client_setup, render_setup_text
+
+        try:
+            payload = generate_client_setup(
+                args.setup,
+                profile=args.profile or "auto",
+                roots=args.roots,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.output_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(render_setup_text(payload))
+        return 0
+    if args.ci_check is not None:
+        from .onboarding import render_ci_check_text, run_ci_check
+
+        report, exit_code = run_ci_check(
+            args.ci_check,
+            fail_on_stale_policy=args.fail_on_stale_policy,
+        )
+        if args.output_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(render_ci_check_text(report))
+        return exit_code
     if args.init_config:
         return _cmd_init_config(args.config, args.roots)
     if args.add_roots:

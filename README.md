@@ -4,15 +4,14 @@
 
 **Turn Gemini Desktop, Claude Desktop, Claude Code, Codex, or Cursor into an Antigravity-grade Agentic Coding IDE — 100% local, zero dependencies, and a real fail-closed safety leash.**
 
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.9%2B%20stdlib)-brightgreen)](#60-second-quick-start-macos)
-[![Platform](https://img.shields.io/badge/platform-macOS%20LaunchAgent-0071e3)](#architecture)
-[![MCP Surface](https://img.shields.io/badge/MCP-108%20Tools%20%C2%B7%2013%20Resources%20%C2%B7%205%20Prompts-6366f1)](#full-tool-resource--prompt-reference)
-[![Tests](https://img.shields.io/badge/tests-191%20passing-10b981)](#60-second-quick-start-macos)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.9%2B%20stdlib)-brightgreen)](#60-second-quick-start-macos-linux-wsl2)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20WSL2%20%C2%B7%20CI-0071e3)](#60-second-quick-start-macos-linux-wsl2)
+[![MCP Surface](https://img.shields.io/badge/MCP-117%20Tools%20(--profile%20auto)%20%C2%B7%2013%20Resources%20%C2%B7%205%20Prompts-6366f1)](#full-tool-resource--prompt-reference)
+[![Tests](https://img.shields.io/badge/tests-240%2B%20passing-10b981)](#verified-benchmarks-v440)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](pyproject.toml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/tranthanhdeveloper)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-tranthanh-FFDD00?logo=buymeacoffee&logoColor=000)](https://buymeacoffee.com/tranthanh)
 
-[Why CodeLeash?](#why-codeleash-prompts-beg-codeleash-enforces) · [Flagship Capabilities](#flagship-capabilities-v440) · [60s Quick Start](#60-second-quick-start-macos) · [Architecture](#architecture) · [Tool Reference](#full-tool-resource--prompt-reference)
+[Why CodeLeash?](#why-codeleash-prompts-beg-codeleash-enforces) · [Benchmarks](#verified-benchmarks-v440) · [Quick Start](#60-second-quick-start-macos-linux-wsl2) · [Run in CI](#run-in-linux-ci-github-actions) · [Sponsors](#sponsors)
 
 </div>
 
@@ -20,7 +19,14 @@
 
 You already have Gemini or Claude. **CodeLeash** turns it into an autonomous macOS engineering harness that remembers every repo's deploy rules across context compactions, enforces **independent subagent code review** before every push/PR, applies transactional multi-file patches with instant rollback, runs native **Xcode / iOS Simulator / Docker / Node.js** pipelines without timeouts, and visualizes every live workflow in a local **Mission Control** web dashboard — all in pure Python 3.9+ standard library for **$0 extra**.
 
-*CodeLeash literally builds, reviews, tests, and ships itself from inside Gemini.*
+*CodeLeash literally builds, reviews, tests, and ships itself from inside Gemini — and runs identically across **macOS, Linux, WSL2, and CI** with `--profile auto` to keep your agent's context window lean.*
+
+## Sponsors
+
+CodeLeash is **100% open-source and free to use**. If CodeLeash saves your team from broken AI PRs and wasted token loops, consider [sponsoring development](SPONSORS.md):
+
+- **Individual Supporters & Insiders**: Early-access policy packs & priority triage — [Sponsor on GitHub](https://github.com/sponsors/tranthanhdeveloper)
+- **Corporate Sponsors (Bronze / Silver / Gold)**: Put your brand in front of engineers using Claude Code, Cursor, Codex, and Gemini — see [SPONSORS.md](SPONSORS.md)
 
 ---
 
@@ -98,31 +104,54 @@ flowchart LR
 
 ---
 
-## 60-Second Quick Start (macOS)
+## Verified Benchmarks (`v4.4.0`)
 
-### 1. Download Latest Release & Install LaunchAgent (Zero Dependencies)
+Measured with `PYTHONPATH=src python3 scripts/benchmark.py --compare-logs` (pure Python stdlib, SQLite WAL, zero external packages):
 
-Download `codeleash-v4.4.0-macos.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/tranthanhdeveloper/CodeLeash/releases/latest) and run the installer — no `git clone` required:
+| Deterministic Harness Operation | Median Latency | What It Protects Against |
+| :--- | :---: | :--- |
+| **Workflow 6-step cycle** (SQLite WAL) | **6.98 ms** | Stateless agents forgetting steps across turns |
+| **Post-edit auto-format hook** (`P1`) | **29.29 ms** | Unformatted diffs tripping compliance checks |
+| **2-retry escalation budget** (`P2`, 3 tx) | **2.19 ms** | Infinite AI test-fix loops burning API tokens |
+| **Session trace auditor** (`P3`, 500 events) | **6.90 ms** | Hidden rework spirals and blind execution |
+| **Policy freshness audit** (`P4`) | **0.03 ms** | Stale `.mcp-policy.json` paths and bloated docs |
+| **Quality Gate fingerprint** | **45.48 ms** | Unverified commits or pushes after edits |
+| **Hot reload (code + registry)** | **152.62 ms** | Dropping MCP connections while iterating |
+
+---
+
+## 60-Second Quick Start (macOS, Linux, WSL2)
+
+### 1. Install (Zero Dependencies — Pure Python 3.9+)
 
 ```bash
-curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
-tar -xzf codeleash-v4.4.0-macos.tar.gz
-cd codeleash-v4.4.0
-./scripts/install_mac.sh
+git clone --depth 1 https://github.com/tranthanhdeveloper/CodeLeash.git
+cd CodeLeash
+./scripts/install.sh
 ```
 
-> **Clean release install**: When run from an extracted release archive, `./scripts/install_mac.sh` copies runtime files into `~/.local/share/codeleash`, installs wrappers in `~/.local/bin/codeleash-mcp` (alias `~/.local/bin/codeleash`), and migrates any legacy `local-dev-mcp` config/state/LaunchAgent automatically. You can safely delete the downloaded folder afterward.
->
-> *Contributors developing from source*: `git clone https://github.com/tranthanhdeveloper/CodeLeash.git && cd CodeLeash && ./scripts/install_mac.sh` runs directly from the repo checkout.
+> On **macOS**, `./scripts/install.sh` automatically sets up the unsandboxed LaunchAgent for native Xcode/Simulator/Docker support. On **Linux / WSL2**, it installs lightweight `~/.local/bin/codeleash` and `~/.local/bin/codeleash-mcp` wrappers with `agent_mode: "off"`.
 
-### 2. Approve Your Repositories
+### 2. Approve Your Repo & Generate Lean Client Config (`--profile auto`)
+
+Avoid context-window bloat: `--setup` defaults to `--profile auto`, loading only the toolsets relevant to your repository stack:
 
 ```bash
-~/.local/bin/codeleash-mcp --add-root /path/to/MyProject
-~/.local/bin/codeleash-mcp --list-roots
-~/.local/bin/codeleash-mcp --check
-~/.local/bin/codeleash-mcp --smoke-test
+~/.local/bin/codeleash --add-root /path/to/MyProject
+~/.local/bin/codeleash --setup claude-code   # or: cursor | codex | gemini | vscode | all
+~/.local/bin/codeleash --check
 ```
+
+### Run in Linux CI (GitHub Actions)
+
+Run CodeLeash's deterministic compliance + policy freshness gate headlessly in CI without any MCP client or daemon:
+
+```bash
+~/.local/bin/codeleash --ci-check .
+~/.local/bin/codeleash --ci-check . --json --fail-on-stale-policy
+```
+
+Copy [`templates/github-actions-codeleash.yml`](templates/github-actions-codeleash.yml) into `.github/workflows/codeleash-ci.yml` for a 1-minute GitHub Actions setup.
 
 Optional `~/.config/codeleash/config.json` customization:
 
