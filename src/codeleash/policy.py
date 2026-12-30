@@ -19,9 +19,10 @@ from .indexer import (
     extract_file_intel_detailed,
 )
 from .lexer import strip_comments_and_strings
+from .stacks import stack_policy_presets
 
 POLICY_FILENAME = ".mcp-policy.json"
-AVAILABLE_PRESETS = ("auto", "ios-mvvm", "microservices", "frontend", "python-backend")
+AVAILABLE_PRESETS = ("auto", "ios-mvvm", "microservices", "frontend", "python-backend", *tuple(stack_policy_presets().keys()))
 
 
 def default_policy() -> dict[str, Any]:
@@ -375,18 +376,31 @@ def infer_architecture_preset(project_dir: str, stacks: list[str]) -> str:
                 return "frontend"
         except Exception:
             pass
+    if "java" in stacks and "nodejs" not in stacks:
+        return "java-spring"
+    if "dotnet" in stacks and "nodejs" not in stacks:
+        return "dotnet-clean-arch"
     if "python" in stacks:
         return "python-backend"
+    if "java" in stacks:
+        return "java-spring"
+    if "dotnet" in stacks:
+        return "dotnet-clean-arch"
     if "xcode/swift" in stacks:
         return "ios-mvvm"
     return "microservices" if "docker" in stacks else "frontend"
 
 
 def generate_starter_policy(stacks: list[str], preset: str = "auto", project_dir: str | None = None) -> dict[str, Any]:
-    """Generate a tailored starter .mcp-policy.json for iOS MVVM, Microservices, Frontend, or Python Backend."""
-    chosen = preset if preset in AVAILABLE_PRESETS and preset != "auto" else (
+    """Generate a tailored starter .mcp-policy.json for iOS MVVM, Microservices, Frontend, Python, Java Spring, or .NET."""
+    stack_presets = stack_policy_presets()
+    valid_presets = (*AVAILABLE_PRESETS, *tuple(k for k in stack_presets if k not in AVAILABLE_PRESETS))
+    chosen = preset if preset in valid_presets and preset != "auto" else (
         infer_architecture_preset(project_dir, stacks) if project_dir else "frontend"
     )
+
+    if chosen in stack_presets:
+        return stack_presets[chosen]()
 
     if chosen == "ios-mvvm":
         return {

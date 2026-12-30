@@ -29,6 +29,10 @@ _STATEFUL_SKIP_MODULES = frozenset({
 # Explicit dependency-first reload order for core non-stateful modules
 _ORDERED_CORE_MODULES = (
     "codeleash",
+    "codeleash.stacks",
+    "codeleash.stacks.builtin",
+    "codeleash.stacks.java",
+    "codeleash.stacks.dotnet",
     "codeleash.lexer",
     "codeleash.config",
     "codeleash.gc",

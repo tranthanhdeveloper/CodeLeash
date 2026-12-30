@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import MAX_READ_FILE_BYTES, redact_secrets, truncate_output
-from ..gc import delete_project_index, path_matches_prefix
+from ..gc import delete_project_index, path_matches_prefix, run_state_gc
 from ..registry import Registry, ToolContext
 from ..workflow import WorkflowStore, build_next_action
 from .editor import _validate_git_ref_name
@@ -782,6 +782,13 @@ def _handle_git_worktree_prune(args: dict[str, Any], ctx: ToolContext) -> dict[s
                         }
                     )
 
+    gc_result: dict[str, Any] | None = None
+    if bool(args.get("gc_state", True)):
+        try:
+            gc_result = run_state_gc(ctx.config.audit_log_path.parent, dry_run=dry_run)
+        except Exception as exc:
+            gc_result = {"ok": False, "error": str(exc)}
+
     return {
         "ok": bool(res.get("ok")),
         "main_worktree": main_root,
@@ -793,6 +800,7 @@ def _handle_git_worktree_prune(args: dict[str, Any], ctx: ToolContext) -> dict[s
         "removed_stale": removed_stale,
         "removed_stale_count": len(removed_stale),
         "remove_errors": remove_errors,
+        "gc_result": gc_result,
         "stdout": stdout,
         "stderr": stderr,
         "error": None if res.get("ok") else (stderr or res.get("error") or "git worktree prune failed."),

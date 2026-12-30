@@ -11,7 +11,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .config import IGNORED_DIRS, is_blocked_sensitive_path
 from .lexer import split_identifier_tokens, strip_comments_and_strings
@@ -486,16 +486,29 @@ def _parse_swift(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[I
 _GO_RUST_RE = re.compile(
     r"^\s*(?:(pub(?:\([^)]*\))?)\s+)?(?:async\s+)?(func|fn|struct|trait|type|interface)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"
 )
-_JVM_CS_IMPORT_RE = re.compile(r"^\s*(?:import|using)\s+(?:static\s+)?([A-Za-z_][\w.*]*)")
+_JVM_CS_IMPORT_RE = re.compile(
+    r"^\s*(?:global\s+)?(?:import|using)\s+(?:static\s+)?(?:[A-Za-z_]\w*\s*=\s*)?([A-Za-z_][\w.*]*)"
+)
+_JVM_CS_NAMESPACE_RE = re.compile(r"^\s*(?:package|namespace)\s+([A-Za-z_][\w.]*)")
 _JVM_CS_TYPE_RE = re.compile(
-    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(public|protected|private|internal)\s+)?(?:data\s+|sealed\s+|abstract\s+|final\s+|static\s+|open\s+|partial\s+)*(class|interface|enum|record|object)\s+([A-Za-z_]\w*)"
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+|\[[^\]]+\]\s+)*(?:(public|protected|private|internal)\s+)?"
+    r"(?:data\s+|sealed\s+|abstract\s+|final\s+|static\s+|open\s+|partial\s+|readonly\s+|ref\s+)*"
+    r"(record\s+struct|record\s+class|class|interface|enum|record|struct|object)\s+([A-Za-z_]\w*)"
 )
 _KOTLIN_FUN_RE = re.compile(
-    r"^\s*(?:(public|protected|private|internal)\s+)?(?:override\s+|suspend\s+|inline\s+)*fun\s+(?:<[^>]+>\s+)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_]\w*)\s*\("
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(public|protected|private|internal)\s+)?(?:override\s+|suspend\s+|inline\s+)*fun\s+(?:<[^>]+>\s+)?(?:[A-Za-z_][\w.<>?]*\.)?([A-Za-z_]\w*)\s*\("
 )
 _JAVA_CS_METHOD_RE = re.compile(
-    r"^\s*(public|protected|private|internal)\s+(?:static\s+|final\s+|async\s+|override\s+|virtual\s+|synchronized\s+)*[\w<>?\[\],.\s]+\s+([A-Za-z_]\w*)\s*\("
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+|\[[^\]]+\]\s+)*(public|protected|private|internal)\s+"
+    r"(?:static\s+|final\s+|async\s+|override\s+|virtual\s+|abstract\s+|sealed\s+|extern\s+|new\s+|synchronized\s+|partial\s+)*"
+    r"(?:<[^>]+>\s+)?[\w<>?\[\],.]+(?:\s+[\w<>?\[\],.]+){0,2}\s+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\("
 )
+_CS_PROPERTY_RE = re.compile(
+    r"^\s*(?:public|protected|private|internal)\s+"
+    r"(?:static\s+|virtual\s+|override\s+|abstract\s+|required\s+|readonly\s+|new\s+)*"
+    r"[\w<>?\[\],.]+(?:\s+[\w<>?\[\],.]+){0,2}\s+([A-Za-z_]\w*)\s*(?:\{\s*(?:get|set|init)\b|=>)"
+)
+_JVM_CS_DECL_HINT_RE = re.compile(r"\b(?:public|protected|private|internal|fun)\b")
 _DART_IMPORT_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""")
 _DART_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+|sealed\s+|base\s+|final\s+)?(class|mixin|enum|extension|typedef)\s+([A-Za-z_]\w*)"
@@ -575,34 +588,60 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
     if len(san_lines) < len(lines):
         san_lines.extend([""] * (len(lines) - len(san_lines)))
 
+    current_namespace = ""
+    n_lines = len(lines)
     for idx, line in enumerate(lines):
         san_line = san_lines[idx]
+        mns = _JVM_CS_NAMESPACE_RE.match(san_line)
+        if mns:
+            current_namespace = mns.group(1)
+            continue
         mi = _JVM_CS_IMPORT_RE.match(san_line)
         if mi:
-            target = mi.group(1)
+            target = mi.group(1).rstrip(";")
             leaf = target.rsplit(".", 1)[-1]
             names = (leaf,) if leaf.isidentifier() else ()
             imports.append(ImportRecord(target=target, line=idx + 1, names=names))
             continue
-        m = _JVM_CS_TYPE_RE.match(san_line)
+
+        # Join multi-line declaration headers (e.g. return type on one line, method name on next)
+        probe = san_line
+        if (
+            idx + 1 < n_lines
+            and len(san_line) <= 400
+            and san_line.strip()
+            and not san_line.rstrip().endswith((";", "{", "}", ")"))
+            and _JVM_CS_DECL_HINT_RE.search(san_line)
+        ):
+            probe = f"{san_line.rstrip()} {san_lines[idx + 1].lstrip()}"
+        if len(probe) > 600:
+            continue
+
+        m = _JVM_CS_TYPE_RE.match(probe)
         if m:
             access = m.group(1) or ("public" if language == "kotlin" else "internal")
+            raw_kind = " ".join(m.group(2).split())
+            kind = "record" if raw_kind.startswith("record") else raw_kind
+            type_name = m.group(3)
+            doc = _find_preceding_doc(lines, idx)
+            if current_namespace and not doc:
+                doc = f"{current_namespace}.{type_name}"
             symbols.append(
                 SymbolRecord(
                     rel_path=rel_path,
                     language=language,
-                    kind=m.group(2),
-                    name=m.group(3),
+                    kind=kind,
+                    name=type_name,
                     signature=line.strip().rstrip("{").strip()[:200],
                     start_line=idx + 1,
                     end_line=_estimate_block_end(san_lines, idx),
                     exported=access not in {"private", "protected"},
-                    doc=_find_preceding_doc(lines, idx),
+                    doc=doc,
                 )
             )
             continue
         if language == "kotlin":
-            mk = _KOTLIN_FUN_RE.match(san_line)
+            mk = _KOTLIN_FUN_RE.match(probe)
             if mk:
                 access = mk.group(1) or "public"
                 symbols.append(
@@ -619,9 +658,11 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
                     )
                 )
         else:
-            mm = _JAVA_CS_METHOD_RE.match(san_line)
-            if mm and mm.group(2) not in {"if", "for", "while", "switch", "catch"}:
+            mm = _JAVA_CS_METHOD_RE.match(probe)
+            if mm and mm.group(2) not in {"if", "for", "while", "switch", "catch", "foreach", "using", "lock"}:
                 access = mm.group(1)
+                is_expr_body = "=>" in san_line and san_line.rstrip().endswith(";")
+                end_ln = idx + 1 if is_expr_body else _estimate_block_end(san_lines, idx)
                 symbols.append(
                     SymbolRecord(
                         rel_path=rel_path,
@@ -630,11 +671,30 @@ def _parse_jvm_cs(rel_path: str, language: str, source: str) -> tuple[list[Symbo
                         name=mm.group(2),
                         signature=line.strip().rstrip("{").strip()[:200],
                         start_line=idx + 1,
-                        end_line=_estimate_block_end(san_lines, idx),
+                        end_line=end_ln,
                         exported=access in {"public", "internal"},
                         doc=_find_preceding_doc(lines, idx),
                     )
                 )
+                continue
+            if language == "csharp":
+                mp = _CS_PROPERTY_RE.match(san_line)
+                if mp and mp.group(1) not in {"get", "set", "init"}:
+                    access_match = re.match(r"^\s*(public|protected|private|internal)\b", san_line)
+                    access = access_match.group(1) if access_match else "internal"
+                    symbols.append(
+                        SymbolRecord(
+                            rel_path=rel_path,
+                            language=language,
+                            kind="property",
+                            name=mp.group(1),
+                            signature=line.strip().rstrip("{").strip()[:200],
+                            start_line=idx + 1,
+                            end_line=idx + 1 if (";" in san_line or "}" in san_line) else _estimate_block_end(san_lines, idx),
+                            exported=access in {"public", "internal"},
+                            doc=_find_preceding_doc(lines, idx),
+                        )
+                    )
     return symbols, imports
 
 
@@ -727,6 +787,25 @@ def _parse_php(rel_path: str, source: str) -> tuple[list[SymbolRecord], list[Imp
     return symbols, imports
 
 
+ParserProviderFn = Callable[[str, str], tuple[list[SymbolRecord], list[ImportRecord]]]
+_PARSER_PROVIDERS: dict[str, ParserProviderFn] = globals().get("_PARSER_PROVIDERS", {})
+
+
+def register_parser_provider(language: str, provider: ParserProviderFn) -> None:
+    """Register an optional external parser provider (e.g. Tree-sitter or LSP adapter) for a language."""
+    _PARSER_PROVIDERS[language.strip().lower()] = provider
+
+
+def unregister_parser_provider(language: str) -> None:
+    """Remove a previously registered custom parser provider."""
+    _PARSER_PROVIDERS.pop(language.strip().lower(), None)
+
+
+def get_parser_provider(language: str) -> ParserProviderFn | None:
+    """Look up a registered custom parser provider for a language."""
+    return _PARSER_PROVIDERS.get(language.strip().lower())
+
+
 def extract_file_intel_detailed(
     rel_path: str,
     source: str,
@@ -736,6 +815,10 @@ def extract_file_intel_detailed(
     lang = detect_language(rel_path)
     if lang is None:
         return None, [], []
+    custom_provider = get_parser_provider(lang)
+    if custom_provider is not None:
+        syms, imps = custom_provider(rel_path, source)
+        return lang, syms, imps
     if lang == "python":
         syms, imps = _parse_python(rel_path, source, py_tree=py_tree)
     elif lang in {"typescript", "javascript"}:
@@ -1261,8 +1344,14 @@ class CodeIndexer:
     def get_symbol_impact(self, project_dir: str, target: str, limit: int = 40) -> dict[str, Any]:
         root = os.path.realpath(project_dir)
         clean_target = target.strip().replace("\\", "/")
-        stem = Path(clean_target).stem
+        is_file_like = "/" in clean_target or Path(clean_target).suffix.lower() in LANGUAGE_BY_EXT
+        stem = Path(clean_target).stem if is_file_like else clean_target.rsplit(".", 1)[-1]
         symbol_leaf = clean_target.rsplit(".", 1)[-1]
+        namespace_prefix = (
+            clean_target.rsplit(".", 1)[0]
+            if (not is_file_like and "." in clean_target)
+            else ""
+        )
 
         conn = self._connect(root)
         try:
@@ -1271,18 +1360,26 @@ class CodeIndexer:
                 dict(row)
                 for row in conn.execute(
                     "SELECT rel_path, kind, name, signature, start_line, end_line FROM symbols "
-                    "WHERE name = ? OR name LIKE ? OR rel_path = ? LIMIT ?",
-                    (clean_target, f"%.{symbol_leaf}", clean_target, limit),
+                    "WHERE name = ? OR name = ? OR name LIKE ? OR doc = ? OR rel_path = ? LIMIT ?",
+                    (clean_target, symbol_leaf, f"%.{symbol_leaf}", clean_target, clean_target, limit),
                 ).fetchall()
             ]
             seen_edges: set[tuple[str, str, int]] = set()
             importers: list[dict[str, Any]] = []
 
-            # 1. Exact named symbol imports (e.g. `from .policy import load_policy` or `import { foo } from ...`)
-            for row in conn.execute(
-                "SELECT rel_path, target, line, symbol_name FROM import_symbols WHERE symbol_name = ? LIMIT ?",
-                (symbol_leaf, limit),
-            ).fetchall():
+            # 1. Exact named symbol imports (e.g. `from .policy import load_policy`, `import com.acme.OrderService`)
+            if namespace_prefix:
+                sym_rows = conn.execute(
+                    "SELECT rel_path, target, line, symbol_name FROM import_symbols "
+                    "WHERE symbol_name = ? AND target = ? LIMIT ?",
+                    (symbol_leaf, clean_target, limit),
+                ).fetchall()
+            else:
+                sym_rows = conn.execute(
+                    "SELECT rel_path, target, line, symbol_name FROM import_symbols WHERE symbol_name = ? LIMIT ?",
+                    (symbol_leaf, limit),
+                ).fetchall()
+            for row in sym_rows:
                 if row["rel_path"] == clean_target:
                     continue
                 edge = (row["rel_path"], row["target"], row["line"])
@@ -1297,12 +1394,20 @@ class CodeIndexer:
                         }
                     )
 
-            # 2. Module/path-level imports
+            # 2. Module/path/namespace-level imports (including Java `import pkg.*;` and C# `using Namespace;`)
             if len(importers) < limit:
-                for row in conn.execute(
-                    "SELECT rel_path, target, line FROM imports WHERE target LIKE ? OR target LIKE ? LIMIT ?",
-                    (f"%{clean_target}%", f"%{stem}%", limit),
-                ).fetchall():
+                if namespace_prefix:
+                    mod_rows = conn.execute(
+                        "SELECT rel_path, target, line FROM imports "
+                        "WHERE target = ? OR target = ? OR target = ? LIMIT ?",
+                        (clean_target, namespace_prefix, f"{namespace_prefix}.*", limit),
+                    ).fetchall()
+                else:
+                    mod_rows = conn.execute(
+                        "SELECT rel_path, target, line FROM imports WHERE target LIKE ? OR target LIKE ? LIMIT ?",
+                        (f"%{clean_target}%", f"%{stem}%", limit),
+                    ).fetchall()
+                for row in mod_rows:
                     if row["rel_path"] == clean_target:
                         continue
                     edge = (row["rel_path"], row["target"], row["line"])

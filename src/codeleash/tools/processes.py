@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from ..registry import Registry, ToolContext
+from ..stacks import merged_service_binaries
 from .node import build_script_cmd, detect_package_manager, read_package_json
 from .workflow import _resolve_conversation_id
 
-ALLOWED_SERVICE_BINARIES = frozenset({"npm", "pnpm", "yarn", "bun", "npx", "node", "docker", "python3"})
+ALLOWED_SERVICE_BINARIES = merged_service_binaries()
 
 
 def _handle_service_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

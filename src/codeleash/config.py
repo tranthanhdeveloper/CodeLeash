@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from .stacks import merged_ignored_dirs
+
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "codeleash" / "config.json"
 LEGACY_CONFIG_PATHS = (
     Path.home() / ".config" / "local-dev-mcp" / "config.json",
@@ -59,7 +61,7 @@ IGNORED_DIRS = frozenset({
     "htmlcov",
     ".tox",
     ".eggs",
-})
+}) | merged_ignored_dirs()
 
 BLOCKED_FILE_PATTERNS = (
     re.compile(r"(^|/)\.env(\..+)?$", re.IGNORECASE),

@@ -45,27 +45,18 @@ from ..sandbox import (
     resolve_safe_subdir,
     resolve_sandbox_settings,
 )
+from ..stacks import (
+    detect_plugin_stacks,
+    match_manifest_files,
+    merged_local_wrappers,
+    merged_verifiers,
+    resolve_safe_local_wrapper,
+    validate_stack_command_args,
+)
 from ..workflow import build_next_action
 
 # Note: docker compose mutations are intentionally excluded here so they always go through docker.py guardrails.
-ALLOWED_VERIFIERS: dict[str, list[str] | None] = {
-    "pytest": None,
-    "python3": None,  # Validated strictly below: -m <allowed_module> OR verified .agent/rules/**/*.py script
-    "swift": ["test", "build", "package"],
-    "swiftc": None,
-    "npm": ["test", "run"],
-    "pnpm": ["test", "run"],
-    "yarn": ["test", "run"],
-    "bun": ["test", "run"],
-    "npx": ["vitest", "jest", "tsc", "eslint", "biome", "next", "vite"],
-    "go": ["test", "vet", "build"],
-    "cargo": ["test", "check", "clippy", "build"],
-    "ruff": ["check"],
-    "swiftlint": ["lint", "version"],
-    "golangci-lint": ["run", "version"],
-    "ktlint": None,
-    "docker": ["ps", "images", "version", "info"],
-}
+ALLOWED_VERIFIERS: dict[str, list[str] | None] = merged_verifiers()
 
 ALLOWED_PYTHON_MODULES = frozenset({"unittest", "pytest", "py_compile", "mypy", "ruff"})
 
@@ -111,6 +102,10 @@ def _detect_subproject_entry(sub_dir: Path, root: Path) -> dict[str, Any] | None
         sub_stacks.append("go")
     if (sub_dir / "Cargo.toml").is_file():
         sub_stacks.append("rust")
+    plugin_sub = detect_plugin_stacks(sub_dir, sub_entries)
+    for st_name in plugin_sub:
+        if st_name not in sub_stacks:
+            sub_stacks.append(st_name)
 
     if not sub_stacks:
         return None
@@ -227,6 +222,11 @@ def detect_project_stacks(project_dir: str) -> dict[str, Any]:
     if (root / "Cargo.toml").is_file():
         other_stacks.append("rust")
 
+    plugin_stacks = detect_plugin_stacks(root, entries)
+    for st_name in plugin_stacks:
+        if st_name not in other_stacks:
+            other_stacks.append(st_name)
+
     stacks: list[str] = []
     if workspaces or xcodeproj or has_swift_pm:
         stacks.append("xcode/swift")
@@ -263,6 +263,7 @@ def detect_project_stacks(project_dir: str) -> dict[str, Any]:
         else None,
         "nodejs": node_info,
         "docker": docker_info,
+        **{k: v for k, v in plugin_stacks.items() if k not in {"xcode", "nodejs", "docker"}},
         "subprojects": subprojects,
         "top_level_entries": [e for e in entries if e not in IGNORED_DIRS][:60],
     }
@@ -312,6 +313,10 @@ def _handle_project_overview(args: dict[str, Any], ctx: ToolContext) -> dict[str
         "Cargo.toml",
         "go.mod",
     ]
+    entries = sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+    for extra in match_manifest_files(root, entries):
+        if extra not in manifest_names:
+            manifest_names.append(extra)
     manifests: dict[str, str] = {}
     max_chars_per_file = int(args.get("max_chars_per_file", 4000))
     for name in manifest_names:
@@ -706,19 +711,27 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     )
     binary = args.get("binary", "")
     cmd_args = args.get("args") or []
-    if binary not in ALLOWED_VERIFIERS:
+    local_wrappers = merged_local_wrappers()
+    is_local_wrapper = binary in local_wrappers
+    if binary not in ALLOWED_VERIFIERS and not is_local_wrapper:
         raise PermissionError(
-            f"Binary '{binary}' is not allowlisted. Allowed: {sorted(ALLOWED_VERIFIERS.keys())}"
+            f"Binary '{binary}' is not allowlisted. Allowed: {sorted(set(ALLOWED_VERIFIERS.keys()) | set(local_wrappers.keys()))}"
         )
     if not isinstance(cmd_args, list) or not all(isinstance(a, str) for a in cmd_args):
         raise ValueError("'args' must be an array of strings.")
 
-    allowed_subs = ALLOWED_VERIFIERS[binary]
+    allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_VERIFIERS[binary]
     if allowed_subs is not None:
         if not cmd_args or cmd_args[0] not in allowed_subs:
             raise PermissionError(
                 f"Subcommand for '{binary}' must be one of {allowed_subs}."
             )
+    validate_stack_command_args(binary, cmd_args, allowed_subs)
+    exec_binary = (
+        resolve_safe_local_wrapper(binary, run_cwd, project_dir, ctx.guard)
+        if is_local_wrapper
+        else binary
+    )
     policy = load_policy(project_dir)
     if binary == "python3":
         if not cmd_args:
@@ -755,7 +768,7 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     if args.get("sandbox") is True:
         sb_enabled = True
     res = ctx.runner.run(
-        [binary, *safe_args],
+        [exec_binary, *safe_args],
         cwd=run_cwd,
         timeout_sec=int(args.get("timeout_sec", 180)),
         use_xcode_env=binary in {"swift", "swiftc"},
@@ -967,7 +980,7 @@ def register(registry: Registry) -> None:
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "binary": {"type": "string", "enum": sorted(ALLOWED_VERIFIERS.keys())},
+                "binary": {"type": "string", "enum": sorted(set(ALLOWED_VERIFIERS.keys()) | set(merged_local_wrappers().keys()))},
                 "args": {"type": "array", "items": {"type": "string"}},
                 "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory."},
                 "pythonpath": {

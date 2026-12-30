@@ -22,6 +22,7 @@ from ..policy import (
 )
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
+from ..stacks import merged_local_wrappers, merged_repo_check_binaries, resolve_safe_local_wrapper, validate_stack_command_args
 from ..workflow import build_next_action
 from .workspace import detect_project_stacks
 
@@ -262,31 +263,29 @@ def _handle_init_policy(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     }
 
 
-ALLOWED_REPO_CHECK_BINARIES: dict[str, list[str] | None] = {
-    "python3": None,  # Strictly validated: -m <allowed_mod> or repo-local .py script
-    "swiftlint": ["lint", "version"],
-    "ruff": ["check"],
-    "mypy": None,
-    "npx": ["eslint", "tsc", "biome", "prettier"],
-    "go": ["vet"],
-    "cargo": ["check", "clippy"],
-    "ktlint": None,
-    "golangci-lint": ["run"],
-}
+ALLOWED_REPO_CHECK_BINARIES: dict[str, list[str] | None] = merged_repo_check_binaries()
 ALLOWED_REPO_CHECK_PY_MODS = frozenset({"unittest", "pytest", "py_compile", "mypy", "ruff"})
 
 
 def _validate_repo_check_cmd(binary: str, cmd_args: list[str], project_dir: str, ctx: ToolContext) -> list[str]:
-    if binary not in ALLOWED_REPO_CHECK_BINARIES:
+    local_wrappers = merged_local_wrappers()
+    is_local_wrapper = binary in local_wrappers
+    if binary not in ALLOWED_REPO_CHECK_BINARIES and not is_local_wrapper:
         raise PermissionError(
-            f"Binary '{binary}' is not allowlisted for repo_checks. Allowed: {sorted(ALLOWED_REPO_CHECK_BINARIES.keys())}"
+            f"Binary '{binary}' is not allowlisted for repo_checks. Allowed: {sorted(set(ALLOWED_REPO_CHECK_BINARIES.keys()) | set(local_wrappers.keys()))}"
         )
     if not isinstance(cmd_args, list) or not all(isinstance(a, str) for a in cmd_args):
         raise ValueError("'args' in repo_checks must be an array of strings.")
-    allowed_subs = ALLOWED_REPO_CHECK_BINARIES[binary]
+    allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_REPO_CHECK_BINARIES[binary]
     if allowed_subs is not None:
         if not cmd_args or cmd_args[0] not in allowed_subs:
             raise PermissionError(f"Subcommand for '{binary}' in repo_checks must be one of {allowed_subs}.")
+    validate_stack_command_args(binary, cmd_args, allowed_subs)
+    exec_binary = (
+        resolve_safe_local_wrapper(binary, project_dir, project_dir, ctx.guard)
+        if is_local_wrapper
+        else binary
+    )
     if binary == "python3":
         if not cmd_args:
             raise PermissionError("python3 repo_check requires '-m <module>' or a repo-local .py script.")
@@ -300,7 +299,7 @@ def _validate_repo_check_cmd(binary: str, cmd_args: list[str], project_dir: str,
             if not script_path.lower().endswith(".py"):
                 raise PermissionError("Only .py scripts inside project_dir may be executed via python3 repo_checks.")
     safe_args = ctx.guard.validate_args(cmd_args, project_dir)
-    return [binary, *safe_args]
+    return [exec_binary, *safe_args]
 
 
 def _run_repo_rules_check(

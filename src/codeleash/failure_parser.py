@@ -1,4 +1,4 @@
-"""Zero-dependency structured test & lint failure parser (pytest, unittest, ruff, mypy, jest/vitest, tsc, xcodebuild, go, cargo)."""
+"""Zero-dependency structured test & lint failure parser (pytest, unittest, ruff, mypy, jest/vitest, playwright, tsc, xcodebuild, go, cargo, java/junit, dotnet/msbuild)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import redact_secrets
+from .stacks import run_stack_failure_parsers
 
 # ANSI escape sequence stripper
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -41,6 +42,14 @@ _TSC_RE = re.compile(r"^([A-Za-z0-9_./-]+\.[cm]?[jt]sx?)\((\d+),(\d+)\):\s+error
 _JS_FAIL_FILE_RE = re.compile(r"^\s*(?:FAIL|❯)\s+([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?))")
 _JS_FAIL_CASE_RE = re.compile(r"^\s*(?:●|×|✕)\s+(.+)$")
 _JS_STACK_LOC_RE = re.compile(r"\(?([A-Za-z0-9_./-]+\.[cm]?[jt]sx?):(\d+):\d+\)?")
+
+# Playwright E2E:
+# "  1) [chromium] › e2e/extension.spec.ts:373:1 › Suite › test name ─────"
+# or "  1) e2e/extension.spec.ts:373:1 › test name"
+_PW_FAIL_HEADER_RE = re.compile(
+    r"^\s*\d+\)\s+(?:\[[^\]]+\]\s+›\s+)?([^\s:]+\.(?:[cm]?[jt]sx?)):(\d+):\d+\s+›\s+(.+?)(?:\s+─+)?$"
+)
+_PW_ERR_MSG_RE = re.compile(r"^(?:Error:|TimeoutError:|AssertionError:|Test timeout of \d+ms exceeded\.)\s*(.*)$")
 
 # Xcode / Swift compiler error & XCTest
 _SWIFT_ERR_RE = re.compile(r"^([^\s:]+\.(?:swift|m|mm|h|c|cpp)):(\d+):(\d+):\s+error:\s+(.+)$")
@@ -185,7 +194,39 @@ def parse_test_failures(raw_text: str, *, max_items: int = 30) -> dict[str, Any]
             i += 1
             continue
 
-        # 8. vitest / jest
+        # 8a. Playwright E2E failure block
+        m = _PW_FAIL_HEADER_RE.match(ln)
+        if m:
+            pw_file = m.group(1)
+            pw_line = int(m.group(2))
+            pw_test = m.group(3).strip().rstrip("─").strip()
+            pw_msg = ""
+            for j in range(i + 1, min(n, i + 18)):
+                sub = lines[j].strip()
+                if _PW_FAIL_HEADER_RE.match(lines[j]):
+                    break
+                if not pw_msg:
+                    me = _PW_ERR_MSG_RE.match(sub)
+                    if me:
+                        pw_msg = sub
+                mloc = _JS_STACK_LOC_RE.search(sub)
+                if (
+                    mloc
+                    and "node_modules" not in mloc.group(1)
+                    and (mloc.group(1) == pw_file or mloc.group(1).endswith("/" + pw_file))
+                ):
+                    pw_line = int(mloc.group(2))
+            _add(
+                runner="playwright",
+                file=pw_file,
+                line=pw_line,
+                test_name=pw_test,
+                message=pw_msg or "Playwright test failed",
+            )
+            i += 1
+            continue
+
+        # 8b. vitest / jest
         m = _JS_FAIL_FILE_RE.match(ln)
         if m:
             current_js_file = m.group(1)
@@ -239,6 +280,17 @@ def parse_test_failures(raw_text: str, *, max_items: int = 30) -> dict[str, Any]
                 continue
 
         i += 1
+
+    # 11. Pluggable StackPack failure parsers (Java/Maven/Gradle/JUnit, C#/MSBuild/dotnet test, custom packs)
+    for item in run_stack_failure_parsers(lines):
+        _add(
+            runner=str(item.get("runner") or "stack"),
+            file=item.get("file"),
+            line=item.get("line"),
+            test_name=item.get("test_name"),
+            code=item.get("code"),
+            message=str(item.get("message") or ""),
+        )
 
     total = len(failures)
     return {

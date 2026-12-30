@@ -23,6 +23,7 @@ from ..sandbox import (
     resolve_safe_subdir,
     resolve_sandbox_settings,
 )
+from ..stacks import merged_job_binaries, merged_local_wrappers, resolve_safe_local_wrapper, validate_stack_command_args
 from ..telemetry import record_job_outcome
 from ..workflow import WorkflowStore, build_next_action
 
@@ -32,26 +33,7 @@ def _jobs_for(ctx: ToolContext) -> JobManager:
         raise RuntimeError("JobManager is not initialized in ToolContext.")
     return ctx.jobs
 
-ALLOWED_JOB_BINARIES: dict[str, list[str] | None] = {
-    "docker": ["build", "compose"],
-    "pytest": None,
-    "mypy": None,
-    "ruff": ["check", "format"],
-    "python3": None,  # Validated strictly below: -m <allowed_mod> OR a repo-local .py script
-    "xcodebuild": None,
-    "swift": ["test", "build", "package"],
-    "npm": ["test", "run", "ci", "install"],
-    "pnpm": ["test", "run", "install"],
-    "yarn": ["test", "run", "install"],
-    "bun": ["test", "run", "install"],
-    "npx": ["vitest", "jest", "tsc", "eslint", "biome", "playwright", "next", "vite"],
-    "go": ["test", "vet", "build"],
-    "cargo": ["test", "check", "clippy", "build"],
-    "swiftlint": ["lint", "version"],
-    "golangci-lint": ["run", "version"],
-    "ktlint": None,
-    "make": None,
-}
+ALLOWED_JOB_BINARIES: dict[str, list[str] | None] = merged_job_binaries()
 
 ALLOWED_PYTHON_JOB_MODULES = frozenset({"unittest", "pytest", "mypy", "ruff", "py_compile", "build"})
 
@@ -114,17 +96,25 @@ def _validate_job_command(
     *,
     policy_root: str | None = None,
 ) -> list[str]:
-    if binary not in ALLOWED_JOB_BINARIES:
+    local_wrappers = merged_local_wrappers()
+    is_local_wrapper = binary in local_wrappers
+    if binary not in ALLOWED_JOB_BINARIES and not is_local_wrapper:
         raise PermissionError(
-            f"Binary '{binary}' is not allowlisted for async jobs. Allowed: {sorted(ALLOWED_JOB_BINARIES.keys())}"
+            f"Binary '{binary}' is not allowlisted for async jobs. Allowed: {sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(local_wrappers.keys()))}"
         )
     if not isinstance(cmd_args, list) or not all(isinstance(a, str) for a in cmd_args):
         raise ValueError("'args' must be an array of strings.")
 
-    allowed_subs = ALLOWED_JOB_BINARIES[binary]
+    allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_JOB_BINARIES[binary]
     if allowed_subs is not None:
         if not cmd_args or cmd_args[0] not in allowed_subs:
             raise PermissionError(f"Subcommand for '{binary}' must be one of {allowed_subs}.")
+    validate_stack_command_args(binary, cmd_args, allowed_subs)
+    exec_binary = (
+        resolve_safe_local_wrapper(binary, run_cwd, policy_root or run_cwd, ctx.guard)
+        if is_local_wrapper
+        else binary
+    )
 
     if binary == "docker" and len(cmd_args) >= 2 and cmd_args[0] == "compose":
         if cmd_args[1] == "down":
@@ -159,7 +149,7 @@ def _validate_job_command(
                 raise PermissionError("Only .py scripts inside the approved project folder may be executed via python3.")
 
     safe_args = ctx.guard.validate_args(cmd_args, run_cwd)
-    return [binary, *safe_args]
+    return [exec_binary, *safe_args]
 
 
 def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -538,7 +528,7 @@ def register(registry: Registry) -> None:
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
+                "binary": {"type": "string", "enum": sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(merged_local_wrappers().keys()))},
                 "args": {"type": "array", "items": {"type": "string"}},
                 "subdir": {"type": "string", "description": "Optional relative subdirectory inside project_dir to use as working directory (e.g. 'engine', 'services/market-data-feed')."},
                 "pythonpath": {
@@ -629,7 +619,7 @@ def register(registry: Registry) -> None:
                         "type": "object",
                         "properties": {
                             "name": {"type": "string"},
-                            "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
+                            "binary": {"type": "string", "enum": sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(merged_local_wrappers().keys()))},
                             "args": {"type": "array", "items": {"type": "string"}},
                             "cwd": {"type": "string"},
                             "subdir": {"type": "string"},
@@ -649,7 +639,7 @@ def register(registry: Registry) -> None:
                         "type": "object",
                         "properties": {
                             "name": {"type": "string"},
-                            "binary": {"type": "string", "enum": sorted(ALLOWED_JOB_BINARIES.keys())},
+                            "binary": {"type": "string", "enum": sorted(set(ALLOWED_JOB_BINARIES.keys()) | set(merged_local_wrappers().keys()))},
                             "args": {"type": "array", "items": {"type": "string"}},
                             "cwd": {"type": "string"},
                             "subdir": {"type": "string"},
