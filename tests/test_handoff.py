@@ -216,6 +216,19 @@ class TestMultiToolHandoff(unittest.TestCase):
         self.assertFalse(submitted["task"]["lease_active"])
         self.assertIn("Planner sign-off", submitted["task"]["handoff_notes"])
 
+        # Another executor cannot claim a task while it is waiting in_review without force=True
+        reclaim_review = self._call(
+            "task_claim",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": cid,
+                "task_id": t1,
+                "executor": "claude-code",
+            },
+        )
+        self.assertFalse(reclaim_review["ok"])
+        self.assertIn("in_review", reclaim_review["error"])
+
     def test_claim_blocks_unsatisfied_dependencies_and_overlapping_target_files(self) -> None:
         cid, t1, t2 = self._seed_plan()
 
@@ -232,7 +245,7 @@ class TestMultiToolHandoff(unittest.TestCase):
         self.assertFalse(dep_block["ok"])
         self.assertEqual(dep_block.get("unsatisfied_dependencies"), [t1])
 
-        # Add t_auth_docs overlapping ./src/auth.py (no depends_on)
+        # Add t_auth_docs overlapping ./src/auth.py via parent dir & .. normalization
         self._call(
             "task_upsert",
             {
@@ -240,7 +253,17 @@ class TestMultiToolHandoff(unittest.TestCase):
                 "conversation_id": cid,
                 "task_id": "t_auth_docs",
                 "title": "Add docstrings to auth.py",
-                "target_files": ["./src/auth.py"],
+                "target_files": ["src/../src/auth.py"],
+            },
+        )
+        self._call(
+            "task_upsert",
+            {
+                "project_dir": str(self.root),
+                "conversation_id": cid,
+                "task_id": "t_src_dir",
+                "title": "Refactor whole src directory",
+                "target_files": ["src/"],
             },
         )
 
@@ -251,7 +274,7 @@ class TestMultiToolHandoff(unittest.TestCase):
         )
         self.assertTrue(c1["ok"])
 
-        # exec-2 cannot claim t_auth_docs because src/auth.py overlaps with exec-1's active lease
+        # exec-2 cannot claim t_auth_docs (.. normalized) or t_src_dir (parent directory overlap)
         overlap = self._call(
             "task_claim",
             {"project_dir": str(self.root), "conversation_id": cid, "task_id": "t_auth_docs", "executor": "exec-2"},
@@ -259,6 +282,13 @@ class TestMultiToolHandoff(unittest.TestCase):
         self.assertFalse(overlap["ok"])
         self.assertEqual(len(overlap.get("file_conflicts", [])), 1)
         self.assertEqual(overlap["file_conflicts"][0]["overlapping_files"], ["src/auth.py"])
+
+        dir_overlap = self._call(
+            "task_claim",
+            {"project_dir": str(self.root), "conversation_id": cid, "task_id": "t_src_dir", "executor": "exec-2"},
+        )
+        self.assertFalse(dir_overlap["ok"])
+        self.assertEqual(dir_overlap["file_conflicts"][0]["overlapping_files"], ["src/auth.py"])
 
         # Same executor (exec-1) IS allowed to claim overlapping task
         same_exec = self._call(
@@ -329,7 +359,7 @@ class TestMultiToolHandoff(unittest.TestCase):
         self.assertIn("Architecture & Technical Critique", exported["markdown"])
         self.assertIn("Active Scoped Policy Rules", exported["markdown"])
         self.assertIn("Known Bug Lessons", exported["markdown"])
-        self.assertIn("task_handoff_submit", exported["markdown"])
+        self.assertIn(f"task_id='{t1}'", exported["markdown"])
 
         rel = exported["written_file"]
         self.assertIsNotNone(rel)
@@ -476,6 +506,102 @@ class TestMultiToolHandoff(unittest.TestCase):
         )
         self.assertTrue(takeover["ok"])
         self.assertEqual(takeover["task"]["claimed_by"], "exec-new")
+
+    def test_cross_client_does_not_silently_attach_across_different_branches(self) -> None:
+        store = WorkflowStore(state_dir=self.state)
+        created = store.upsert_conversation(
+            project_dir=str(self.root),
+            title="Feature Auth Plan",
+            git_branch="feat/auth",
+            metadata={"client": "planner", "mcp_pid": 888888},
+        )
+        cid = created["conversation"]["conversation_id"]
+        # Same branch attaches cleanly
+        self.assertEqual(
+            store.find_reusable_conversation(
+                project_dir=str(self.root), git_branch="feat/auth", client_name="cursor", mcp_pid=12345, cross_client=True
+            ),
+            cid,
+        )
+        # Different branch does NOT silently attach to feat/auth plan
+        self.assertEqual(
+            store.find_reusable_conversation(
+                project_dir=str(self.root), git_branch="feat/billing", client_name="cursor", mcp_pid=12345, cross_client=True
+            ),
+            "",
+        )
+
+    def test_handoff_performance_benchmark(self) -> None:
+        cid, _, _ = self._seed_plan()
+        # Seed a realistic 20-task DAG with target_files
+        for i in range(18):
+            self._call(
+                "task_upsert",
+                {
+                    "project_dir": str(self.root),
+                    "conversation_id": cid,
+                    "task_id": f"t_bench_{i}",
+                    "title": f"Benchmark task {i}",
+                    "target_files": [f"src/mod_{i}.py"],
+                    "assigned_to": "cursor",
+                },
+            )
+
+        def _measure(fn, iters: int = 20) -> dict[str, float]:
+            samples: list[float] = []
+            for _ in range(iters):
+                t0 = time.perf_counter()
+                fn()
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            samples.sort()
+            p50 = samples[len(samples) // 2]
+            p95 = samples[min(len(samples) - 1, int(len(samples) * 0.95))]
+            return {"p50_ms": round(p50, 2), "p95_ms": round(p95, 2), "max_ms": round(samples[-1], 2)}
+
+        def _claim_and_submit() -> None:
+            r1 = self._call(
+                "task_claim",
+                {"project_dir": str(self.root), "conversation_id": cid, "task_id": "t_bench_0", "executor": "bench-exec"},
+            )
+            self.assertTrue(r1["ok"])
+            r2 = self._call(
+                "task_handoff_submit",
+                {
+                    "project_dir": str(self.root),
+                    "conversation_id": cid,
+                    "task_id": "t_bench_0",
+                    "executor": "bench-exec",
+                    "next_status": "pending",
+                    "handoff_notes": "bench cycle",
+                },
+            )
+            self.assertTrue(r2["ok"])
+
+        metrics = {
+            "conversation_get_cross_client": _measure(
+                lambda: self._call("conversation_get", {"project_dir": str(self.root), "cross_client": True})
+            ),
+            "task_list_cross_client": _measure(
+                lambda: self._call("task_list", {"project_dir": str(self.root), "cross_client": True})
+            ),
+            "task_claim_plus_submit_roundtrip": _measure(_claim_and_submit),
+            "plan_handoff_export_memory": _measure(
+                lambda: self._call("plan_handoff_export", {"project_dir": str(self.root), "conversation_id": cid})
+            ),
+            "plan_handoff_export_write_file": _measure(
+                lambda: self._call(
+                    "plan_handoff_export",
+                    {"project_dir": str(self.root), "conversation_id": cid, "write_file": True, "filename": "bench"},
+                )
+            ),
+        }
+        print(f"\n[BENCHMARK] {json.dumps(metrics)}")
+        # Guard against performance regressions
+        self.assertLess(metrics["conversation_get_cross_client"]["p95_ms"], 80.0)
+        self.assertLess(metrics["task_list_cross_client"]["p95_ms"], 80.0)
+        self.assertLess(metrics["task_claim_plus_submit_roundtrip"]["p95_ms"], 120.0)
+        self.assertLess(metrics["plan_handoff_export_memory"]["p95_ms"], 150.0)
+        self.assertLess(metrics["plan_handoff_export_write_file"]["p95_ms"], 200.0)
 
 
 if __name__ == "__main__":

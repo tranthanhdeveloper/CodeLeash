@@ -378,7 +378,8 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
 
     running_jobs = sum(1 for j in jobs if j.get("status") == "running")
     active_convs = sum(1 for c in conversations if c.get("status") == "active")
-    open_tasks = sum(1 for t in tasks if t.get("status") in {"pending", "in_progress", "blocked"})
+    open_tasks = sum(1 for t in tasks if t.get("status") in {"pending", "in_progress", "in_review", "blocked"})
+    in_review_tasks = sum(1 for t in tasks if t.get("status") == "in_review")
     blocked_tasks = sum(1 for t in tasks if t.get("status") == "blocked")
     total_worktrees = sum(len(r.get("worktrees", [])) for r in worktrees)
     repo_memories_total = sum(int(r.get("memories_count", 0)) for r in repo_contexts)
@@ -400,6 +401,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
             "active_conversations": active_convs,
             "total_conversations": len(conversations),
             "open_tasks": open_tasks,
+            "in_review_tasks": in_review_tasks,
             "blocked_tasks": blocked_tasks,
             "total_tasks": len(tasks),
             "running_jobs": running_jobs,

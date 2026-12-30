@@ -48,7 +48,11 @@ SERVER_INSTRUCTIONS = (
     "destructive deletes, missing secrets, or genuine ambiguity. Pass the host app's real conversation_id "
     "to conversation_upsert/task_upsert "
     "(or recover active tasks via conversation_list). Read resource dev://workflow/playbook "
-    "for the full playbook."
+    "for the full playbook.\n"
+    "5. Multi-Tool Planner -> Executor Handoff: Planners export self-contained briefs via "
+    "plan_handoff_export (optional write_file=true -> .agent/handoff/*.md). External MCP "
+    "executors attach via conversation_get/task_list(project_dir=..., cross_client=true), "
+    "lock tasks via task_claim, and hand back for Planner review via task_handoff_submit(next_status='in_review')."
 )
 
 

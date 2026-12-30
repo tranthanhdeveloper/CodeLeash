@@ -522,6 +522,7 @@ function renderDagSvg(items, idKey, labelKey) {
     const s = String(st || '').toLowerCase();
     if (['done', 'skipped', 'completed', 'passed'].includes(s)) return { stroke: '#10b981', fill: 'rgba(16,185,129,0.14)' };
     if (['in_progress', 'running', 'retrying', 'active'].includes(s)) return { stroke: '#22d3ee', fill: 'rgba(34,211,238,0.14)' };
+    if (s === 'in_review') return { stroke: '#a78bfa', fill: 'rgba(167,139,250,0.16)' };
     if (['blocked', 'failed'].includes(s)) return { stroke: '#f43f5e', fill: 'rgba(244,63,94,0.15)' };
     return { stroke: '#334155', fill: '#121931' };
   };
@@ -570,8 +571,9 @@ function renderTasksSection(tasks) {
   }
   const groups = [
     { key: 'active', label: 'In Progress', match: s => ['in_progress', 'running', 'active'].includes(s) },
+    { key: 'review', label: 'In Review', match: s => s === 'in_review' },
     { key: 'blocked', label: 'Blocked', match: s => ['blocked', 'failed'].includes(s) },
-    { key: 'pending', label: 'Pending', match: s => !['in_progress', 'running', 'active', 'blocked', 'failed', 'done', 'completed', 'skipped'].includes(s) },
+    { key: 'pending', label: 'Pending', match: s => !['in_progress', 'in_review', 'running', 'active', 'blocked', 'failed', 'done', 'completed', 'skipped'].includes(s) },
     { key: 'done', label: 'Done', match: s => ['done', 'completed', 'skipped'].includes(s) },
   ];
   const nonEmpty = groups
@@ -584,6 +586,7 @@ function renderTasksSection(tasks) {
         <div style="font-weight:600;color:#f8fafc;line-height:1.35">${esc(t.title)}</div>
         <div class="badges" style="margin-top:6px">
           ${t.gate_level === 'hard_gate' ? '<span class="badge b-amber">hard_gate</span>' : ''}
+          ${t.claimed_by && t.lease_active ? `<span class="badge b-blue">lease:${esc(t.claimed_by)}</span>` : (t.assigned_to ? `<span class="badge b-slate">@${esc(t.assigned_to)}</span>` : '')}
           ${t.priority ? statusBadge(t.priority) : ''}
           ${(t.done_when || []).map(dw => `<span class="badge b-slate">${esc(dw)}</span>`).join('')}
         </div>
@@ -596,8 +599,8 @@ const statusBadge = (st) => {
   const s = String(st || '').toLowerCase();
   if (['done', 'completed', 'passed', 'approved', 'verified', 'ok', 'accepted', 'on'].includes(s)) return `<span class="badge b-green">${esc(st)}</span>`;
   if (['running', 'in_progress', 'active', 'retrying', 'tiered', 'autonomous'].includes(s)) return `<span class="badge b-blue">${esc(st)}</span>`;
+  if (['in_review', 'pending', 'draft', 'paused', 'changes_requested', 'critique', 'off', 'high'].includes(s)) return `<span class="badge b-amber">${esc(st)}</span>`;
   if (['blocked', 'failed', 'rejected', 'error', 'strict'].includes(s)) return `<span class="badge b-red">${esc(st)}</span>`;
-  if (['pending', 'draft', 'paused', 'changes_requested', 'critique', 'off', 'high'].includes(s)) return `<span class="badge b-amber">${esc(st)}</span>`;
   return `<span class="badge b-slate">${esc(st)}</span>`;
 };
 
@@ -807,7 +810,8 @@ function render() {
   const rootStamps = allStamps.filter(st => matchesRoot(st.project_dir, selectedRoot));
 
   const activeConvsN = rootConvs.filter(c => c.status === 'active').length;
-  const openTasksN = rootTasks.filter(t => ['pending', 'in_progress', 'blocked'].includes(t.status)).length;
+  const openTasksN = rootTasks.filter(t => ['pending', 'in_progress', 'in_review', 'blocked'].includes(t.status)).length;
+  const inReviewTasksN = rootTasks.filter(t => t.status === 'in_review').length;
   const blockedTasksN = rootTasks.filter(t => t.status === 'blocked').length;
   const runningJobsN = rootJobs.filter(j => j.status === 'running').length;
   const wtCountN = rootWts.reduce((acc, r) => acc + (r.worktrees || []).length, 0);
@@ -817,7 +821,7 @@ function render() {
     setHtmlIfChanged('kpiRow', [
       ['Configured Roots', roots.length, `${k.repo_memories_total || 0} memories · ${k.runbooks_total || 0} runbooks`],
       ['Active Conversations', activeConvsN, `${rootConvs.length} total across roots`],
-      ['Open Tasks', openTasksN, `${blockedTasksN} blocked · ${rootTasks.length} total`],
+      ['Open Tasks', openTasksN, `${inReviewTasksN} in review · ${blockedTasksN} blocked · ${rootTasks.length} total`],
       ['Running Jobs', runningJobsN, `${rootJobs.length} recent on this Mac`],
       ['Git Worktrees', wtCountN, `Global Gate: ${String(s.lifecycle_gate || 'off').toUpperCase()}`],
       ['State GC Preview', fmtBytes(k.reclaimable_bytes || 0), `${k.reclaimable_items || 0} expired items`],
@@ -828,7 +832,7 @@ function render() {
     const rgMode = String(rc.subagent_review_gate || s.subagent_review_gate || 'off').toUpperCase();
     setHtmlIfChanged('kpiRow', [
       ['Active Conversations', activeConvsN, `${rootConvs.length} total in ${curRootName}`],
-      ['Open Tasks', openTasksN, `${blockedTasksN} blocked · ${rootTasks.length} total`],
+      ['Open Tasks', openTasksN, `${inReviewTasksN} in review · ${blockedTasksN} blocked · ${rootTasks.length} total`],
       ['Running Jobs', runningJobsN, `${rootJobs.length} recent in ${curRootName}`],
       ['Lifecycle Gate', lgMode, rc.lifecycle_gate_override ? 'Repo-specific override' : 'Inherited global default'],
       ['Review Gate', rgMode, rc.review_gate_override ? 'Repo-specific override' : 'Inherited global default'],

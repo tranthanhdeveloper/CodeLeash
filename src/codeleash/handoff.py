@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
 from typing import Any
 
 from .config import redact_secrets
@@ -226,9 +225,10 @@ def build_execution_brief(
     md.append("## Verification & Handoff-Back Protocol")
     md.append("1. Edit only the listed `target_files` (or document any justified expansion).")
     md.append("2. Run relevant tests and `check_compliance` until 0 errors.")
+    handoff_tid = str(selected_tasks[0].get("task_id") or "<id>") if len(selected_tasks) == 1 else "<id>"
     md.append(
         f"3. If connected to CodeLeash MCP, call `task_handoff_submit(project_dir='{project_dir}', "
-        f"conversation_id='{cid}', task_id='<id>', next_status='in_review', handoff_notes='<summary of changes & tests>')`."
+        f"conversation_id='{cid}', task_id='{handoff_tid}', next_status='in_review', handoff_notes='<summary of changes & tests>')`."
     )
     md.append("4. If running outside MCP, return changed files, test output, and any open risks to the Planner.")
 

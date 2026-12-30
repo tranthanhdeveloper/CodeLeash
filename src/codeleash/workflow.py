@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import secrets
 import sqlite3
 import time
@@ -1403,13 +1404,17 @@ class WorkflowStore:
             if not clean_branch and not row_branch:
                 return str(row["conversation_id"])
 
-        # Priority 4b (cross-client handoff): Active/paused conversation on same canonical repo & branch (or latest active)
+        # Priority 4b (cross-client handoff): Active/paused conversation on same canonical repo & branch
+        # (only fall back to unbranched plans when clean_branch is known, avoiding silent cross-branch attach)
         if cross_client and active_rows:
             for row, _ in active_rows:
                 row_branch = str(row["git_branch"] or "").strip()
                 if clean_branch and row_branch == clean_branch:
                     return str(row["conversation_id"])
-            return str(active_rows[0][0]["conversation_id"])
+            for row, _ in active_rows:
+                row_branch = str(row["git_branch"] or "").strip()
+                if not clean_branch or not row_branch:
+                    return str(row["conversation_id"])
 
         # Priority 5: Same live MCP process continuing a recently completed conversation in the same chat/dir/branch
         if mcp_pid is not None and mcp_pid > 0:
@@ -2000,9 +2005,9 @@ class WorkflowStore:
                 raise ValueError(f"Task '{tid}' does not belong to conversation '{cid}' in '{norm_dir}'.")
 
             cur_status = str(row["status"] or "pending")
-            if cur_status in {"done", "skipped", "cancelled"} and not force:
+            if cur_status in {"done", "skipped", "cancelled", "in_review"} and not force:
                 conn.rollback()
-                return {"ok": False, "error": f"Task '{tid}' is already '{cur_status}' and cannot be claimed."}
+                return {"ok": False, "error": f"Task '{tid}' is currently '{cur_status}' and cannot be claimed without force=true."}
 
             all_rows = conn.execute(
                 "SELECT * FROM conversation_tasks WHERE conversation_id = ?",
@@ -2032,7 +2037,22 @@ class WorkflowStore:
                     "error": f"Task '{tid}' is currently claimed by '{cur_claimer}' until {int(cur_exp)}.",
                 }
 
-            my_targets = {f.replace("\\", "/").lstrip("./") for f in _parse_json_str_list(row["target_files_json"])}
+            def _norm_target(raw_path: str) -> str:
+                cleaned = raw_path.strip().replace("\\", "/")
+                if not cleaned:
+                    return ""
+                norm = posixpath.normpath(cleaned).lstrip("/")
+                return "" if norm in {"", "."} else norm
+
+            def _find_overlaps(a_set: set[str], b_set: set[str]) -> list[str]:
+                hits: set[str] = set()
+                for a in a_set:
+                    for b in b_set:
+                        if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+                            hits.add(a if len(a) >= len(b) else b)
+                return sorted(hits)
+
+            my_targets = {p for p in (_norm_target(f) for f in _parse_json_str_list(row["target_files_json"])) if p}
             if my_targets and not force:
                 conflicts: list[dict[str, Any]] = []
                 for other in all_rows:
@@ -2043,8 +2063,8 @@ class WorkflowStore:
                     o_exp = float(other["lease_expires_at"]) if other["lease_expires_at"] is not None else 0.0
                     if not o_claimer or o_claimer == clean_exec or o_exp <= now:
                         continue
-                    o_targets = {f.replace("\\", "/").lstrip("./") for f in _parse_json_str_list(other["target_files_json"])}
-                    overlap = sorted(my_targets & o_targets)
+                    o_targets = {p for p in (_norm_target(f) for f in _parse_json_str_list(other["target_files_json"])) if p}
+                    overlap = _find_overlaps(my_targets, o_targets)
                     if overlap:
                         conflicts.append({"task_id": otid, "claimed_by": o_claimer, "overlapping_files": overlap})
                 if conflicts:
