@@ -322,7 +322,7 @@ def build_next_action(
 
 
 CONVERSATION_STATUSES = ("active", "paused", "completed", "archived")
-TASK_STATUSES = ("pending", "in_progress", "blocked", "done", "skipped", "failed", "cancelled")
+TASK_STATUSES = ("pending", "in_progress", "in_review", "blocked", "done", "skipped", "failed", "cancelled")
 TASK_PRIORITIES = ("low", "normal", "high", "urgent")
 _MAX_TASK_NOTES = 50
 
@@ -375,6 +375,10 @@ CREATE TABLE IF NOT EXISTS conversation_tasks (
     skip_reason TEXT NOT NULL DEFAULT '',
     done_when_json TEXT NOT NULL DEFAULT '[]',
     target_files_json TEXT NOT NULL DEFAULT '[]',
+    assigned_to TEXT NOT NULL DEFAULT '',
+    claimed_by TEXT NOT NULL DEFAULT '',
+    lease_expires_at REAL,
+    handoff_notes TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id) ON DELETE CASCADE
@@ -697,6 +701,14 @@ class WorkflowStore:
             conn.execute("ALTER TABLE conversation_tasks ADD COLUMN done_when_json TEXT NOT NULL DEFAULT '[]'")
         if "target_files_json" not in task_cols:
             conn.execute("ALTER TABLE conversation_tasks ADD COLUMN target_files_json TEXT NOT NULL DEFAULT '[]'")
+        if "assigned_to" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN assigned_to TEXT NOT NULL DEFAULT ''")
+        if "claimed_by" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
+        if "lease_expires_at" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN lease_expires_at REAL")
+        if "handoff_notes" not in task_cols:
+            conn.execute("ALTER TABLE conversation_tasks ADD COLUMN handoff_notes TEXT NOT NULL DEFAULT ''")
 
         conn.execute(
             """
@@ -1249,6 +1261,9 @@ class WorkflowStore:
                 notes = []
         except (json.JSONDecodeError, TypeError, ValueError):
             notes = []
+        lease_exp = row["lease_expires_at"] if "lease_expires_at" in row_keys else None
+        claimed_by = str(row["claimed_by"]) if ("claimed_by" in row_keys and row["claimed_by"]) else ""
+        lease_active = bool(claimed_by and lease_exp is not None and float(lease_exp) > time.time())
         return {
             "task_id": row["task_id"],
             "conversation_id": row["conversation_id"],
@@ -1264,6 +1279,11 @@ class WorkflowStore:
             "skip_reason": str(row["skip_reason"]) if "skip_reason" in row_keys and row["skip_reason"] else "",
             "done_when": _parse_json_str_list(row["done_when_json"]) if "done_when_json" in row_keys else [],
             "target_files": _parse_json_str_list(row["target_files_json"]) if "target_files_json" in row_keys else [],
+            "assigned_to": str(row["assigned_to"]) if ("assigned_to" in row_keys and row["assigned_to"]) else "",
+            "claimed_by": claimed_by,
+            "lease_expires_at": float(lease_exp) if lease_exp is not None else None,
+            "lease_active": lease_active,
+            "handoff_notes": str(row["handoff_notes"]) if ("handoff_notes" in row_keys and row["handoff_notes"]) else "",
             "notes": notes,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -1301,6 +1321,7 @@ class WorkflowStore:
         mcp_pid: int | None = None,
         max_age_sec: float = 86400.0,
         allowed_roots: list[str] | None = None,
+        cross_client: bool = False,
     ) -> str:
         """Find an existing active/paused conversation to reuse for the same host chat/branch.
 
@@ -1381,6 +1402,14 @@ class WorkflowStore:
                 return str(row["conversation_id"])
             if not clean_branch and not row_branch:
                 return str(row["conversation_id"])
+
+        # Priority 4b (cross-client handoff): Active/paused conversation on same canonical repo & branch (or latest active)
+        if cross_client and active_rows:
+            for row, _ in active_rows:
+                row_branch = str(row["git_branch"] or "").strip()
+                if clean_branch and row_branch == clean_branch:
+                    return str(row["conversation_id"])
+            return str(active_rows[0][0]["conversation_id"])
 
         # Priority 5: Same live MCP process continuing a recently completed conversation in the same chat/dir/branch
         if mcp_pid is not None and mcp_pid > 0:
@@ -1603,6 +1632,8 @@ class WorkflowStore:
         skip_reason: str | None = None,
         done_when: list[str] | None = None,
         target_files: list[str] | None = None,
+        assigned_to: str | None = None,
+        handoff_notes: str | None = None,
         user_override: bool = False,
         gate_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1630,6 +1661,8 @@ class WorkflowStore:
         clean_depends_on = _sanitize_str_list(depends_on) if depends_on is not None else None
         clean_target_files = _sanitize_str_list(target_files) if target_files is not None else None
         clean_skip_reason = redact_secrets((skip_reason or "").strip())[:300] if skip_reason is not None else None
+        clean_assigned_to = redact_secrets((assigned_to or "").strip())[:120] if assigned_to is not None else None
+        clean_handoff_notes = redact_secrets((handoff_notes or "").strip())[:2000] if handoff_notes is not None else None
         clean_note = redact_secrets((note or "").strip())[:500] if note else ""
 
         conn = self._connect()
@@ -1823,9 +1856,10 @@ class WorkflowStore:
                     INSERT INTO conversation_tasks (
                         task_id, conversation_id, project_dir, title, description, status, priority,
                         notes_json, blocked_reason, order_index, depends_on_json, gate_level,
-                        skip_reason, done_when_json, target_files_json, created_at, updated_at
+                        skip_reason, done_when_json, target_files_json, assigned_to, claimed_by,
+                        lease_expires_at, handoff_notes, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -1843,6 +1877,8 @@ class WorkflowStore:
                         eff_skip,
                         json.dumps(eff_done_when),
                         json.dumps(eff_targets),
+                        clean_assigned_to or "",
+                        clean_handoff_notes or "",
                         now,
                         now,
                     ),
@@ -1854,9 +1890,20 @@ class WorkflowStore:
                 new_title = redact_secrets(title.strip())[:200] if (title is not None and title.strip()) else existing["title"]
                 new_desc = redact_secrets(description.strip())[:1500] if description is not None else existing["description"]
                 new_order = int(order_index) if order_index is not None else int(existing["order_index"])
+                new_assigned = clean_assigned_to if clean_assigned_to is not None else (
+                    str(existing["assigned_to"]) if "assigned_to" in existing_keys and existing["assigned_to"] else ""
+                )
+                new_handoff = clean_handoff_notes if clean_handoff_notes is not None else (
+                    str(existing["handoff_notes"]) if "handoff_notes" in existing_keys and existing["handoff_notes"] else ""
+                )
+                new_claimed = str(existing["claimed_by"]) if ("claimed_by" in existing_keys and existing["claimed_by"]) else ""
+                new_lease_exp = existing["lease_expires_at"] if "lease_expires_at" in existing_keys else None
+                if new_status in {"done", "skipped", "cancelled", "in_review"}:
+                    new_claimed = ""
+                    new_lease_exp = None
                 if blocked_reason is not None:
                     new_blocked = redact_secrets(blocked_reason.strip())[:500]
-                elif new_status in {"done", "skipped", "in_progress", "cancelled"}:
+                elif new_status in {"done", "skipped", "in_progress", "in_review", "cancelled"}:
                     new_blocked = ""
                 else:
                     new_blocked = existing["blocked_reason"]
@@ -1874,7 +1921,9 @@ class WorkflowStore:
                     UPDATE conversation_tasks
                     SET title = ?, description = ?, status = ?, priority = ?, notes_json = ?,
                         blocked_reason = ?, order_index = ?, depends_on_json = ?, gate_level = ?,
-                        skip_reason = ?, done_when_json = ?, target_files_json = ?, updated_at = ?
+                        skip_reason = ?, done_when_json = ?, target_files_json = ?,
+                        assigned_to = ?, claimed_by = ?, lease_expires_at = ?, handoff_notes = ?,
+                        updated_at = ?
                     WHERE task_id = ?
                     """,
                     (
@@ -1890,6 +1939,10 @@ class WorkflowStore:
                         eff_skip,
                         json.dumps(eff_done_when),
                         json.dumps(eff_targets),
+                        new_assigned,
+                        new_claimed,
+                        new_lease_exp,
+                        new_handoff,
                         now,
                         tid,
                     ),
@@ -1912,6 +1965,199 @@ class WorkflowStore:
             "task": self._format_task(t_row),
             "ready_task_ids": compute_ready_ids(all_tasks, id_key="task_id", runnable_statuses=("pending", "in_progress")),
             "conversation_task_summary": _summarize_task_counts([t["status"] for t in all_tasks]),
+        }
+
+    def claim_task(
+        self,
+        *,
+        project_dir: str,
+        conversation_id: str,
+        task_id: str,
+        executor: str,
+        lease_sec: int = 1800,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically claim a ready task for an executor with lease and target_files overlap protection."""
+        norm_dir = os.path.realpath(project_dir)
+        cid = conversation_id.strip()[:128]
+        tid = task_id.strip()[:128]
+        clean_exec = redact_secrets(executor.strip())[:120]
+        if not cid or not tid or not clean_exec:
+            raise ValueError("conversation_id, task_id, and executor are required.")
+        ttl = max(60, min(int(lease_sec), 14400))
+        now = time.time()
+        lease_exp = now + ttl
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if row is None:
+                conn.rollback()
+                return {"ok": False, "error": f"Task not found: {tid}"}
+            if str(row["conversation_id"]) != cid or str(row["project_dir"]) != norm_dir:
+                conn.rollback()
+                raise ValueError(f"Task '{tid}' does not belong to conversation '{cid}' in '{norm_dir}'.")
+
+            cur_status = str(row["status"] or "pending")
+            if cur_status in {"done", "skipped", "cancelled"} and not force:
+                conn.rollback()
+                return {"ok": False, "error": f"Task '{tid}' is already '{cur_status}' and cannot be claimed."}
+
+            all_rows = conn.execute(
+                "SELECT * FROM conversation_tasks WHERE conversation_id = ?",
+                (cid,),
+            ).fetchall()
+            deps = _parse_json_str_list(row["depends_on_json"])
+            if deps and not force:
+                status_by_id = {str(r["task_id"]): str(r["status"]) for r in all_rows}
+                unsatisfied = [d for d in deps if status_by_id.get(d) not in {"done", "skipped"}]
+                if unsatisfied:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "unsatisfied_dependencies": unsatisfied,
+                        "error": f"Cannot claim task '{tid}' while prerequisite task(s) {unsatisfied} are incomplete.",
+                    }
+
+            cur_claimer = str(row["claimed_by"] or "")
+            cur_exp = float(row["lease_expires_at"]) if row["lease_expires_at"] is not None else 0.0
+            if cur_claimer and cur_claimer != clean_exec and cur_exp > now and not force:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "claim_conflict": True,
+                    "claimed_by": cur_claimer,
+                    "lease_expires_at": cur_exp,
+                    "error": f"Task '{tid}' is currently claimed by '{cur_claimer}' until {int(cur_exp)}.",
+                }
+
+            my_targets = {f.replace("\\", "/").lstrip("./") for f in _parse_json_str_list(row["target_files_json"])}
+            if my_targets and not force:
+                conflicts: list[dict[str, Any]] = []
+                for other in all_rows:
+                    otid = str(other["task_id"])
+                    if otid == tid or str(other["status"]) != "in_progress":
+                        continue
+                    o_claimer = str(other["claimed_by"] or "")
+                    o_exp = float(other["lease_expires_at"]) if other["lease_expires_at"] is not None else 0.0
+                    if not o_claimer or o_claimer == clean_exec or o_exp <= now:
+                        continue
+                    o_targets = {f.replace("\\", "/").lstrip("./") for f in _parse_json_str_list(other["target_files_json"])}
+                    overlap = sorted(my_targets & o_targets)
+                    if overlap:
+                        conflicts.append({"task_id": otid, "claimed_by": o_claimer, "overlapping_files": overlap})
+                if conflicts:
+                    conn.rollback()
+                    return {
+                        "ok": False,
+                        "file_conflicts": conflicts,
+                        "error": f"Task '{tid}' target_files overlap with active task(s) claimed by another executor.",
+                    }
+
+            try:
+                notes = json.loads(row["notes_json"])
+                if not isinstance(notes, list):
+                    notes = []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                notes = []
+            notes.append({"at": now, "status": "in_progress", "text": f"Claimed by {clean_exec} (lease {ttl}s)"})
+            notes = notes[-_MAX_TASK_NOTES:]
+            new_assigned = clean_exec if (force or not str(row["assigned_to"] or "")) else str(row["assigned_to"])
+            conn.execute(
+                """
+                UPDATE conversation_tasks
+                SET status = 'in_progress', assigned_to = ?, claimed_by = ?, lease_expires_at = ?,
+                    blocked_reason = '', notes_json = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (new_assigned, clean_exec, lease_exp, json.dumps(notes), now, tid),
+            )
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (now, cid))
+            conn.commit()
+            updated = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "task": self._format_task(updated),
+            "lease_expires_at": lease_exp,
+        }
+
+    def release_task(
+        self,
+        *,
+        project_dir: str,
+        conversation_id: str,
+        task_id: str,
+        executor: str = "",
+        next_status: str = "in_review",
+        note: str = "",
+        handoff_notes: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Release an active task lease and hand the task back (in_review, pending, or blocked)."""
+        norm_dir = os.path.realpath(project_dir)
+        cid = conversation_id.strip()[:128]
+        tid = task_id.strip()[:128]
+        clean_next = next_status.strip().lower()
+        if clean_next not in {"in_review", "pending", "blocked"}:
+            raise ValueError("next_status must be one of: in_review, pending, blocked.")
+        clean_exec = redact_secrets(executor.strip())[:120]
+        clean_note = redact_secrets(note.strip())[:500]
+        clean_handoff = redact_secrets(handoff_notes.strip())[:2000] if handoff_notes is not None else None
+        now = time.time()
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if row is None:
+                conn.rollback()
+                return {"ok": False, "error": f"Task not found: {tid}"}
+            if str(row["conversation_id"]) != cid or str(row["project_dir"]) != norm_dir:
+                conn.rollback()
+                raise ValueError(f"Task '{tid}' does not belong to conversation '{cid}' in '{norm_dir}'.")
+
+            cur_claimer = str(row["claimed_by"] or "")
+            cur_exp = float(row["lease_expires_at"]) if row["lease_expires_at"] is not None else 0.0
+            if cur_claimer and cur_claimer != clean_exec and cur_exp > now and not force:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "claim_conflict": True,
+                    "claimed_by": cur_claimer,
+                    "error": f"Task '{tid}' is currently leased by '{cur_claimer}'; pass force=true to override.",
+                }
+
+            try:
+                notes = json.loads(row["notes_json"])
+                if not isinstance(notes, list):
+                    notes = []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                notes = []
+            entry_text = clean_note or (f"Handed off to {clean_next} by {clean_exec}" if clean_exec else f"Moved to {clean_next}")
+            notes.append({"at": now, "status": clean_next, "text": entry_text})
+            notes = notes[-_MAX_TASK_NOTES:]
+            new_handoff = clean_handoff if clean_handoff is not None else str(row["handoff_notes"] or "")
+            new_blocked = clean_note if clean_next == "blocked" else ""
+            conn.execute(
+                """
+                UPDATE conversation_tasks
+                SET status = ?, claimed_by = '', lease_expires_at = NULL,
+                    handoff_notes = ?, blocked_reason = ?, notes_json = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (clean_next, new_handoff, new_blocked, json.dumps(notes), now, tid),
+            )
+            conn.execute("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?", (now, cid))
+            conn.commit()
+            updated = conn.execute("SELECT * FROM conversation_tasks WHERE task_id = ?", (tid,)).fetchone()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "task": self._format_task(updated),
         }
 
     def list_tasks(

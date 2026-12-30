@@ -8,6 +8,7 @@ from typing import Any
 
 from ..config import canonical_repo_dir
 from ..gc import run_state_gc
+from ..handoff import build_execution_brief, write_handoff_file
 from ..indexer import CodeIndexer
 from ..lessons import LessonStore
 from ..policy import get_scoped_rules_for_file, load_policy
@@ -94,6 +95,7 @@ def _resolve_conversation_id(
     project_dir: str | None = None,
     git_branch: str = "",
     allow_reusable_lookup: bool = True,
+    cross_client: bool = False,
 ) -> str:
     explicit = str(raw or "").strip()
     if explicit:
@@ -102,14 +104,15 @@ def _resolve_conversation_id(
             _remember_session_conversation(ctx, project_dir, cid)
         return cid
     meta_cid = _extract_meta_conversation_id(ctx)
-    if meta_cid:
+    if meta_cid and not cross_client:
         if project_dir:
             _remember_session_conversation(ctx, project_dir, meta_cid)
         return meta_cid
     if project_dir:
-        bound = _get_session_conversation(ctx, project_dir)
-        if bound:
-            return bound
+        if not cross_client:
+            bound = _get_session_conversation(ctx, project_dir)
+            if bound:
+                return bound
         if allow_reusable_lookup:
             client_name = str(getattr(ctx, "client_name", "") or "").strip()
             branch = git_branch or _detect_git_branch(project_dir, ctx)
@@ -119,6 +122,7 @@ def _resolve_conversation_id(
                 client_name=client_name,
                 mcp_pid=os.getpid(),
                 allowed_roots=ctx.config.allowed_roots,
+                cross_client=cross_client,
             )
             if found:
                 _remember_session_conversation(ctx, project_dir, found)
@@ -280,9 +284,17 @@ def _handle_conversation_list(args: dict[str, Any], ctx: ToolContext) -> dict[st
 
 
 def _handle_conversation_get(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
+    raw_dir = args.get("project_dir")
+    project_dir = ctx.guard.resolve_dir(str(raw_dir)) if raw_dir else None
+    cross_client = bool(args.get("cross_client", False))
+    cid = _resolve_conversation_id(
+        args.get("conversation_id"),
+        ctx,
+        project_dir=project_dir,
+        cross_client=cross_client,
+    )
     if not cid:
-        raise ValueError("Missing required parameter: conversation_id.")
+        raise ValueError("Missing required parameter: conversation_id (or pass project_dir with cross_client=true).")
     return _store(ctx).get_conversation(conversation_id=cid)
 
 
@@ -326,6 +338,8 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         skip_reason=args.get("skip_reason"),
         done_when=args.get("done_when") if isinstance(args.get("done_when"), list) else None,
         target_files=args.get("target_files") if isinstance(args.get("target_files"), list) else None,
+        assigned_to=args.get("assigned_to"),
+        handoff_notes=args.get("handoff_notes"),
         user_override=user_override,
         gate_status=gate_status,
     )
@@ -834,14 +848,121 @@ def _detect_technical_approval_triggers(
 def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     raw_dir = args.get("project_dir")
     project_dir = ctx.guard.resolve_dir(str(raw_dir)) if raw_dir else None
+    cid = args.get("conversation_id")
+    if not cid and project_dir and bool(args.get("cross_client", False)):
+        cid = _resolve_conversation_id(None, ctx, project_dir=project_dir, cross_client=True) or None
     return _store(ctx).list_tasks(
-        conversation_id=args.get("conversation_id"),
+        conversation_id=cid,
         project_dir=project_dir,
         status=args.get("status"),
         priority=args.get("priority"),
         query=args.get("query"),
         limit=int(args.get("limit", 50)),
     )
+
+
+def _handle_task_claim(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    cross_client = bool(args.get("cross_client", True))
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir, cross_client=cross_client)
+    if not cid:
+        raise ValueError("Missing required parameter: conversation_id (no active plan found on this repo/branch).")
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        raise ValueError("Missing required parameter: task_id.")
+    executor = str(args.get("executor") or getattr(ctx, "client_name", "") or "executor").strip()
+    return _store(ctx).claim_task(
+        project_dir=project_dir,
+        conversation_id=cid,
+        task_id=task_id,
+        executor=executor,
+        lease_sec=int(args.get("lease_sec", 1800)),
+        force=bool(args.get("force", False)),
+    )
+
+
+def _handle_task_handoff_submit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    cross_client = bool(args.get("cross_client", True))
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir, cross_client=cross_client)
+    if not cid:
+        raise ValueError("Missing required parameter: conversation_id.")
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        raise ValueError("Missing required parameter: task_id.")
+    executor = str(args.get("executor") or getattr(ctx, "client_name", "") or "").strip()
+    return _store(ctx).release_task(
+        project_dir=project_dir,
+        conversation_id=cid,
+        task_id=task_id,
+        executor=executor,
+        next_status=str(args.get("next_status") or "in_review"),
+        note=str(args.get("note") or ""),
+        handoff_notes=args.get("handoff_notes"),
+        force=bool(args.get("force", False)),
+    )
+
+
+def _handle_plan_handoff_export(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    cross_client = bool(args.get("cross_client", True))
+    cid = _resolve_conversation_id(args.get("conversation_id"), ctx, project_dir=project_dir, cross_client=cross_client)
+    if not cid:
+        raise ValueError("Missing required parameter: conversation_id (no active plan found on this repo/branch).")
+    conv_payload = _store(ctx).get_conversation(conversation_id=cid)
+    if not conv_payload.get("ok"):
+        return conv_payload
+
+    task_id = str(args.get("task_id") or "").strip() or None
+    all_tasks = list(conv_payload.get("tasks") or [])
+    target_tasks = (
+        [t for t in all_tasks if str(t.get("task_id") or "") == task_id]
+        if task_id
+        else [t for t in all_tasks if str(t.get("status") or "") not in {"done", "skipped", "cancelled"}] or all_tasks
+    )
+    target_files: list[str] = []
+    for t in target_tasks:
+        for tf in t.get("target_files") or []:
+            norm_tf = str(tf).replace("\\", "/").lstrip("./")
+            if norm_tf and norm_tf not in target_files:
+                target_files.append(norm_tf)
+
+    scoped_rules: dict[str, list[str]] = {}
+    relevant_lessons: list[dict[str, Any]] = []
+    seen_lesson_ids: set[str] = set()
+    lesson_store = LessonStore(state_dir=ctx.config.audit_log_path.parent)
+    for rel in target_files[:20]:
+        try:
+            pol = load_policy(project_dir, rel_path=rel)
+            rules = get_scoped_rules_for_file(rel, pol)
+            if rules:
+                scoped_rules[rel] = rules
+            for les in lesson_store.match_for_file(project_dir, rel, limit=2):
+                lid = str(les.get("lesson_id") or "")
+                if lid and lid not in seen_lesson_ids:
+                    seen_lesson_ids.add(lid)
+                    relevant_lessons.append(les)
+        except Exception:
+            continue
+
+    gate_status = _current_gate_status(project_dir, ctx) if bool(args.get("include_quality_gate", True)) else None
+    brief = build_execution_brief(
+        project_dir,
+        conv_payload,
+        task_id=task_id,
+        scoped_policy_rules=scoped_rules,
+        relevant_lessons=relevant_lessons,
+        quality_gate=gate_status,
+    )
+    written_rel_path: str | None = None
+    if bool(args.get("write_file", False)):
+        raw_fname = str(args.get("filename") or (task_id or cid))
+        written_rel_path = write_handoff_file(project_dir, ctx.guard, raw_fname, brief["markdown"])
+    return {
+        "ok": True,
+        "written_file": written_rel_path,
+        **brief,
+    }
 
 
 _CONV_ENSURE_LOCK = threading.Lock()
@@ -1106,11 +1227,13 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="conversation_get",
-        description="Fetch a conversation record together with all its ordered tasks and linked agentic workflows (falls back to _meta.conversationId when omitted).",
+        description="Fetch a conversation record together with all its ordered tasks and linked agentic workflows (supports cross_client=true with project_dir to attach to the Planner's active plan).",
         input_schema={
             "type": "object",
             "properties": {
                 "conversation_id": {"type": "string"},
+                "project_dir": {"type": "string", "description": "Optional approved project directory for cross-client active plan lookup."},
+                "cross_client": {"type": "boolean", "default": False, "description": "When true with project_dir, attach to the active plan on the current repo/branch regardless of client/PID."},
             },
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -1166,6 +1289,8 @@ def register(registry: Registry) -> None:
                 "skip_reason": {"type": "string", "description": "Audit reason recorded when status='skipped'."},
                 "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}, "description": "Deterministic Quality Gate predicates required before status='done'."},
                 "target_files": {"type": "array", "items": {"type": "string"}, "description": "Planned relative file paths this task will edit."},
+                "assigned_to": {"type": "string", "description": "Target executor/tool/model assigned to implement this task (e.g. 'cursor', 'claude-code', 'codex')."},
+                "handoff_notes": {"type": "string", "description": "Structured Planner -> Executor instructions or Executor -> Planner review notes."},
                 "user_override": {"type": "boolean", "default": False, "description": "Explicit user-approved override for hard_gate or Stop-Gate."},
             },
             "required": ["project_dir"],
@@ -1181,6 +1306,7 @@ def register(registry: Registry) -> None:
             "properties": {
                 "conversation_id": {"type": "string"},
                 "project_dir": {"type": "string"},
+                "cross_client": {"type": "boolean", "default": False, "description": "When true with project_dir, list tasks from the active plan on the current repo/branch across clients."},
                 "status": {"type": "string", "enum": ["all", *TASK_STATUSES]},
                 "priority": {"type": "string", "enum": ["all", *TASK_PRIORITIES]},
                 "query": {"type": "string"},
@@ -1334,4 +1460,77 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_acceptance_verify,
+    )
+    _register_handoff_tools(registry)
+
+
+def _register_handoff_tools(registry: Registry) -> None:
+    registry.register_tool(
+        name="task_claim",
+        description=(
+            "Atomically claim a ready task for an executor/model with a time-bounded lease and target_files overlap "
+            "conflict protection. Prevents two parallel executors from editing the same task or overlapping files."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string", "description": "Plan conversation ID (auto-attaches cross-client to active repo/branch plan if omitted)."},
+                "task_id": {"type": "string"},
+                "executor": {"type": "string", "description": "Executor name/model claiming the task (e.g. 'cursor-sonnet', 'claude-code', 'codex')."},
+                "lease_sec": {"type": "integer", "default": 1800, "description": "Claim lease TTL in seconds (60-14400)."},
+                "cross_client": {"type": "boolean", "default": True},
+                "force": {"type": "boolean", "default": False, "description": "Override an active lease or file overlap conflict."},
+            },
+            "required": ["project_dir", "task_id"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_task_claim,
+    )
+    registry.register_tool(
+        name="task_handoff_submit",
+        description=(
+            "Release an executor's active lease on a task and hand it back to the Planner (default status='in_review', "
+            "or 'blocked'/'pending') with structured handoff_notes for review before closing."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "executor": {"type": "string"},
+                "next_status": {"type": "string", "enum": ["in_review", "pending", "blocked"], "default": "in_review"},
+                "note": {"type": "string", "description": "Short progress note appended to task history."},
+                "handoff_notes": {"type": "string", "description": "Detailed handoff summary (changed files, test results, open risks) for Planner review."},
+                "cross_client": {"type": "boolean", "default": True},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["project_dir", "task_id"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        handler=_handle_task_handoff_submit,
+    )
+    registry.register_tool(
+        name="plan_handoff_export",
+        description=(
+            "Export a self-contained Execution Brief (structured JSON + Markdown) for an entire plan or a specific task, "
+            "bundling Spec, Acceptance Criteria, Technical Critique, DAG tasks, scoped .mcp-policy.json rules, and Bug Memory "
+            "lessons. Optionally writes .agent/handoff/<name>.md for non-MCP tools (Claude Code CLI, Codex, Aider, Cursor)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "conversation_id": {"type": "string"},
+                "task_id": {"type": "string", "description": "Optional single task_id to scope the brief to one executor assignment."},
+                "cross_client": {"type": "boolean", "default": True},
+                "include_quality_gate": {"type": "boolean", "default": True},
+                "write_file": {"type": "boolean", "default": False, "description": "When true, safely writes .agent/handoff/<filename>.md inside project_dir."},
+                "filename": {"type": "string", "description": "Optional filename slug under .agent/handoff/ when write_file=true."},
+            },
+            "required": ["project_dir"],
+        },
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_plan_handoff_export,
     )

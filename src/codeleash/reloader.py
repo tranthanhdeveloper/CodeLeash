@@ -41,6 +41,7 @@ _ORDERED_CORE_MODULES = (
     "codeleash.lessons",
     "codeleash.feedback",
     "codeleash.workflow",
+    "codeleash.handoff",
     "codeleash.indexer",
     "codeleash.policy",
     "codeleash.repo_context",
