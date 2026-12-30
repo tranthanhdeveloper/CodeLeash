@@ -649,6 +649,8 @@ class MCPServer:
             )
             return
 
+        started = time.perf_counter()
+        tool_ok = False
         try:
             ctx = ToolContext(
                 config=config,
@@ -666,6 +668,7 @@ class MCPServer:
             )
             payload = spec.handler(arguments, ctx)
             is_err = not bool(payload.get("ok", True))
+            tool_ok = not is_err
             extra_blocks: list[dict[str, Any]] = []
             clean_payload = payload
             if isinstance(payload, dict) and "_mcp_content" in payload:
@@ -712,6 +715,24 @@ class MCPServer:
                 },
             )
         finally:
+            try:
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                audit_entry: dict[str, Any] = {
+                    "event": "tool_call",
+                    "tool": name,
+                    "ok": tool_ok,
+                    "duration_ms": elapsed_ms,
+                }
+                if isinstance(arguments, dict):
+                    proj = arguments.get("project_dir")
+                    if isinstance(proj, str) and proj.strip():
+                        audit_entry["project_dir"] = proj.strip()
+                    for flag in ("allow_violations", "skip_quality_gate", "force"):
+                        if arguments.get(flag) is True:
+                            audit_entry[flag] = True
+                self.runner.write_audit(audit_entry)
+            except Exception:
+                pass
             if track_inflight:
                 with self._inflight_cond:
                     self._inflight_count = max(0, self._inflight_count - 1)

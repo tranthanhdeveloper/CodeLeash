@@ -290,6 +290,27 @@ class TestPostEditPipelineAndHarness(unittest.TestCase):
         self.assertEqual(r2["consecutive_failures"], 2)
         self.assertTrue(r2["escalate_to_human"])
 
+    def test_protocol_dispatch_logs_tool_call_duration_ms_to_audit_jsonl(self) -> None:
+        import io
+        from codeleash.protocol import MCPServer
+
+        srv = MCPServer(self.cfg, self.registry, stdin=io.StringIO(), stdout=io.StringIO())
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "list_allowed_roots", "arguments": {}},
+            },
+            threaded=False,
+        )
+        lines = [json.loads(ln) for ln in self.audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        tool_events = [e for e in lines if e.get("event") == "tool_call" and e.get("tool") == "list_allowed_roots"]
+        self.assertEqual(len(tool_events), 1)
+        self.assertTrue(tool_events[0]["ok"])
+        self.assertIsInstance(tool_events[0]["duration_ms"], (int, float))
+        self.assertGreaterEqual(tool_events[0]["duration_ms"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
