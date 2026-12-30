@@ -22,6 +22,7 @@ class ToolContext:
     on_progress: ProgressFn | None = None
     on_reload: Callable[..., dict[str, Any]] | None = None
     on_toolsets_change: Callable[..., dict[str, Any]] | None = None
+    on_phase_event: Callable[[str], dict[str, Any] | None] | None = None
     client_name: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 

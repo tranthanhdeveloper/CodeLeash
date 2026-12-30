@@ -563,12 +563,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--config", help="Path to config.json")
     parser.add_argument(
         "--profile",
-        choices=["full", "planner", "executor", "reviewer", "compact"],
-        help="Active MCP tool profile to expose (default: full)",
+        choices=["full", "minimal", "web", "apple", "backend", "auto"],
+        help="Active stack/capability envelope (default: full)",
     )
     parser.add_argument(
         "--toolsets",
         help="Comma-separated extra toolsets to enable on top of --profile (e.g. docker,github)",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=["all", "plan", "execute", "review"],
+        help="Active workflow phase mask (default: all)",
+    )
+    parser.add_argument(
+        "--lock-phase",
+        action="store_true",
+        help="Hard-lock the session to --phase (blocks set_phase and workflow auto-transitions)",
     )
     parser.add_argument("--root", action="append", dest="roots", help="Approved root folder for this session (repeatable)")
     parser.add_argument("--add-root", action="append", dest="add_roots", help="Persistently add an approved folder to config.json (repeatable)")
@@ -617,6 +627,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli_roots=args.roots,
         cli_profile=args.profile,
         cli_toolsets=cli_toolsets,
+        cli_phase=args.phase,
+        cli_lock_phase=True if args.lock_phase else None,
     )
     if args.feedback_report:
         from .feedback import FeedbackStore
@@ -673,7 +685,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         active_names = resolve_active_tools(
             registry.tool_names(),
             profile=cfg.tool_profile,
+            phase=cfg.workflow_phase,
             enabled_toolsets=cfg.enabled_toolsets,
+            allowed_roots=cfg.allowed_roots,
             tool_categories=registry.tool_categories(),
         )
         for tool in registry.list_tools(allowed_names=active_names):

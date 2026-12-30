@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..profiles import VALID_PROFILES, VALID_TOOLSETS
+from ..profiles import VALID_PHASES, VALID_PROFILES, VALID_TOOLSETS
 from ..registry import Registry, ToolContext
 
 
@@ -16,12 +16,14 @@ def _handle_manage_toolsets(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         }
     action = str(args.get("action") or "list").strip().lower()
     profile = args.get("profile")
+    phase = args.get("phase")
     raw_toolsets = args.get("toolsets")
     toolsets = [str(t) for t in raw_toolsets] if isinstance(raw_toolsets, list) else None
     notify_client = bool(args.get("notify_client", True))
     return ctx.on_toolsets_change(
         action=action,
         profile=str(profile) if profile is not None else None,
+        phase=str(phase) if phase is not None else None,
         toolsets=toolsets,
         notify_client=notify_client,
     )
@@ -124,27 +126,33 @@ def register(registry: Registry) -> None:
     )
     registry.register_tool(
         name="manage_toolsets",
-        title="Manage Toolsets & Profile",
+        title="Manage Toolsets & Workflow Phase",
         description=(
-            "Inspect or dynamically switch the active CodeLeash tool profile ('full', 'planner', 'executor', "
-            "'reviewer', 'compact') or enable/disable specific domain toolsets (e.g. 'docker', 'xcode', 'node', "
-            "'github', 'planning') for the current MCP session. Emits notifications/tools/list_changed so clients "
-            "refresh immediately without reconnecting."
+            "Inspect or dynamically adjust the two orthogonal CodeLeash visibility axes for this MCP session: "
+            "(1) stack/capability profile ('full', 'minimal', 'web', 'apple', 'backend', 'auto') and domain toolsets "
+            "(e.g. 'docker', 'xcode', 'node', 'github'), and (2) workflow phase ('all', 'plan', 'execute', 'review'; "
+            "blocked if --lock-phase is set). Emits notifications/tools/list_changed so clients refresh immediately."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "enable", "disable", "set_profile"],
+                    "enum": ["list", "enable", "disable", "set_profile", "set_phase"],
                     "default": "list",
-                    "description": "Operation to perform on the current session's active toolsets.",
+                    "description": "Operation to perform on the current session's stack profile, toolsets, or workflow phase.",
                 },
                 "profile": {
                     "type": "string",
                     "enum": sorted(VALID_PROFILES),
-                    "description": "Target profile when action='set_profile'.",
-                    "examples": ["planner", "executor", "compact", "full"],
+                    "description": "Target stack/capability profile when action='set_profile'.",
+                    "examples": ["auto", "web", "apple", "backend", "minimal", "full"],
+                },
+                "phase": {
+                    "type": "string",
+                    "enum": sorted(VALID_PHASES),
+                    "description": "Target workflow phase when action='set_phase'.",
+                    "examples": ["plan", "execute", "review", "all"],
                 },
                 "toolsets": {
                     "type": "array",
@@ -167,6 +175,8 @@ def register(registry: Registry) -> None:
                 "changed": {"type": "boolean"},
                 "notified": {"type": "boolean"},
                 "profile": {"type": "string"},
+                "phase": {"type": "string"},
+                "lock_phase": {"type": "boolean"},
                 "active_tools_count": {"type": "integer"},
                 "total_tools_count": {"type": "integer"},
             },

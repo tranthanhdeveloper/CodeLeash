@@ -12,6 +12,7 @@ from ..handoff import build_execution_brief, write_handoff_file
 from ..indexer import CodeIndexer
 from ..lessons import LessonStore
 from ..policy import get_scoped_rules_for_file, load_policy
+from ..profiles import infer_phase_for_workflow_step
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..telemetry import record_plan_validated
@@ -37,6 +38,12 @@ from ..workflow import (
 
 def _store(ctx: ToolContext) -> WorkflowStore:
     return WorkflowStore(state_dir=ctx.config.audit_log_path.parent)
+
+
+def _sync_workflow_phase(ctx: ToolContext, target_phase: str | None) -> dict[str, Any] | None:
+    if not target_phase or ctx.on_phase_event is None:
+        return None
+    return ctx.on_phase_event(target_phase)
 
 
 def _current_gate_status(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
@@ -172,6 +179,10 @@ def _handle_workflow_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
             git_branch=_detect_git_branch(project_dir, ctx),
             explicit_cid=conversation_id,
         )
+        cur_step = (res.get("workflow") or {}).get("current_step") or {}
+        phase_change = _sync_workflow_phase(ctx, infer_phase_for_workflow_step(cur_step.get("id")))
+        if phase_change:
+            res["phase_transition"] = phase_change
     return res
 
 
@@ -213,6 +224,11 @@ def _handle_workflow_advance(args: dict[str, Any], ctx: ToolContext) -> dict[str
         proj = wf.get("project_dir")
         if proj:
             res["quality_gate"] = gate_status or _current_gate_status(str(proj), ctx)
+    elif wf:
+        cur_step = wf.get("current_step") or {}
+        phase_change = _sync_workflow_phase(ctx, infer_phase_for_workflow_step(cur_step.get("id")))
+        if phase_change:
+            res["phase_transition"] = phase_change
     return res
 
 
@@ -720,7 +736,12 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
             ),
         )
 
-    return {
+    phase_change = (
+        _sync_workflow_phase(ctx, "execute")
+        if not has_errors and not requires_user_decision
+        else None
+    )
+    payload = {
         "ok": not has_errors,
         "project_dir": project_dir,
         "valid_dag": dag_check["ok"],
@@ -735,6 +756,9 @@ def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
         "suggested_gates": suggested_gates,
         "next_action": next_action,
     }
+    if phase_change:
+        payload["phase_transition"] = phase_change
+    return payload
 
 
 _DEPENDENCY_BASENAMES = frozenset({
@@ -871,7 +895,7 @@ def _handle_task_claim(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     if not task_id:
         raise ValueError("Missing required parameter: task_id.")
     executor = str(args.get("executor") or getattr(ctx, "client_name", "") or "executor").strip()
-    return _store(ctx).claim_task(
+    res = _store(ctx).claim_task(
         project_dir=project_dir,
         conversation_id=cid,
         task_id=task_id,
@@ -879,6 +903,11 @@ def _handle_task_claim(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         lease_sec=int(args.get("lease_sec", 1800)),
         force=bool(args.get("force", False)),
     )
+    if res.get("ok"):
+        phase_change = _sync_workflow_phase(ctx, "execute")
+        if phase_change:
+            res["phase_transition"] = phase_change
+    return res
 
 
 def _handle_task_handoff_submit(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -891,16 +920,22 @@ def _handle_task_handoff_submit(args: dict[str, Any], ctx: ToolContext) -> dict[
     if not task_id:
         raise ValueError("Missing required parameter: task_id.")
     executor = str(args.get("executor") or getattr(ctx, "client_name", "") or "").strip()
-    return _store(ctx).release_task(
+    next_status = str(args.get("next_status") or "in_review")
+    res = _store(ctx).release_task(
         project_dir=project_dir,
         conversation_id=cid,
         task_id=task_id,
         executor=executor,
-        next_status=str(args.get("next_status") or "in_review"),
+        next_status=next_status,
         note=str(args.get("note") or ""),
         handoff_notes=args.get("handoff_notes"),
         force=bool(args.get("force", False)),
     )
+    if res.get("ok") and next_status.strip().lower() == "in_review":
+        phase_change = _sync_workflow_phase(ctx, "review")
+        if phase_change:
+            res["phase_transition"] = phase_change
+    return res
 
 
 def _handle_plan_handoff_export(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
