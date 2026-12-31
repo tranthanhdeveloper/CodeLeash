@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codeleash-mcp"
 version = "4.4.0"
-description = "CodeLeash — Zero-dependency local MCP server & macOS LaunchAgent to enforce code compliance, atomic multi-file patching, stateful quality gates, anti-rot bug memory, and native Xcode/Docker/Node control."
+description = "CodeLeash — Zero-dependency local MCP execution harness & CI compliance gate for Claude Code, Cursor, Codex, and Gemini across macOS, Linux, and WSL2."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "CodeLeash" }]
-keywords = ["mcp", "codeleash", "compliance", "xcode", "docker", "nodejs", "macos", "developer-tools", "launchagent"]
+keywords = ["mcp", "codeleash", "claude-code", "cursor", "codex", "gemini", "compliance", "ci", "macos", "linux", "developer-tools"]
 
 [project.scripts]
 codeleash = "codeleash.cli:main"

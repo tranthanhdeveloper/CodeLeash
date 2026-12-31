@@ -18,14 +18,17 @@ from . import SERVER_NAME, SUPPORTED_PROTOCOLS
 from .config import RootGuard, ServerConfig, load_config
 from .jobs import JobManager
 from .profiles import (
+    PHASES,
     PROFILES,
+    VALID_PHASES,
     VALID_PROFILES,
     VALID_TOOLSETS,
     build_toolsets_summary,
+    explain_tool_disabled,
+    normalize_phase,
     normalize_profile,
     resolve_active_tools,
     suggest_similar_tools,
-    tool_category,
 )
 from .registry import Registry, ToolContext
 from .reloader import HotReloadWatcher, package_root_dir, reload_code_modules
@@ -99,36 +102,77 @@ class MCPServer:
         self._active_profile: str = normalize_profile(config.tool_profile)
         self._extra_toolsets: set[str] = set(config.enabled_toolsets)
         self._disabled_toolsets: set[str] = set()
+        self._active_phase: str = normalize_phase(config.workflow_phase)
+        self._lock_phase: bool = bool(config.lock_phase)
 
     def _active_tool_names(self, registry: Registry) -> set[str]:
         with self._reload_lock:
             return resolve_active_tools(
                 registry.tool_names(),
                 profile=self._active_profile,
+                phase=self._active_phase,
                 enabled_toolsets=sorted(self._extra_toolsets),
                 disabled_toolsets=sorted(self._disabled_toolsets),
+                allowed_roots=self.config.allowed_roots,
                 tool_categories=registry.tool_categories(),
             )
+
+    def sync_phase_from_workflow(self, target_phase: str) -> dict[str, Any] | None:
+        """Auto-transition workflow phase when phase gating is active and unlocked."""
+        req_phase = str(target_phase or "").strip().lower()
+        if req_phase not in VALID_PHASES or req_phase == "all":
+            return None
+        with self._reload_lock:
+            if self._active_phase == "all" or self._lock_phase or self._active_phase == req_phase:
+                return None
+            prev_phase = self._active_phase
+            self._active_phase = req_phase
+        self.send_notification("notifications/tools/list_changed")
+        return {
+            "phase_before": prev_phase,
+            "phase": req_phase,
+            "notified": True,
+        }
 
     def manage_toolsets(
         self,
         *,
         action: str = "list",
         profile: str | None = None,
+        phase: str | None = None,
         toolsets: list[str] | None = None,
         notify_client: bool = True,
     ) -> dict[str, Any]:
-        """Inspect or dynamically change active MCP toolsets/profile for the current session."""
+        """Inspect or dynamically change stack profile/toolsets or workflow phase for this session."""
         act = str(action or "list").strip().lower()
-        if act not in {"list", "enable", "disable", "set_profile"}:
+        if act not in {"list", "enable", "disable", "set_profile", "set_phase"}:
             return {
                 "ok": False,
-                "error": f"Invalid action '{act}'. Expected one of: list, enable, disable, set_profile.",
+                "error": f"Invalid action '{act}'. Expected one of: list, enable, disable, set_profile, set_phase.",
             }
 
         changed = False
         with self._reload_lock:
-            if act == "set_profile":
+            if act == "set_phase":
+                if self._lock_phase:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Phase is hard-locked to '{self._active_phase}' for this session "
+                            "(--lock-phase / lock_phase=true)."
+                        ),
+                        "phase": self._active_phase,
+                        "lock_phase": True,
+                    }
+                req_phase = str(phase or "").strip().lower()
+                if req_phase not in VALID_PHASES:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown phase '{req_phase}'. Valid phases: {sorted(VALID_PHASES)}.",
+                    }
+                changed = self._active_phase != req_phase
+                self._active_phase = req_phase
+            elif act == "set_profile":
                 req_prof = str(profile or "").strip().lower()
                 if req_prof not in VALID_PROFILES:
                     return {
@@ -177,6 +221,8 @@ class MCPServer:
             all_names = registry.tool_names()
             summary = build_toolsets_summary(all_names, active_names, registry.tool_categories())
             active_profile = self._active_profile
+            active_phase = self._active_phase
+            lock_phase = self._lock_phase
             extra_list = sorted(self._extra_toolsets)
             disabled_list = sorted(self._disabled_toolsets)
 
@@ -191,7 +237,10 @@ class MCPServer:
             "changed": changed,
             "notified": notified,
             "profile": active_profile,
+            "phase": active_phase,
+            "lock_phase": lock_phase,
             "available_profiles": {k: v["description"] for k, v in PROFILES.items()},
+            "available_phases": {k: v["description"] for k, v in PHASES.items()},
             "enabled_toolsets": extra_list,
             "disabled_toolsets": disabled_list,
             "active_tools_count": len(active_names),
@@ -564,6 +613,10 @@ class MCPServer:
             spec = registry.get_tool(name)
             active_names = self._active_tool_names(registry)
             active_profile = self._active_profile
+            active_phase = self._active_phase
+            lock_phase = self._lock_phase
+            extra_toolsets = sorted(self._extra_toolsets)
+            disabled_toolsets = sorted(self._disabled_toolsets)
             if spec is not None and name in active_names and track_inflight:
                 self._inflight_count += 1
 
@@ -574,18 +627,16 @@ class MCPServer:
             return
 
         if name not in active_names:
-            cat = tool_category(name, spec.category)
-            disabled_payload = {
-                "ok": False,
-                "error": f"Tool '{name}' (toolset '{cat}') is disabled in active profile '{active_profile}'.",
-                "tool": name,
-                "toolset": cat,
-                "profile": active_profile,
-                "recovery_hint": (
-                    f"Call manage_toolsets(action='enable', toolsets=['{cat}']) "
-                    "or manage_toolsets(action='set_profile', profile='full') to activate it."
-                ),
-            }
+            disabled_payload = explain_tool_disabled(
+                name,
+                explicit_category=spec.category,
+                profile=active_profile,
+                phase=active_phase,
+                lock_phase=lock_phase,
+                enabled_toolsets=extra_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                allowed_roots=config.allowed_roots,
+            )
             self.send_result(
                 req_id,
                 {
@@ -598,6 +649,8 @@ class MCPServer:
             )
             return
 
+        started = time.perf_counter()
+        tool_ok = False
         try:
             ctx = ToolContext(
                 config=config,
@@ -609,11 +662,13 @@ class MCPServer:
                 on_progress=lambda p, m, t=None: self.send_progress(progress_token, p, m, t),
                 on_reload=self.hot_reload,
                 on_toolsets_change=self.manage_toolsets,
+                on_phase_event=self.sync_phase_from_workflow,
                 client_name=str(self.client_info.get("name") or ""),
                 meta=meta if isinstance(meta, dict) else {},
             )
             payload = spec.handler(arguments, ctx)
             is_err = not bool(payload.get("ok", True))
+            tool_ok = not is_err
             extra_blocks: list[dict[str, Any]] = []
             clean_payload = payload
             if isinstance(payload, dict) and "_mcp_content" in payload:
@@ -660,6 +715,24 @@ class MCPServer:
                 },
             )
         finally:
+            try:
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                audit_entry: dict[str, Any] = {
+                    "event": "tool_call",
+                    "tool": name,
+                    "ok": tool_ok,
+                    "duration_ms": elapsed_ms,
+                }
+                if isinstance(arguments, dict):
+                    proj = arguments.get("project_dir")
+                    if isinstance(proj, str) and proj.strip():
+                        audit_entry["project_dir"] = proj.strip()
+                    for flag in ("allow_violations", "skip_quality_gate", "force"):
+                        if arguments.get(flag) is True:
+                            audit_entry[flag] = True
+                self.runner.write_audit(audit_entry)
+            except Exception:
+                pass
             if track_inflight:
                 with self._inflight_cond:
                     self._inflight_count = max(0, self._inflight_count - 1)

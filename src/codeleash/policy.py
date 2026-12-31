@@ -65,6 +65,10 @@ def default_policy() -> dict[str, Any]:
         "repo_rules_args": [],
         "pipelines": {},
         "required_pipelines": [],
+        "default_pipeline": "",
+        "post_edit_hooks": [],
+        "max_verify_retries": 2,
+        "min_rule_precision": 0.95,
         "allowed_python_modules": [],
         "sandbox": {
             "enabled": False,
@@ -140,6 +144,17 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
             parent.get("required_pipelines") or [],
             child["required_pipelines"],
         )
+    if "default_pipeline" in child and isinstance(child["default_pipeline"], str):
+        merged["default_pipeline"] = child["default_pipeline"].strip()
+    if "post_edit_hooks" in child and isinstance(child["post_edit_hooks"], list):
+        merged["post_edit_hooks"] = _merge_rules_by_id(
+            parent.get("post_edit_hooks") or [],
+            child["post_edit_hooks"],
+        )
+    if "max_verify_retries" in child and isinstance(child["max_verify_retries"], int) and not isinstance(child["max_verify_retries"], bool):
+        merged["max_verify_retries"] = max(1, int(child["max_verify_retries"]))
+    if "min_rule_precision" in child and isinstance(child["min_rule_precision"], (int, float)) and not isinstance(child["min_rule_precision"], bool):
+        merged["min_rule_precision"] = max(0.5, min(1.0, float(child["min_rule_precision"])))
     if "allowed_python_modules" in child and isinstance(child["allowed_python_modules"], list):
         merged["allowed_python_modules"] = list(
             dict.fromkeys([*(parent.get("allowed_python_modules") or []), *child["allowed_python_modules"]])

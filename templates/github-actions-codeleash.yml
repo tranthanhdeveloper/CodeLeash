@@ -1,0 +1,31 @@
+# Copy to .github/workflows/codeleash-ci.yml in any repository.
+# Runs CodeLeash deterministic compliance + policy freshness gate on Linux CI with zero external packages.
+
+name: CodeLeash Deterministic Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+jobs:
+  codeleash-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CodeLeash (zero dependencies)
+        run: |
+          # Pin to a specific release tag (e.g. --branch v4.4.0) for reproducible CI runs
+          git clone --depth 1 https://github.com/tranthanhdeveloper/CodeLeash.git /tmp/codeleash
+          /tmp/codeleash/scripts/install.sh
+
+      - name: Run CodeLeash CI Compliance & Policy Gate
+        run: |
+          ~/.local/bin/codeleash --ci-check .

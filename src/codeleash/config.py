@@ -107,8 +107,10 @@ class ServerConfig:
     subagent_review_gate_overrides: dict[str, str] = field(default_factory=dict)
     sandbox_mode: str = "off"  # "off" | "on" (macOS Seatbelt sandbox for local build/test commands)
     sandbox_mode_overrides: dict[str, str] = field(default_factory=dict)
-    tool_profile: str = "full"  # "full" | "planner" | "executor" | "reviewer" | "compact"
+    tool_profile: str = "full"  # "full" | "minimal" | "web" | "apple" | "backend" | "auto"
     enabled_toolsets: list[str] = field(default_factory=list)
+    workflow_phase: str = "all"  # "all" | "plan" | "execute" | "review"
+    lock_phase: bool = False
 
     @property
     def agent_url(self) -> str:
@@ -315,11 +317,51 @@ def detect_developer_dir(explicit: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def _load_tool_visibility_config(
+    file_data: dict[str, Any],
+    *,
+    cli_profile: Optional[str] = None,
+    cli_toolsets: Optional[list[str]] = None,
+    cli_phase: Optional[str] = None,
+    cli_lock_phase: Optional[bool] = None,
+) -> tuple[str, list[str], str, bool]:
+    """Resolve 2-axis tool visibility (stack profile/toolsets + workflow phase/lock)."""
+    from .profiles import normalize_phase, normalize_profile, parse_toolset_list
+
+    raw_profile = cli_profile or os.environ.get("CODELEASH_PROFILE") or file_data.get("tool_profile", "full")
+    tool_profile = normalize_profile(raw_profile)
+
+    raw_toolsets = (
+        cli_toolsets
+        if cli_toolsets is not None
+        else (os.environ.get("CODELEASH_TOOLSETS") or file_data.get("enabled_toolsets") or [])
+    )
+    enabled_toolsets = parse_toolset_list(raw_toolsets)
+
+    raw_phase = cli_phase or os.environ.get("CODELEASH_PHASE") or file_data.get("workflow_phase", "all")
+    workflow_phase = normalize_phase(raw_phase)
+
+    if cli_lock_phase is not None:
+        lock_phase = bool(cli_lock_phase)
+    else:
+        env_lock = (os.environ.get("CODELEASH_LOCK_PHASE") or "").strip().lower()
+        if env_lock in {"1", "true", "yes"}:
+            lock_phase = True
+        elif env_lock in {"0", "false", "no"}:
+            lock_phase = False
+        else:
+            lock_phase = bool(file_data.get("lock_phase", False))
+
+    return tool_profile, enabled_toolsets, workflow_phase, lock_phase
+
+
 def load_config(
     config_path_override: Optional[str] = None,
     cli_roots: Optional[list[str]] = None,
     cli_profile: Optional[str] = None,
     cli_toolsets: Optional[list[str]] = None,
+    cli_phase: Optional[str] = None,
+    cli_lock_phase: Optional[bool] = None,
 ) -> ServerConfig:
     """Load config from env vars, config file, and optional CLI overrides."""
     cfg_path = Path(
@@ -453,16 +495,13 @@ def load_config(
             if v_norm in SANDBOX_MODES and raw_k.strip():
                 sandbox_mode_overrides[os.path.realpath(os.path.expanduser(raw_k.strip()))] = v_norm
 
-    from .profiles import normalize_profile, parse_toolset_list
-
-    raw_profile = cli_profile or os.environ.get("CODELEASH_PROFILE") or file_data.get("tool_profile", "full")
-    tool_profile = normalize_profile(raw_profile)
-    raw_toolsets = (
-        cli_toolsets
-        if cli_toolsets is not None
-        else (os.environ.get("CODELEASH_TOOLSETS") or file_data.get("enabled_toolsets") or [])
+    tool_profile, enabled_toolsets, workflow_phase, lock_phase = _load_tool_visibility_config(
+        file_data,
+        cli_profile=cli_profile,
+        cli_toolsets=cli_toolsets,
+        cli_phase=cli_phase,
+        cli_lock_phase=cli_lock_phase,
     )
-    enabled_toolsets = parse_toolset_list(raw_toolsets)
 
     return ServerConfig(
         allowed_roots=unique_roots,
@@ -489,6 +528,8 @@ def load_config(
         sandbox_mode_overrides=sandbox_mode_overrides,
         tool_profile=tool_profile,
         enabled_toolsets=enabled_toolsets,
+        workflow_phase=workflow_phase,
+        lock_phase=lock_phase,
     )
 
 

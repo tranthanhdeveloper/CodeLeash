@@ -8,6 +8,7 @@ from typing import Any
 
 from ..config import redact_secrets
 from ..policy import POLICY_FILENAME, load_policy
+from ..post_edit_pipeline import audit_policy_freshness, summarize_session_trace
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..repo_context import (
@@ -50,10 +51,12 @@ def _handle_repo_context_get(args: dict[str, Any], ctx: ToolContext) -> dict[str
         if file_path
         else []
     )
+    freshness = audit_policy_freshness(project_dir, load_policy(project_dir))
     return {
         "ok": True,
         **compiled,
         "matched_scoped_rules": scoped_rules,
+        "freshness_audit": freshness,
     }
 
 
@@ -342,12 +345,15 @@ def _handle_subagent_review_prepare(args: dict[str, Any], ctx: ToolContext) -> d
         f"- [{r['source']}] {r['name']}: {r['content'][:240]}" for r in scoped_rules[:8]
     ) or "(None matched)"
     focus_block = "\n".join(f"- {f}" for f in focus_areas)
+    execution_trace = summarize_session_trace(ctx.config.audit_log_path, project_dir)
 
     review_prompt = (
         f"You are an independent read-only Code Reviewer auditing changes in `{project_dir}`.\n"
         f"Changed files ({len(changed_files)}): {', '.join(changed_files) or '(clean tree / inspect recent commit)'}\n\n"
         f"Focus areas:\n{focus_block}\n\n"
         f"Active repo rules for these files:\n{rules_block}\n\n"
+        f"Session execution trace (check for workarounds, repeated rollbacks, or guardrail bypasses):\n"
+        f"{execution_trace['markdown_summary']}\n\n"
         "Instructions:\n"
         "1. Audit the diff below (including any new untracked files) WITHOUT modifying any files.\n"
         "2. Classify every finding as `blocker`, `major`, `minor`, or `info` with exact `file:line` references.\n"
@@ -363,6 +369,7 @@ def _handle_subagent_review_prepare(args: dict[str, Any], ctx: ToolContext) -> d
         "untracked_included_count": len(untracked_blocks),
         "untracked_skipped": untracked_skipped,
         "scoped_rules_count": len(scoped_rules),
+        "execution_trace": execution_trace,
         "review_prompt": review_prompt,
         "next_action": {
             "action": "spawn_review_subagent",

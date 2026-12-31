@@ -144,6 +144,7 @@ class FeedbackStore:
         category: str | None = None,
         severity: str | None = None,
         limit: int = 30,
+        min_rule_precision: float = 0.95,
     ) -> dict[str, Any]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -176,6 +177,9 @@ class FeedbackStore:
             all_open = conn.execute(
                 "SELECT tool_name, category, severity FROM feedback WHERE status IN ('open', 'triaged')"
             ).fetchall()
+            fp_rows = conn.execute(
+                "SELECT tool_name, category, status, summary FROM feedback WHERE category = 'false_positive_rule'"
+            ).fetchall()
             status_counts = {
                 row["status"]: row["cnt"]
                 for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM feedback GROUP BY status").fetchall()
@@ -200,6 +204,12 @@ class FeedbackStore:
         )[:15]
 
         items = [dict(r) for r in rows]
+        from .post_edit_pipeline import compute_rule_precision_report
+
+        rule_precision_alerts = compute_rule_precision_report(
+            [dict(r) for r in fp_rows],
+            min_precision=min_rule_precision,
+        )
         return {
             "ok": True,
             "filter": {
@@ -210,6 +220,7 @@ class FeedbackStore:
             },
             "status_counts": status_counts,
             "hotspots": hotspots,
+            "rule_precision_alerts": rule_precision_alerts,
             "returned_count": len(items),
             "items": items,
             "db_path": str(self.db_path),
