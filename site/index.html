@@ -231,10 +231,12 @@
         var u;
         try { u = new URL(a.href, location.href); } catch (_) { return; }
         var h = u.hostname.toLowerCase();
-        if (h === 'github.com' && u.pathname.toLowerCase().indexOf('/tranthanhdeveloper/codeleash') === 0) {
-          gtag('event', 'store_click', { product_name: 'codeleash', store_type: 'github', link_url: u.href });
-        } else if (h === 'buymeacoffee.com') {
+        if (h === 'github.com' && u.pathname.toLowerCase().indexOf('/sponsors/tranthanhdeveloper') === 0) {
           gtag('event', 'support_click', { product_name: 'codeleash', link_url: u.href });
+        } else if (h === 'polar.sh') {
+          gtag('event', 'support_click', { product_name: 'codeleash', link_url: u.href });
+        } else if (h === 'github.com' && u.pathname.toLowerCase().indexOf('/tranthanhdeveloper/codeleash') === 0) {
+          gtag('event', 'store_click', { product_name: 'codeleash', store_type: 'github', link_url: u.href });
         }
       }, true);
     })();
@@ -256,12 +258,13 @@
         <a href="#capabilities">Capabilities</a>
         <a href="#tools">Tools</a>
         <a href="#quickstart">Install</a>
+        <a href="#sponsors">Sponsors</a>
         <a href="#faq">FAQ</a>
       </nav>
 
       <div class="nav-actions">
         <a class="btn btn-hub btn-sm" href="https://tranvanthanh.com/" title="Back to tranvanthanh.com hub">Hub ↗</a>
-        <a class="btn btn-bmc btn-sm" href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer" aria-label="Support CodeLeash on Buy Me a Coffee">☕ Coffee</a>
+        <a class="btn btn-bmc btn-sm" href="https://github.com/sponsors/tranthanhdeveloper" target="_blank" rel="noopener noreferrer" aria-label="Sponsor CodeLeash on GitHub Sponsors">❤ Sponsor</a>
         <a class="btn btn-primary btn-sm" href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
         <button id="nav-toggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Toggle navigation">Menu</button>
       </div>
@@ -275,11 +278,11 @@
         <div>
           <div class="eyebrow">
             <span class="eyebrow-dot" aria-hidden="true"></span>
-            <span>macOS MCP Server · MIT Open Source · Pure Python 3.9+ Stdlib</span>
+            <span>macOS · Linux · WSL2 · CI · MIT Open Source · Pure Python 3.9+ Stdlib</span>
           </div>
           <h1 id="hero-title">Prompts beg.<br /><span class="gradient-text">CodeLeash enforces.</span></h1>
           <p class="hero-lead">
-            A <strong>100% local, zero-dependency macOS MCP server</strong> that turns AI coding agents into disciplined, fail-closed engineering workflows—with mandatory independent subagent code review, transactional 30-file patching, 4-layer repo context guards, and a live Mission Control dashboard.
+            A <strong>100% local, zero-dependency MCP execution harness &amp; CI compliance gate</strong> that turns AI coding agents into disciplined, fail-closed engineering workflows—with <code>--profile auto</code> lean tool loading, mandatory independent subagent code review, transactional 30-file patching, 2-retry human escalation, and a live Mission Control dashboard.
           </p>
           <div class="hero-ctas">
             <a class="btn btn-primary" href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Download v4.4.0 ↗</a>
@@ -348,15 +351,15 @@
     <section class="stats-band" aria-label="Verified CodeLeash v4.4.0 metrics">
       <div class="container stats-grid">
         <div class="stat-card">
-          <div class="stat-value">108</div>
-          <div class="stat-label">MCP Tools · 13 Resources · 5 Prompts</div>
+          <div class="stat-value">117</div>
+          <div class="stat-label">MCP Tools (<code>--profile auto</code>) · 13 Resources · 5 Prompts</div>
         </div>
         <div class="stat-card">
           <div class="stat-value emerald">0 Deps</div>
           <div class="stat-label">Pure Python 3.9+ Standard Library</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value indigo">191</div>
+          <div class="stat-value indigo">246</div>
           <div class="stat-label">Passing Automated Tests</div>
         </div>
         <div class="stat-card">
@@ -997,28 +1000,29 @@
     <section id="quickstart" class="section" aria-labelledby="qs-title">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker">60-Second Quick Start</p>
+          <p class="section-kicker">60-Second Quick Start · macOS · Linux · WSL2 · CI</p>
           <h2 id="qs-title">Zero pip install. Zero API keys. Ready in 60 seconds.</h2>
           <p class="section-desc">
-            Requires only macOS and Python 3.9+. The installer configures your approved project roots, generates a <code>0600</code> 256-bit local bearer token, and registers the macOS LaunchAgent.
+            Requires only Python 3.9+. Runs natively on <strong>macOS</strong> (with unsandboxed LaunchAgent), <strong>Linux &amp; WSL2</strong> (lightweight direct mode), and headlessly inside <strong>GitHub Actions CI</strong> via <code>--ci-check</code>.
           </p>
         </div>
 
         <div class="quickstart-grid">
           <div class="step-card">
-            <h3><span class="step-num">1</span>Download Release &amp; Install LaunchAgent</h3>
-            <p>Download the standalone <a href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer" style="color: var(--emerald); text-decoration: underline;">v4.4.0 macOS release archive</a> (<code>.tar.gz</code> or <code>.zip</code>) — no <code>git clone</code> required. Runtime files install cleanly into <code>~/.local/share/codeleash</code>:</p>
+            <h3><span class="step-num">1</span>Install (macOS, Linux, or WSL2)</h3>
+            <p>Install cleanly with zero external packages using the universal installer:</p>
             <div class="code-block">
               <button class="copy-btn" type="button" data-copy-target="code-install">Copy</button>
-              <pre id="code-install"><code>curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
-tar -xzf codeleash-v4.4.0-macos.tar.gz
-cd codeleash-v4.4.0 &amp;&amp; ./scripts/install_mac.sh</code></pre>
+              <pre id="code-install"><code>git clone --depth 1 https://github.com/tranthanhdeveloper/CodeLeash.git
+cd CodeLeash &amp;&amp; ./scripts/install.sh</code></pre>
             </div>
-            <p style="margin-top: 14px;">Approve a repository and open the live Mission Control dashboard:</p>
+            <p style="margin-top: 14px;">Approve a repo, generate a lean <code>--profile auto</code> client config, or run headless CI compliance checks:</p>
             <div class="code-block">
               <button class="copy-btn" type="button" data-copy-target="code-dash">Copy</button>
-              <pre id="code-dash"><code>~/.local/bin/codeleash-mcp --add-root /path/to/MyProject
-~/.local/bin/codeleash --dashboard   # 127.0.0.1:47822</code></pre>
+              <pre id="code-dash"><code>~/.local/bin/codeleash --add-root /path/to/MyProject
+~/.local/bin/codeleash --setup claude-code   # or cursor | codex | gemini | vscode | all
+~/.local/bin/codeleash --ci-check .          # Headless Linux/macOS CI gate
+~/.local/bin/codeleash --dashboard           # 127.0.0.1:47822</code></pre>
             </div>
           </div>
 
@@ -1169,17 +1173,74 @@ cd codeleash-v4.4.0 &amp;&amp; ./scripts/install_mac.sh</code></pre>
       </div>
     </section>
 
+    <!-- Sponsor CodeLeash -->
+    <section id="sponsors" class="section" aria-labelledby="sponsors-title">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Open Source Sponsorship</p>
+          <h2 id="sponsors-title">100% open source. Backed by engineers &amp; DevRel sponsors.</h2>
+          <p class="section-desc">
+            CodeLeash is MIT-licensed and free to run locally and in CI. Sponsorships fund cross-platform Linux/CI support, new language parsers, verified benchmarks, and rapid maintenance.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Tier</th>
+                <th scope="col">Monthly</th>
+                <th scope="col">What You Get</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Supporter</strong></td>
+                <td>$5 / mo</td>
+                <td>Name or handle listed in major release notes + Sponsor badge.</td>
+              </tr>
+              <tr>
+                <td><strong>Insiders (Sponsorware)</strong></td>
+                <td>$15 / mo</td>
+                <td>Early access to production policy packs (Next.js, iOS/Swift, FastAPI, Go, Rust), CI templates, and beta features 30–60 days early.</td>
+              </tr>
+              <tr>
+                <td><strong>Priority Backer</strong></td>
+                <td>$49 / mo</td>
+                <td>All Insiders perks + priority issue triage (best-effort) + roadmap voting.</td>
+              </tr>
+              <tr>
+                <td><strong>Bronze Sponsor</strong></td>
+                <td>$150 / mo</td>
+                <td>Company logo + backlink in <code>README.md</code> and on <code>codeleash.tranvanthanh.com</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Silver Sponsor</strong></td>
+                <td>$500 / mo</td>
+                <td>Featured logo placement above the fold + 2 hours/month office hours for <code>.mcp-policy.json</code> &amp; CI harness tuning.</td>
+              </tr>
+              <tr>
+                <td><strong>Gold Partner</strong></td>
+                <td>$1,500 / mo</td>
+                <td>Top-banner placement + priority support for your stack/CI runner + co-authored engineering case study.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <!-- Closing CTA -->
     <section class="section" aria-label="Get started with CodeLeash">
       <div class="container">
         <div class="cta-banner">
           <div>
             <h2>Put your AI coding agents on a deterministic leash.</h2>
-            <p>100% local, MIT-licensed, pure Python 3.9+ stdlib. Download the release archive, run one script, and ship safer code in 60 seconds. If CodeLeash saves you hours of babysitting AI agents, consider supporting development with a coffee.</p>
+            <p>100% local, MIT-licensed, pure Python 3.9+ stdlib across macOS, Linux, WSL2, and CI. If CodeLeash saves your team hours of babysitting AI PRs and wasted token loops, become a sponsor on GitHub.</p>
           </div>
           <div class="hero-ctas" style="margin-top: 0;">
             <a class="btn btn-primary" href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Download v4.4.0 Release ↗</a>
-            <a class="btn btn-bmc" href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer">☕ Buy Me a Coffee</a>
+            <a class="btn btn-bmc" href="https://github.com/sponsors/tranthanhdeveloper" target="_blank" rel="noopener noreferrer">❤ Sponsor on GitHub</a>
             <a class="btn btn-secondary" href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub Source ↗</a>
           </div>
         </div>
@@ -1195,7 +1256,7 @@ cd codeleash-v4.4.0 &amp;&amp; ./scripts/install_mac.sh</code></pre>
       <div class="footer-links">
         <a href="https://github.com/tranthanhdeveloper/CodeLeash" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://buymeacoffee.com/tranthanh" target="_blank" rel="noopener noreferrer">Buy Me a Coffee</a>
+        <a href="https://github.com/sponsors/tranthanhdeveloper" target="_blank" rel="noopener noreferrer">Sponsor</a>
         <a href="/llms.txt">llms.txt</a>
         <a href="/llms-full.txt">llms-full.txt</a>
         <a href="/sitemap.xml">sitemap.xml</a>
