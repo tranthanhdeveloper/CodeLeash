@@ -3,18 +3,19 @@
 Canonical URL: https://codeleash.tranvanthanh.com/
 GitHub Repository: https://github.com/tranthanhdeveloper/CodeLeash
 Author: Trần Văn Thành (https://tranvanthanh.com/)
-Support: https://buymeacoffee.com/tranthanh
-License: MIT (Open Source, $0 extra cost, 100% local on macOS)
+Sponsor: https://github.com/sponsors/tranthanhdeveloper
+License: MIT (Open Source, $0 extra cost, 100% local on macOS, Linux, WSL2, and CI)
 
 ## Executive Summary
-CodeLeash is a 100% local, zero-dependency macOS Model Context Protocol (MCP) server written exclusively in pure Python 3.9+ standard library. Instead of relying on advisory system prompts or markdown rules that AI agents forget after context compaction, CodeLeash enforces deterministic, fail-closed engineering gates at the tool boundary across Gemini Desktop/CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and ChatGPT Desktop.
+CodeLeash is a 100% local, zero-dependency Model Context Protocol (MCP) execution harness and headless CI compliance gate written exclusively in pure Python 3.9+ standard library. Instead of relying on advisory system prompts or markdown rules that AI agents forget after context compaction, CodeLeash enforces deterministic, fail-closed engineering gates at the tool boundary across Gemini Desktop/CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and VS Code Copilot.
 
 ## Verified v4.4.0 Metrics
-- MCP Surface: 108 MCP Tools, 13 Live MCP Resources, 5 Built-in MCP Prompts (JSON-RPC 2.0 stdio)
+- MCP Surface: 117 MCP Tools (`--profile auto` lean loading), 13 Live MCP Resources, 5 Built-in MCP Prompts (JSON-RPC 2.0 stdio)
 - External Dependencies: 0 (pure Python 3.9+ stdlib)
-- Automated Test Suite: 191 passing tests
+- Automated Test Suite: 246 passing tests
+- Verified Harness Latency: 6.98 ms 6-step workflow cycle, 29.29 ms post-edit auto-format hook, 2.19 ms 2-retry escalation budget, 6.90 ms 500-event trace audit, 0.03 ms policy freshness audit, 45.48 ms Quality Gate fingerprint, 152.62 ms hot reload
 - Transactional Patching: Up to 30 files atomically with instant compliance rollback
-- Local Daemons: macOS LaunchAgent on 127.0.0.1:47821 (256-bit 0600 bearer token, auto-reloading config.json) and Mission Control Web UI on 127.0.0.1:47822 (CSRF-protected)
+- Platforms: macOS (LaunchAgent on 127.0.0.1:47821), Linux, WSL2, and headless GitHub Actions CI (`codeleash --ci-check .`)
 
 ## Core Subsystems
 1. 4-Layer Per-Repo Context Engine & Fail-Closed Operational Guards:
@@ -54,8 +55,9 @@ CodeLeash is a 100% local, zero-dependency macOS Model Context Protocol (MCP) se
 - Hard blocks on git_push to main, master, --force, --no-verify, and already-merged PR branches; git_commit never runs git add -A.
 - Full append-only audit.jsonl trail and live server_diagnostics health check.
 
-## 60-Second macOS Quick Start (Release Archive)
-curl -fsSLO https://github.com/tranthanhdeveloper/CodeLeash/releases/latest/download/codeleash-v4.4.0-macos.tar.gz
-tar -xzf codeleash-v4.4.0-macos.tar.gz
-cd codeleash-v4.4.0 && ./scripts/install_mac.sh
+## 60-Second Cross-Platform Quick Start (macOS, Linux, WSL2, CI)
+git clone --depth 1 https://github.com/tranthanhdeveloper/CodeLeash.git
+cd CodeLeash && ./scripts/install.sh
+~/.local/bin/codeleash --setup claude-code
+~/.local/bin/codeleash --ci-check .
 ~/.local/bin/codeleash --dashboard
