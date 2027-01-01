@@ -368,6 +368,13 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
         gc_preview = run_state_gc(state_dir, dry_run=True)
         _cache_set(f"gc:{state_dir}", gc_preview)
 
+    hit_tok, token_savings = _cache_get(f"tok:{cfg.audit_log_path}", ttl_sec=15.0)
+    if not hit_tok:
+        from .token_meter import compute_token_savings_report
+
+        token_savings = compute_token_savings_report(cfg.audit_log_path, window_days=14)
+        _cache_set(f"tok:{cfg.audit_log_path}", token_savings)
+
     if include_agent_health:
         hit_ag, agent_info = _cache_get(f"ag:{cfg.agent_url}", ttl_sec=5.0)
         if not hit_ag:
@@ -423,6 +430,7 @@ def build_dashboard_snapshot(cfg: ServerConfig, *, include_agent_health: bool = 
         "audit_recent": audit_recent,
         "gc_preview": gc_preview,
         "gate_telemetry": gate_telemetry,
+        "token_savings": token_savings,
     }
 
 

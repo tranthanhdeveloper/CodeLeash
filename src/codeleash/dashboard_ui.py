@@ -317,6 +317,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       </h3>
       <div id="telemetryBox" class="table-wrap"></div>
     </div>
+    <div class="card">
+      <h3>
+        <span>Token ROI &amp; Savings (14d)</span>
+        <span id="tokenSavingsBadge" class="badge b-green">0 saved</span>
+      </h3>
+      <div id="tokenSavingsBox" class="table-wrap"></div>
+    </div>
     <div class="grid-even">
       <div class="card">
         <h3><span>Git Worktrees</span></h3>
@@ -923,6 +930,23 @@ function render() {
   };
   setHtmlIfChanged('telemetryBox', telRepos.length ? `<table><thead><tr><th>Repository</th><th>Mode</th><th>Convs</th><th>Fixup 72h</th><th>Churn</th><th>Loops</th><th>Scope Drift</th><th>Overhead</th><th>Recommendation</th></tr></thead><tbody>` +
     telRepos.map(r => `<tr><td><strong>${esc(r.name)}</strong></td><td class="mono">${esc(r.gate_mode)}</td><td class="mono">${r.conversations_count}</td><td class="mono">${(r.post_commit_fixup_rate * 100).toFixed(1)}%</td><td class="mono">${r.patch_churn_ratio}x</td><td class="mono">${r.avg_test_fix_loops}</td><td class="mono">${(r.unplanned_scope_drift * 100).toFixed(1)}%</td><td class="mono">${(r.gate_overhead_rate * 100).toFixed(1)}%</td><td>${recBadge(r.decision)}<div class="muted" style="font-size:11px;margin-top:3px">${esc((r.decision || {}).reason || '')}</div></td></tr>`).join('') + `</tbody></table>` : '<div class="empty-state">No telemetry data available for this scope yet.</div>');
+
+  // Token ROI & Savings (14d)
+  const tok = state.token_savings || {};
+  const dm = tok.direct_measured || {};
+  const rw = tok.estimated_avoided_rework || {};
+  const totalSavedTok = Number(dm.total_direct_plus_schema_saved_tokens || 0);
+  const tokBadgeEl = document.getElementById('tokenSavingsBadge');
+  if (tokBadgeEl) tokBadgeEl.textContent = `${totalSavedTok.toLocaleString()} tok saved (${Number(dm.direct_savings_pct || 0).toFixed(1)}%)`;
+  const catEntries = Object.entries(dm.by_category || {});
+  setHtmlIfChanged('tokenSavingsBox', dm.metered_tool_calls ? `
+    <div class="std-grid" style="margin-bottom:10px">
+      <div class="std-box"><div class="std-label">Direct Payload Saved</div><div class="std-val mono">${Number(dm.direct_saved_tokens || 0).toLocaleString()} tok</div><div class="std-sub">${Number(dm.direct_savings_pct || 0).toFixed(1)}% vs full-file/raw baseline (${dm.metered_tool_calls} calls)</div></div>
+      <div class="std-box"><div class="std-label">Schema Profile Saved</div><div class="std-val mono">${Number(dm.schema_saved_tokens || 0).toLocaleString()} tok</div><div class="std-sub">Lean <code>--profile auto</code> toolset envelope</div></div>
+      <div class="std-box"><div class="std-label">Avoided Rework (Est.)</div><div class="std-val mono">${Number(rw.events_count || 0)} events</div><div class="std-sub">~${Number(rw.estimated_saved_tokens || 0).toLocaleString()} est. tokens (separate)</div></div>
+    </div>` + (catEntries.length ? `<table><thead><tr><th>Category</th><th>Calls</th><th>Baseline Tok</th><th>Actual Tok</th><th>Saved Tok</th></tr></thead><tbody>` +
+      catEntries.map(([cat, v]) => `<tr><td class="mono">${esc(cat)}</td><td class="mono">${v.calls || 0}</td><td class="mono">${Number(v.baseline_tokens || 0).toLocaleString()}</td><td class="mono">${Number(v.actual_tokens || 0).toLocaleString()}</td><td class="mono"><strong>${Number(v.saved_tokens || 0).toLocaleString()}</strong></td></tr>`).join('') + `</tbody></table>` : '')
+    : '<div class="empty-state">No metered tool calls recorded in audit.jsonl yet.</div>');
 
   // Worktrees & Quality Stamps (scoped)
   setHtmlIfChanged('worktreesBox', rootWts.map(r => `

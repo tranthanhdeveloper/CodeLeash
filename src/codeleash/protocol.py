@@ -104,6 +104,87 @@ class MCPServer:
         self._disabled_toolsets: set[str] = set()
         self._active_phase: str = normalize_phase(config.workflow_phase)
         self._lock_phase: bool = bool(config.lock_phase)
+        self._schema_bytes_cache: dict[tuple[Any, ...], tuple[int, int]] = {}
+
+    def _schema_byte_sizes(self, registry: Registry) -> tuple[int, int]:
+        """Return cached (active_schema_bytes, full_schema_bytes) for token metering."""
+        reg_sig = hash(tuple(sorted(registry.tool_names())))
+        with self._reload_lock:
+            key = (
+                id(registry),
+                reg_sig,
+                self._active_profile,
+                self._active_phase,
+                tuple(sorted(self._extra_toolsets)),
+                tuple(sorted(self._disabled_toolsets)),
+            )
+            cached = self._schema_bytes_cache.get(key)
+            if cached is not None:
+                return cached
+            active_names = resolve_active_tools(
+                registry.tool_names(),
+                profile=self._active_profile,
+                phase=self._active_phase,
+                enabled_toolsets=sorted(self._extra_toolsets),
+                disabled_toolsets=sorted(self._disabled_toolsets),
+                allowed_roots=self.config.allowed_roots,
+                tool_categories=registry.tool_categories(),
+            )
+        full_bytes = len(json.dumps(registry.list_tools(), ensure_ascii=False).encode("utf-8"))
+        active_bytes = len(
+            json.dumps(registry.list_tools(allowed_names=active_names), ensure_ascii=False).encode("utf-8")
+        )
+        with self._reload_lock:
+            if len(self._schema_bytes_cache) >= 16:
+                self._schema_bytes_cache.clear()
+            self._schema_bytes_cache[key] = (active_bytes, full_bytes)
+        return active_bytes, full_bytes
+
+    def _record_tool_call_audit(
+        self,
+        *,
+        name: str,
+        arguments: Any,
+        registry: Registry,
+        started: float,
+        tool_ok: bool,
+        clean_payload: Any,
+        response_bytes: int,
+    ) -> None:
+        """Write fail-safe audit log entry with deterministic token metering."""
+        try:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            audit_entry: dict[str, Any] = {
+                "event": "tool_call",
+                "tool": name,
+                "ok": tool_ok,
+                "duration_ms": elapsed_ms,
+            }
+            if isinstance(arguments, dict):
+                proj = arguments.get("project_dir")
+                if isinstance(proj, str) and proj.strip():
+                    audit_entry["project_dir"] = proj.strip()
+                for flag in ("allow_violations", "skip_quality_gate", "force"):
+                    if arguments.get(flag) is True:
+                        audit_entry[flag] = True
+            try:
+                from .token_meter import measure_tool_call_savings
+
+                active_sb, full_sb = self._schema_byte_sizes(registry)
+                meter = measure_tool_call_savings(
+                    name,
+                    arguments if isinstance(arguments, dict) else {},
+                    clean_payload,
+                    response_bytes,
+                    active_schema_bytes=active_sb,
+                    full_schema_bytes=full_sb,
+                )
+                audit_entry.update(meter)
+            except Exception:
+                pass
+            self.runner.write_audit(audit_entry)
+        except Exception:
+            pass
 
     def _active_tool_names(self, registry: Registry) -> set[str]:
         with self._reload_lock:
@@ -651,6 +732,8 @@ class MCPServer:
 
         started = time.perf_counter()
         tool_ok = False
+        clean_payload: Any = None
+        response_bytes = 0
         try:
             ctx = ToolContext(
                 config=config,
@@ -676,8 +759,10 @@ class MCPServer:
                 raw_blocks = payload.get("_mcp_content")
                 if isinstance(raw_blocks, list):
                     extra_blocks = [b for b in raw_blocks if isinstance(b, dict)]
+            response_text = json.dumps(clean_payload, indent=2, ensure_ascii=False)
+            response_bytes = len(response_text.encode("utf-8"))
             content_blocks: list[dict[str, Any]] = [
-                {"type": "text", "text": json.dumps(clean_payload, indent=2, ensure_ascii=False)}
+                {"type": "text", "text": response_text}
             ]
             content_blocks.extend(extra_blocks)
             self.send_result(
@@ -715,24 +800,15 @@ class MCPServer:
                 },
             )
         finally:
-            try:
-                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                audit_entry: dict[str, Any] = {
-                    "event": "tool_call",
-                    "tool": name,
-                    "ok": tool_ok,
-                    "duration_ms": elapsed_ms,
-                }
-                if isinstance(arguments, dict):
-                    proj = arguments.get("project_dir")
-                    if isinstance(proj, str) and proj.strip():
-                        audit_entry["project_dir"] = proj.strip()
-                    for flag in ("allow_violations", "skip_quality_gate", "force"):
-                        if arguments.get(flag) is True:
-                            audit_entry[flag] = True
-                self.runner.write_audit(audit_entry)
-            except Exception:
-                pass
+            self._record_tool_call_audit(
+                name=name,
+                arguments=arguments,
+                registry=registry,
+                started=started,
+                tool_ok=tool_ok,
+                clean_payload=clean_payload,
+                response_bytes=response_bytes,
+            )
             if track_inflight:
                 with self._inflight_cond:
                     self._inflight_count = max(0, self._inflight_count - 1)

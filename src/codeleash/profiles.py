@@ -167,6 +167,7 @@ TOOL_TOOLSETS: dict[str, str] = {
     "review_tool_feedback": "admin",
     "update_feedback_status": "admin",
     "telemetry_report": "admin",
+    "token_savings_report": "admin",
     "server_logs": "admin",
 }
 

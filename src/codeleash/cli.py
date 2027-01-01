@@ -619,10 +619,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Fail --ci-check if policy freshness audit reports stale paths or bloated docs",
     )
     parser.add_argument(
+        "--token-report",
+        action="store_true",
+        help="Print deterministic Token Savings & ROI report from audit.jsonl (and optional Claude Code logs) and exit",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=14,
+        help="Rolling window in days for --token-report (default: 14)",
+    )
+    parser.add_argument(
+        "--with-claude-logs",
+        action="store_true",
+        help="Include real Claude Code ~/.claude/projects JSONL comparison in --token-report",
+    )
+    parser.add_argument(
+        "--token-compare",
+        nargs=2,
+        metavar=("ARM_A_JSON", "ARM_B_JSON"),
+        help="Compare two A/B benchmark JSON result files (e.g. Raw Antigravity/Claude vs CodeLeash) and exit",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="output_json",
-        help="Emit machine-readable JSON output for --setup or --ci-check",
+        help="Emit machine-readable JSON output for --setup, --ci-check, --token-report, or --token-compare",
     )
     parser.add_argument("--version", action="store_true", help="Print version and exit")
     args = parser.parse_args(argv)
@@ -681,12 +703,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli_phase=args.phase,
         cli_lock_phase=True if args.lock_phase else None,
     )
+    if args.token_compare:
+        from .token_meter import run_cli_token_compare
+
+        return run_cli_token_compare(Path(args.token_compare[0]), Path(args.token_compare[1]))
     if args.feedback_report:
         from .feedback import FeedbackStore
 
         report = FeedbackStore(state_dir=cfg.audit_log_path.parent).review(status="open", limit=50)
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
+    if args.token_report:
+        from .token_meter import run_cli_token_report
+
+        return run_cli_token_report(
+            cfg.audit_log_path,
+            days=args.days,
+            with_claude_logs=args.with_claude_logs,
+            output_json=args.output_json,
+        )
     if args.init_token:
         get_or_create_agent_token(cfg.agent_token_path)
         print(f"Token ready at: {cfg.agent_token_path}")

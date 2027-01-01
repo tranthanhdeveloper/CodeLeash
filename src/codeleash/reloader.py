@@ -41,6 +41,7 @@ _ORDERED_CORE_MODULES = (
     "codeleash.quality_gate",
     "codeleash.lessons",
     "codeleash.feedback",
+    "codeleash.token_meter",
     "codeleash.workflow",
     "codeleash.handoff",
     "codeleash.indexer",
