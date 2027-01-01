@@ -248,6 +248,65 @@ class TestTokenMeterPhase1(unittest.TestCase):
             self.assertIn("direct_measured", res)
             self.assertIn("estimated_avoided_rework", res)
         self.assertIn("Token ROI & Savings", dashboard_ui.DASHBOARD_HTML)
+        self.assertIn("Duplicates Caught", dashboard_ui.DASHBOARD_HTML)
+
+    def test_duplicate_code_prevention_metrics(self) -> None:
+        # 1. Single-file apply_patch warning
+        m_warn = token_meter.measure_tool_call_savings(
+            "apply_patch",
+            {"file_path": "a.py"},
+            {"ok": True, "warnings": [{"rule_id": "code-reuse-duplicate"}, {"rule_id": "max-file-lines"}]},
+            response_bytes=400,
+        )
+        self.assertEqual(m_warn["duplicate_warnings"], 1)
+        self.assertNotIn("duplicate_blocks", m_warn)
+
+        # 2. Batch apply_batch_patch warnings_by_file + errors_by_file
+        m_batch = token_meter.measure_tool_call_savings(
+            "apply_batch_patch",
+            {},
+            {
+                "ok": False,
+                "rolled_back": True,
+                "warnings_by_file": {"a.py": [{"rule_id": "code-reuse-duplicate"}], "b.py": [{"rule_id": "code-reuse-duplicate"}]},
+                "errors_by_file": {"c.py": [{"rule_id": "code-reuse-duplicate"}]},
+            },
+            response_bytes=600,
+        )
+        self.assertEqual(m_batch["duplicate_warnings"], 2)
+        self.assertEqual(m_batch["duplicate_blocks"], 1)
+        self.assertEqual(m_batch["avoided_rework_event"], "atomic_rollback")
+
+        # 3. Proactive find_reusable lookup
+        m_reuse = token_meter.measure_tool_call_savings(
+            "find_reusable",
+            {"query": "estimate_tokens"},
+            {"ok": True, "matches": []},
+            response_bytes=200,
+        )
+        self.assertTrue(m_reuse["reusable_lookup"])
+
+        # 4. Aggregate into report & Markdown
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.jsonl"
+            now = time.time()
+            rows = [
+                {"event": "tool_call", "ts": now - 10, "project_dir": "/repo/x", **m_warn},
+                {"event": "tool_call", "ts": now - 5, "project_dir": "/repo/x", **m_batch},
+                {"event": "tool_call", "ts": now - 2, "project_dir": "/repo/x", **m_reuse},
+            ]
+            audit_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            report = token_meter.compute_token_savings_report(audit_path, window_days=14)
+            dup = report["duplicate_code_prevention"]
+            self.assertEqual(dup["duplicate_warnings"], 3)
+            self.assertEqual(dup["duplicate_blocks"], 1)
+            self.assertEqual(dup["total_duplicates_caught"], 4)
+            self.assertEqual(dup["reusable_lookups"], 1)
+            self.assertEqual(len(dup["by_repo"]), 1)
+            self.assertEqual(dup["by_repo"][0]["total_duplicates_caught"], 4)
+            md = token_meter.render_token_report_markdown(report)
+            self.assertIn("Duplicate Code Prevention", md)
+            self.assertIn("Duplicates Caught:** 4", md)
 
 
 class TestABTokenBenchmarkPhase2(unittest.TestCase):
