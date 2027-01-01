@@ -47,6 +47,7 @@ from ..sandbox import (
 )
 from ..stacks import (
     detect_plugin_stacks,
+    is_allowed_stack_subcommand,
     match_manifest_files,
     merged_local_wrappers,
     merged_verifiers,
@@ -722,7 +723,7 @@ def _handle_run_verify(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
     allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_VERIFIERS[binary]
     if allowed_subs is not None:
-        if not cmd_args or cmd_args[0] not in allowed_subs:
+        if not cmd_args or not is_allowed_stack_subcommand(binary, cmd_args[0], allowed_subs):
             raise PermissionError(
                 f"Subcommand for '{binary}' must be one of {allowed_subs}."
             )

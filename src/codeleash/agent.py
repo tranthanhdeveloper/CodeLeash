@@ -55,6 +55,12 @@ AGENT_ALLOWED_BINARIES = frozenset({
     "swiftlint",
     "golangci-lint",
     "ktlint",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "mvnw",
+    "javac",
+    "dotnet",
 })
 
 # Binaries permitted to run with cwd == $HOME (for system probes like simctl list / docker ps)
@@ -496,7 +502,21 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
     return server
 
 
+def _raise_nofile_limit(target: int = 4096) -> None:
+    """Raise macOS LaunchAgent soft RLIMIT_NOFILE (default 256) so long-running sessions never hit EMFILE."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        new_soft = min(target, hard) if hard > 0 else target
+        if soft < new_soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+    except Exception:
+        pass
+
+
 def serve_agent(config: ServerConfig) -> int:
+    _raise_nofile_limit(4096)
     server = create_agent_server(config)
     state: _AgentState = server.agent_state  # type: ignore[attr-defined]
 

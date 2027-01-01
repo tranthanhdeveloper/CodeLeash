@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -264,13 +266,112 @@ def get_or_create_agent_token(token_path: Path) -> str:
     return token
 
 
+_JAVA_HOME_LOCK = threading.Lock()
+_JAVA_HOME_CHECKED = False
+_JAVA_HOME_CACHE: Optional[str] = None
+_MACOS_SSL_CERT_FILE = "/etc/ssl/cert.pem"
+
+
+def detect_ssl_cert_file() -> Optional[str]:
+    """Resolve system CA bundle path so Go/gh CLI inside LaunchAgent avoids OSStatus -26276 TLS errors."""
+    existing = (os.environ.get("SSL_CERT_FILE") or "").strip()
+    if existing and os.path.isfile(existing):
+        return existing
+    if os.path.isfile(_MACOS_SSL_CERT_FILE):
+        return _MACOS_SSL_CERT_FILE
+    return None
+
+
+def detect_java_home(*, force_refresh: bool = False) -> Optional[str]:
+    """Resolve a valid macOS JAVA_HOME for Gradle/Maven/JVM subprocesses (cached)."""
+    global _JAVA_HOME_CHECKED, _JAVA_HOME_CACHE
+
+    env_java = (os.environ.get("JAVA_HOME") or "").strip()
+    if env_java and os.path.isdir(env_java):
+        return env_java
+
+    with _JAVA_HOME_LOCK:
+        if _JAVA_HOME_CHECKED and not force_refresh:
+            return _JAVA_HOME_CACHE
+
+        home = Path.home()
+        candidates: list[str] = [
+            "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+            *sorted(glob.glob("/opt/homebrew/opt/openjdk@*/libexec/openjdk.jdk/Contents/Home"), reverse=True),
+            "/usr/local/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+            *sorted(glob.glob("/usr/local/opt/openjdk@*/libexec/openjdk.jdk/Contents/Home"), reverse=True),
+            *sorted(glob.glob("/Library/Java/JavaVirtualMachines/*/Contents/Home"), reverse=True),
+            *sorted(glob.glob(str(home / "Library" / "Java" / "JavaVirtualMachines" / "*" / "Contents" / "Home")), reverse=True),
+        ]
+        for cand in candidates:
+            if cand and os.path.isdir(cand):
+                _JAVA_HOME_CACHE = cand
+                _JAVA_HOME_CHECKED = True
+                return cand
+
+        java_home_bin = "/usr/libexec/java_home"
+        if os.path.isfile(java_home_bin) and os.access(java_home_bin, os.X_OK):
+            try:
+                proc = subprocess.run(
+                    [java_home_bin],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                out = (proc.stdout or "").strip()
+                if proc.returncode == 0 and out and os.path.isdir(out):
+                    _JAVA_HOME_CACHE = out
+                    _JAVA_HOME_CHECKED = True
+                    return out
+            except Exception:
+                pass
+
+        _JAVA_HOME_CACHE = None
+        _JAVA_HOME_CHECKED = True
+        return None
+
+
+def build_runtime_env_overrides() -> dict[str, str]:
+    """Return runtime env overrides (SSL_CERT_FILE, JAVA_HOME) needed by LaunchAgent and local subprocesses."""
+    overrides: dict[str, str] = {}
+    ssl_cert = detect_ssl_cert_file()
+    if ssl_cert:
+        overrides["SSL_CERT_FILE"] = ssl_cert
+    java_home = detect_java_home()
+    if java_home:
+        overrides["JAVA_HOME"] = java_home
+    return overrides
+
+
+def build_runtime_env(
+    config: ServerConfig,
+    *,
+    use_xcode_env: bool = False,
+    extra_env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Build enriched subprocess environment with macOS PATH, SSL_CERT_FILE, JAVA_HOME, and optional Xcode env."""
+    env = os.environ.copy()
+    env["PATH"] = build_macos_path(config.extra_paths)
+    for k, v in build_runtime_env_overrides().items():
+        env.setdefault(k, v)
+    if use_xcode_env and config.developer_dir:
+        env["DEVELOPER_DIR"] = config.developer_dir
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
 def build_macos_path(extra_paths: Optional[list[str]] = None) -> str:
-    """Augment PATH so GUI MCP clients (Cursor/Claude Desktop/Gemini) find Homebrew, Docker, Node, nvm, bun."""
+    """Augment PATH so GUI MCP clients (Cursor/Claude Desktop/Gemini) find Homebrew, Docker, Node, nvm, bun, Java."""
     current = os.environ.get("PATH", "")
     parts = [p for p in current.split(os.pathsep) if p]
     home = Path.home()
 
     candidates: list[str] = list(extra_paths or [])
+    java_home = detect_java_home()
+    if java_home:
+        candidates.append(os.path.join(java_home, "bin"))
     candidates.extend([
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",

@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import SERVER_NAME
-from .config import DEFAULT_TIMEOUT_SEC, ServerConfig, build_macos_path, truncate_output
+from .config import (
+    DEFAULT_TIMEOUT_SEC,
+    ServerConfig,
+    build_runtime_env,
+    build_runtime_env_overrides,
+    truncate_output,
+)
 
 ProgressFn = Callable[[float, str, Optional[float]], None]
 _STDERR_LOCK = threading.Lock()
@@ -172,12 +178,15 @@ class CommandRunner:
                 threading.Thread(target=heartbeat, daemon=True).start()
 
             try:
+                merged_extra_env = build_runtime_env_overrides()
+                if extra_env:
+                    merged_extra_env.update(extra_env)
                 payload: dict[str, Any] = {
                     "cmd": cmd,
                     "cwd": cwd,
                     "timeout_sec": timeout_sec,
                     "use_xcode_env": use_xcode_env,
-                    "extra_env": extra_env,
+                    "extra_env": merged_extra_env or None,
                     "req_id": req_id,
                     "serialize_dir": serialize_dir,
                 }
@@ -251,12 +260,7 @@ class CommandRunner:
         sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         timeout_sec = max(5, min(int(timeout_sec), self.config.max_timeout_sec))
-        env = os.environ.copy()
-        env["PATH"] = build_macos_path(self.config.extra_paths)
-        if use_xcode_env and self.config.developer_dir:
-            env["DEVELOPER_DIR"] = self.config.developer_dir
-        if extra_env:
-            env.update(extra_env)
+        env = build_runtime_env(self.config, use_xcode_env=use_xcode_env, extra_env=extra_env)
 
         exec_cmd = cmd
         is_sandboxed = False

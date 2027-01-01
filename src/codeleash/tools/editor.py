@@ -1077,6 +1077,64 @@ def _check_merged_pr_branch(
     }
 
 
+_HTTPS_AUTH_FAIL_TOKENS = (
+    "could not read username",
+    "device not configured",
+    "terminal prompts disabled",
+    "authentication failed",
+)
+
+
+def _suggest_github_ssh_url(project_dir: str, remote: str, ctx: ToolContext) -> str | None:
+    """If remote uses HTTPS GitHub URL, derive the equivalent SSH remote URL."""
+    url_res = ctx.runner.run(
+        ["git", "remote", "get-url", remote],
+        cwd=project_dir,
+        timeout_sec=5,
+        req_id=ctx.req_id,
+    )
+    if not url_res.get("ok"):
+        return None
+    raw_url = (url_res.get("stdout") or "").strip()
+    m = re.match(r"^https://(?:[^@\s]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", raw_url)
+    if not m:
+        return None
+    return f"git@github.com:{m.group(1)}.git"
+
+
+def _attach_git_push_auth_hint(
+    result: dict[str, Any],
+    *,
+    project_dir: str,
+    remote: str,
+    combined_output: str,
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    """Attach actionable SSH switch guidance when non-interactive HTTPS push fails."""
+    if result.get("ok"):
+        return result
+    low = combined_output.lower()
+    if not any(tok in low for tok in _HTTPS_AUTH_FAIL_TOKENS):
+        return result
+    ssh_url = _suggest_github_ssh_url(project_dir, remote, ctx)
+    result["auth_hint"] = (
+        "HTTPS git push failed in non-interactive mode (no TTY for username/password). "
+        "Switch this remote to SSH via git_remote(action='set_url') or configure macOS "
+        "git-credential-osxkeychain / `gh auth setup-git`."
+    )
+    if ssh_url:
+        result["suggested_ssh_url"] = ssh_url
+        result["next_action"] = build_next_action(
+            action="call_tool",
+            tool="git_remote",
+            args={"project_dir": project_dir, "action": "set_url", "remote": remote, "url": ssh_url},
+            recommended_tools=["git_remote", "git_push"],
+            ask_user=False,
+            reason=f"Switch remote '{remote}' from HTTPS to SSH ({ssh_url}), then retry git_push.",
+        )
+    return result
+
+
 def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     for forbidden_key in _FORBIDDEN_PUSH_KEYS:
         if args.get(forbidden_key):
@@ -1088,7 +1146,10 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     remote = _validate_push_remote(str(args.get("remote") or "origin"))
     set_upstream = bool(args.get("set_upstream", False))
     dry_run = bool(args.get("dry_run", False))
-    timeout_sec = max(5, min(int(args.get("timeout_sec", 45)), 120))
+    timeout_sec = max(5, min(int(args.get("timeout_sec", 120)), 600))
+    from ..jobs import DEFAULT_POLL_WAIT_SEC, MAX_INITIAL_WAIT_SEC
+
+    initial_wait_sec = max(0, min(int(args.get("initial_wait_sec", MAX_INITIAL_WAIT_SEC)), MAX_INITIAL_WAIT_SEC))
 
     raw_branch = args.get("branch")
     validated_explicit_branch: str | None = None
@@ -1261,8 +1322,82 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     refspec = f"refs/heads/{branch}:refs/heads/{branch}"
     cmd.extend(["--", remote, refspec])
 
-    push_res = ctx.runner.run(cmd, cwd=project_dir, timeout_sec=timeout_sec, req_id=ctx.req_id)
-    return {
+    if ctx.jobs is not None and not dry_run:
+        job_res = ctx.jobs.start(
+            name=f"git push {remote} {branch}",
+            cmd=cmd,
+            cwd=project_dir,
+            timeout_sec=max(10, timeout_sec),
+            use_xcode_env=True,
+            initial_wait_sec=initial_wait_sec,
+            tail_lines=80,
+        )
+        tail_logs = job_res.get("tail_logs")
+        raw_joined = (
+            "\n".join(str(x) for x in tail_logs)
+            if isinstance(tail_logs, list)
+            else str(job_res.get("tail") or job_res.get("error") or "")
+        )
+        if job_res.get("status") == "running" and job_res.get("job_id"):
+            return {
+                "ok": True,
+                "status": "running",
+                "async_promoted": True,
+                "job_id": job_res["job_id"],
+                "project_dir": project_dir,
+                "remote": remote,
+                "branch": branch,
+                "refspec": refspec,
+                "dry_run": dry_run,
+                "set_upstream": set_upstream,
+                "merged_pr_check": merged_pr_check,
+                "quality_gate": gate_status,
+                "tail": redact_secrets(truncate_output(raw_joined, limit=8_000)),
+                "message": (
+                    f"git_push is still running after {initial_wait_sec}s (likely executing pre-push hooks). "
+                    "Poll job_status until completion to avoid MCP client timeouts."
+                ),
+                "next_action": build_next_action(
+                    action="call_tool",
+                    tool="job_status",
+                    args={"job_id": job_res["job_id"], "wait_sec": DEFAULT_POLL_WAIT_SEC},
+                    recommended_tools=["job_status", "job_cancel"],
+                    ask_user=False,
+                    reason="Poll background git_push job until pre-push hooks and push complete.",
+                ),
+            }
+        raw_output = redact_secrets(truncate_output(raw_joined, limit=8_000))
+        ok = bool(job_res.get("ok"))
+        res_out: dict[str, Any] = {
+            "ok": ok,
+            "project_dir": project_dir,
+            "remote": remote,
+            "branch": branch,
+            "refspec": refspec,
+            "dry_run": dry_run,
+            "set_upstream": set_upstream,
+            "merged_pr_check": merged_pr_check,
+            "quality_gate": gate_status,
+            "exit_code": job_res.get("exit_code"),
+            "stdout": raw_output if ok else "",
+            "stderr": raw_output if not ok else "",
+        }
+        if job_res.get("job_id"):
+            res_out["job_id"] = job_res["job_id"]
+        return _attach_git_push_auth_hint(
+            res_out, project_dir=project_dir, remote=remote, combined_output=raw_output, ctx=ctx
+        )
+
+    push_res = ctx.runner.run(
+        cmd,
+        cwd=project_dir,
+        timeout_sec=timeout_sec,
+        use_xcode_env=True,
+        req_id=ctx.req_id,
+    )
+    out_stdout = redact_secrets(truncate_output(push_res.get("stdout") or "", limit=8_000))
+    out_stderr = redact_secrets(truncate_output(push_res.get("stderr") or "", limit=8_000))
+    res_out = {
         "ok": bool(push_res.get("ok")),
         "project_dir": project_dir,
         "remote": remote,
@@ -1273,9 +1408,16 @@ def _handle_git_push(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "merged_pr_check": merged_pr_check,
         "quality_gate": gate_status,
         "exit_code": push_res.get("exit_code"),
-        "stdout": redact_secrets(truncate_output(push_res.get("stdout") or "", limit=8_000)),
-        "stderr": redact_secrets(truncate_output(push_res.get("stderr") or "", limit=8_000)),
+        "stdout": out_stdout,
+        "stderr": out_stderr,
     }
+    return _attach_git_push_auth_hint(
+        res_out,
+        project_dir=project_dir,
+        remote=remote,
+        combined_output=f"{out_stdout}\n{out_stderr}",
+        ctx=ctx,
+    )
 
 
 def _git_current_branch(project_dir: str, ctx: ToolContext, *, allow_non_git: bool = False) -> str:
@@ -2143,7 +2285,12 @@ def register(registry: Registry) -> None:
                     "description": "Explicitly allow pushing to a branch whose GitHub PR is already MERGED.",
                 },
                 "skip_quality_gate": {"type": "boolean", "default": False, "description": "Explicitly bypass Stateful Quality Gate check."},
-                "timeout_sec": {"type": "integer", "default": 45, "description": "Timeout in seconds (5-120)."},
+                "timeout_sec": {"type": "integer", "default": 120, "description": "Max push runtime in seconds (5-600) including pre-push hooks."},
+                "initial_wait_sec": {
+                    "type": "integer",
+                    "default": 12,
+                    "description": "Seconds to wait synchronously before auto-promoting long pre-push hooks to an async job_id (0-12).",
+                },
             },
             "required": ["project_dir"],
         },

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -166,10 +167,54 @@ _GRADLE_BLOCKED_FLAGS = frozenset({
     "-c", "--settings-file", "-p", "--project-dir",
     "-g", "--gradle-user-home", "--include-build",
 })
+_GRADLE_MODULE_TASK_RE = re.compile(r"^(?:(?::[A-Za-z0-9_-]+)*:)?(?P<task>[A-Za-z0-9_-]+)$")
+_GRADLE_SAFE_TASK_PREFIX_RE = re.compile(
+    r"^(?:test|check|build|compile|clean|spotless|ktlint|detekt)[A-Za-z0-9]*$"
+)
+_GRADLE_DENY_TASK_KEYWORDS = (
+    "publish",
+    "deploy",
+    "upload",
+    "release",
+    "push",
+    "install",
+    "exec",
+    "sign",
+)
 _DOTNET_BLOCKED_PROP_TOKENS = (
     "customafter", "custombefore", "prebuildevent", "postbuildevent",
     "msbuildprojectextensionspath", "import", "exec",
 )
+
+
+def is_allowed_gradle_task(arg: str, allowed_subs: set[str] | list[str] | None) -> bool:
+    """Allow safe root or module-scoped Gradle verification tasks while blocking flags and deploy/publish tasks."""
+    if not arg or arg.startswith("-"):
+        return False
+    allowed_set = set(allowed_subs or [])
+    if arg in allowed_set:
+        return True
+    match = _GRADLE_MODULE_TASK_RE.match(arg)
+    if not match:
+        return False
+    leaf_task = match.group("task")
+    if allowed_set and leaf_task in allowed_set:
+        return True
+    low_leaf = leaf_task.lower()
+    if any(kw in low_leaf for kw in _GRADLE_DENY_TASK_KEYWORDS):
+        return False
+    return bool(_GRADLE_SAFE_TASK_PREFIX_RE.match(leaf_task))
+
+
+def is_allowed_stack_subcommand(binary: str, first_arg: str, allowed_subs: list[str] | None) -> bool:
+    """Validate the primary subcommand/task for allowlisted binaries and local wrappers."""
+    if allowed_subs is None:
+        return True
+    if first_arg in allowed_subs:
+        return True
+    if binary.removeprefix("./") in {"gradle", "gradlew"}:
+        return is_allowed_gradle_task(first_arg, allowed_subs)
+    return False
 
 
 def validate_stack_command_args(binary: str, cmd_args: list[str], allowed_subs: list[str] | None) -> None:
@@ -192,8 +237,7 @@ def validate_stack_command_args(binary: str, cmd_args: list[str], allowed_subs: 
             if flag_name in _GRADLE_BLOCKED_FLAGS:
                 raise PermissionError(f"Blocked Gradle flag '{arg}' (arbitrary script/project override).")
             if not arg.startswith("-"):
-                leaf_task = arg.rsplit(":", 1)[-1]
-                if allowed_set and arg not in allowed_set and leaf_task not in allowed_set:
+                if not is_allowed_gradle_task(arg, allowed_set):
                     raise PermissionError(f"Unallowlisted Gradle task '{arg}'.")
     elif base == "dotnet":
         for arg in cmd_args:
