@@ -53,6 +53,33 @@ def _safe_file_size(raw_path: Any, project_dir: Any = None) -> int:
     return 0
 
 
+def _count_rule_in_collection(container: Any, rule_id: str) -> int:
+    count = 0
+    if isinstance(container, list):
+        for item in container:
+            if isinstance(item, dict) and item.get("rule_id") == rule_id:
+                count += 1
+    elif isinstance(container, dict):
+        for items in container.values():
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("rule_id") == rule_id:
+                        count += 1
+    return count
+
+
+def _count_duplicate_findings(payload: dict[str, Any]) -> tuple[int, int]:
+    """Return (duplicate_warnings, duplicate_blocks) from compliance/editor payloads."""
+    rule_id = "code-reuse-duplicate"
+    warns = _count_rule_in_collection(payload.get("warnings"), rule_id) + _count_rule_in_collection(
+        payload.get("warnings_by_file"), rule_id
+    )
+    blocks = _count_rule_in_collection(payload.get("errors"), rule_id) + _count_rule_in_collection(
+        payload.get("errors_by_file"), rule_id
+    )
+    return warns, blocks
+
+
 def measure_tool_call_savings(
     tool_name: str,
     arguments: dict[str, Any] | None,
@@ -122,6 +149,13 @@ def measure_tool_call_savings(
     }
     if avoided_rework_event:
         result["avoided_rework_event"] = avoided_rework_event
+    dup_warns, dup_blocks = _count_duplicate_findings(payload)
+    if dup_warns > 0:
+        result["duplicate_warnings"] = dup_warns
+    if dup_blocks > 0:
+        result["duplicate_blocks"] = dup_blocks
+    if tool_name == "find_reusable" and payload.get("ok") is True:
+        result["reusable_lookup"] = True
     return result
 
 
@@ -437,6 +471,46 @@ def compare_ab_runs(
     }
 
 
+def _iter_audit_tool_calls(
+    audit_log_path: Path,
+    *,
+    cutoff: float,
+    proj_filter: str,
+    max_audit_bytes: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read recent tool_call records from audit.jsonl matching window and project filter."""
+    if not audit_log_path.is_file():
+        return []
+    out: list[tuple[str, dict[str, Any]]] = []
+    try:
+        fsize = audit_log_path.stat().st_size
+        with audit_log_path.open("rb") as fh:
+            if fsize > max_audit_bytes:
+                fh.seek(fsize - max_audit_bytes)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("event") != "tool_call":
+                continue
+            ts = _parse_iso_timestamp(rec.get("ts") or rec.get("timestamp"))
+            if ts > 0 and ts < cutoff:
+                continue
+            repo = str(rec.get("project_dir") or "(global)")
+            if proj_filter and repo != proj_filter:
+                continue
+            out.append((repo, rec))
+    except OSError:
+        return []
+    return out
+
+
 def compute_token_savings_report(
     audit_log_path: Path,
     *,
@@ -457,70 +531,57 @@ def compute_token_savings_report(
     direct_saved_tokens = 0
     schema_saved_tokens = 0
     avoided_rework_counts: dict[str, int] = {}
+    dup_warnings_total = 0
+    dup_blocks_total = 0
+    reusable_lookups_total = 0
+    dup_by_repo: dict[str, dict[str, int]] = {}
     by_category: dict[str, dict[str, int]] = {}
     by_repo: dict[str, dict[str, int]] = {}
 
-    if audit_log_path.is_file():
-        try:
-            fsize = audit_log_path.stat().st_size
-            with audit_log_path.open("rb") as fh:
-                if fsize > max_audit_bytes:
-                    fh.seek(fsize - max_audit_bytes)
-                    fh.readline()
-                raw = fh.read().decode("utf-8", errors="replace")
-            for line in raw.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict) or rec.get("event") != "tool_call":
-                    continue
-                ts = _parse_iso_timestamp(rec.get("ts") or rec.get("timestamp"))
-                if ts > 0 and ts < cutoff:
-                    continue
-                repo = str(rec.get("project_dir") or "(global)")
-                if proj_filter and repo != proj_filter:
-                    continue
-                total_calls += 1
-                if "response_bytes" not in rec:
-                    continue
-                metered_calls += 1
-                rb = max(0, int(rec.get("response_bytes") or 0))
-                bb = max(rb, int(rec.get("baseline_bytes") or rb))
-                dst = max(0, int(rec.get("direct_saved_tokens") or 0))
-                sst = max(0, int(rec.get("schema_saved_tokens") or 0))
-                cat = str(rec.get("saving_category") or "other")
+    for repo, rec in _iter_audit_tool_calls(
+        audit_log_path, cutoff=cutoff, proj_filter=proj_filter, max_audit_bytes=max_audit_bytes
+    ):
+        total_calls += 1
+        if "response_bytes" not in rec:
+            continue
+        metered_calls += 1
+        rb = max(0, int(rec.get("response_bytes") or 0))
+        bb = max(rb, int(rec.get("baseline_bytes") or rb))
+        dst = max(0, int(rec.get("direct_saved_tokens") or 0))
+        sst = max(0, int(rec.get("schema_saved_tokens") or 0))
+        cat = str(rec.get("saving_category") or "other")
 
-                actual_bytes_sum += rb
-                baseline_bytes_sum += bb
-                direct_saved_tokens += dst
-                schema_saved_tokens += sst
+        actual_bytes_sum += rb
+        baseline_bytes_sum += bb
+        direct_saved_tokens += dst
+        schema_saved_tokens += sst
 
-                c_bucket = by_category.setdefault(
-                    cat,
-                    {"calls": 0, "actual_tokens": 0, "baseline_tokens": 0, "saved_tokens": 0},
-                )
-                c_bucket["calls"] += 1
-                c_bucket["actual_tokens"] += estimate_tokens(rb)
-                c_bucket["baseline_tokens"] += estimate_tokens(bb)
-                c_bucket["saved_tokens"] += dst
+        c_bucket = by_category.setdefault(cat, {"calls": 0, "actual_tokens": 0, "baseline_tokens": 0, "saved_tokens": 0})
+        c_bucket["calls"] += 1
+        c_bucket["actual_tokens"] += estimate_tokens(rb)
+        c_bucket["baseline_tokens"] += estimate_tokens(bb)
+        c_bucket["saved_tokens"] += dst
 
-                r_bucket = by_repo.setdefault(
-                    repo,
-                    {"calls": 0, "direct_saved_tokens": 0, "schema_saved_tokens": 0},
-                )
-                r_bucket["calls"] += 1
-                r_bucket["direct_saved_tokens"] += dst
-                r_bucket["schema_saved_tokens"] += sst
+        r_bucket = by_repo.setdefault(repo, {"calls": 0, "direct_saved_tokens": 0, "schema_saved_tokens": 0})
+        r_bucket["calls"] += 1
+        r_bucket["direct_saved_tokens"] += dst
+        r_bucket["schema_saved_tokens"] += sst
 
-                rework_evt = rec.get("avoided_rework_event")
-                if isinstance(rework_evt, str) and rework_evt:
-                    avoided_rework_counts[rework_evt] = avoided_rework_counts.get(rework_evt, 0) + 1
-        except OSError:
-            pass
+        rework_evt = rec.get("avoided_rework_event")
+        if isinstance(rework_evt, str) and rework_evt:
+            avoided_rework_counts[rework_evt] = avoided_rework_counts.get(rework_evt, 0) + 1
+
+        dw = max(0, int(rec.get("duplicate_warnings") or 0))
+        db = max(0, int(rec.get("duplicate_blocks") or 0))
+        rl = 1 if rec.get("reusable_lookup") is True else 0
+        if dw or db or rl:
+            dup_warnings_total += dw
+            dup_blocks_total += db
+            reusable_lookups_total += rl
+            d_bucket = dup_by_repo.setdefault(repo, {"duplicate_warnings": 0, "duplicate_blocks": 0, "reusable_lookups": 0})
+            d_bucket["duplicate_warnings"] += dw
+            d_bucket["duplicate_blocks"] += db
+            d_bucket["reusable_lookups"] += rl
 
     actual_tokens = estimate_tokens(actual_bytes_sum)
     baseline_tokens = estimate_tokens(baseline_bytes_sum)
@@ -552,6 +613,25 @@ def compute_token_savings_report(
             "by_event": avoided_rework_counts,
             "tokens_per_event_assumption": ESTIMATED_TOKENS_PER_AVOIDED_REWORK,
             "estimated_saved_tokens": total_rework_events * ESTIMATED_TOKENS_PER_AVOIDED_REWORK,
+        },
+        "duplicate_code_prevention": {
+            "duplicate_warnings": dup_warnings_total,
+            "duplicate_blocks": dup_blocks_total,
+            "total_duplicates_caught": dup_warnings_total + dup_blocks_total,
+            "reusable_lookups": reusable_lookups_total,
+            "by_repo": [
+                {
+                    "project_dir": k,
+                    "name": Path(k).name if k != "(global)" else "(global)",
+                    "total_duplicates_caught": v["duplicate_warnings"] + v["duplicate_blocks"],
+                    **v,
+                }
+                for k, v in sorted(
+                    dup_by_repo.items(),
+                    key=lambda kv: kv[1]["duplicate_warnings"] + kv[1]["duplicate_blocks"],
+                    reverse=True,
+                )
+            ],
         },
     }
 
@@ -594,11 +674,17 @@ def render_token_report_markdown(report: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    dup = report.get("duplicate_code_prevention") or {}
     lines.extend(
         [
             "### 2. Estimated Avoided Rework (Strictly Separate)",
             f"- **Prevented Rework Events:** {rw.get('events_count', 0)} "
             f"(~{rw.get('estimated_saved_tokens', 0):,} est. tokens @ {rw.get('tokens_per_event_assumption', 2500):,}/event)",
+            "",
+            "### 3. Duplicate Code Prevention",
+            f"- **Duplicates Caught:** {dup.get('total_duplicates_caught', 0)} "
+            f"({dup.get('duplicate_warnings', 0)} warnings, {dup.get('duplicate_blocks', 0)} blocks/rollbacks)",
+            f"- **Proactive Reuse Lookups (`find_reusable`):** {dup.get('reusable_lookups', 0)}",
         ]
     )
 

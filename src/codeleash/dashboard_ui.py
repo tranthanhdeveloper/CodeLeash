@@ -935,6 +935,7 @@ function render() {
   const tok = state.token_savings || {};
   const dm = tok.direct_measured || {};
   const rw = tok.estimated_avoided_rework || {};
+  const dup = tok.duplicate_code_prevention || {};
   const totalSavedTok = Number(dm.total_direct_plus_schema_saved_tokens || 0);
   const tokBadgeEl = document.getElementById('tokenSavingsBadge');
   if (tokBadgeEl) tokBadgeEl.textContent = `${totalSavedTok.toLocaleString()} tok saved (${Number(dm.direct_savings_pct || 0).toFixed(1)}%)`;
@@ -944,6 +945,7 @@ function render() {
       <div class="std-box"><div class="std-label">Direct Payload Saved</div><div class="std-val mono">${Number(dm.direct_saved_tokens || 0).toLocaleString()} tok</div><div class="std-sub">${Number(dm.direct_savings_pct || 0).toFixed(1)}% vs full-file/raw baseline (${dm.metered_tool_calls} calls)</div></div>
       <div class="std-box"><div class="std-label">Schema Profile Saved</div><div class="std-val mono">${Number(dm.schema_saved_tokens || 0).toLocaleString()} tok</div><div class="std-sub">Lean <code>--profile auto</code> toolset envelope</div></div>
       <div class="std-box"><div class="std-label">Avoided Rework (Est.)</div><div class="std-val mono">${Number(rw.events_count || 0)} events</div><div class="std-sub">~${Number(rw.estimated_saved_tokens || 0).toLocaleString()} est. tokens (separate)</div></div>
+      <div class="std-box"><div class="std-label">Duplicates Caught</div><div class="std-val mono">${Number(dup.total_duplicates_caught || 0)}</div><div class="std-sub">${Number(dup.duplicate_warnings || 0)} warns · ${Number(dup.duplicate_blocks || 0)} blocks · ${Number(dup.reusable_lookups || 0)} find_reusable</div></div>
     </div>` + (catEntries.length ? `<table><thead><tr><th>Category</th><th>Calls</th><th>Baseline Tok</th><th>Actual Tok</th><th>Saved Tok</th></tr></thead><tbody>` +
       catEntries.map(([cat, v]) => `<tr><td class="mono">${esc(cat)}</td><td class="mono">${v.calls || 0}</td><td class="mono">${Number(v.baseline_tokens || 0).toLocaleString()}</td><td class="mono">${Number(v.actual_tokens || 0).toLocaleString()}</td><td class="mono"><strong>${Number(v.saved_tokens || 0).toLocaleString()}</strong></td></tr>`).join('') + `</tbody></table>` : '')
     : '<div class="empty-state">No metered tool calls recorded in audit.jsonl yet.</div>');
