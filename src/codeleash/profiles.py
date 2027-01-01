@@ -147,6 +147,7 @@ TOOL_TOOLSETS: dict[str, str] = {
     "node_test": "node",
     "node_lint_typecheck": "node",
     "node_install": "node",
+    "web_screenshot": "node",
     # xcode
     "xcode_list_simulators": "xcode",
     "xcode_list_schemes": "xcode",
@@ -280,6 +281,7 @@ PHASES: dict[str, dict[str, Any]] = {
             "conversation_get",
             "task_list",
             "acceptance_verify",
+            "web_screenshot",
         ),
     },
 }

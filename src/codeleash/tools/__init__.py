@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..registry import Registry
 from ..repo_context import wrap_registry_with_repo_context
-from . import code_intel, compliance, docker, editor, feedback, git_ops, github, jobs, lessons, node, processes, reload, repo_context, workflow, workspace, worktree, xcode
+from . import code_intel, compliance, docker, editor, feedback, git_ops, github, jobs, lessons, node, processes, reload, repo_context, web_screenshot, workflow, workspace, worktree, xcode
 
 
 def register_all_tools(registry: Registry) -> None:
@@ -24,5 +24,6 @@ def register_all_tools(registry: Registry) -> None:
     xcode.register(registry)
     docker.register(registry)
     node.register(registry)
+    web_screenshot.register(registry)
     processes.register(registry)
     wrap_registry_with_repo_context(registry)
