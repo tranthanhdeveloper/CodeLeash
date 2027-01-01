@@ -7,32 +7,25 @@ import threading
 from typing import Any
 
 from ..config import canonical_repo_dir
-from ..gc import run_state_gc
 from ..handoff import build_execution_brief, write_handoff_file
-from ..indexer import CodeIndexer
 from ..lessons import LessonStore
-from ..policy import get_scoped_rules_for_file, load_policy
+from ..policy import evaluate_product_ops_policy, get_scoped_rules_for_file, load_policy
 from ..profiles import infer_phase_for_workflow_step
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from ..telemetry import record_plan_validated
-from ..workflow import (
-    AC_STATUSES,
-    CONVERSATION_STATUSES,
-    CRITIQUE_DECISIONS,
-    CRITIQUE_FINDING_STATUSES,
-    CRITIQUE_SEVERITIES,
-    DONE_WHEN_CHECKS,
-    GATE_LEVELS,
-    SPEC_STATUSES,
-    TASK_PRIORITIES,
-    TASK_STATUSES,
-    WORKFLOW_MODES,
-    WORKFLOW_TEMPLATES,
-    WorkflowStore,
-    build_next_action,
-    compute_ready_ids,
-    validate_dag_dependencies,
+from ..workflow import WorkflowStore
+from ._workflow_plan import (
+    _detect_technical_approval_triggers,
+    _handle_conversation_close,
+    _handle_plan_validate,
+)
+from ._workflow_schemas import (
+    register_conversation_tools,
+    register_core_workflow_tools,
+    register_governance_tools,
+    register_handoff_tools,
+    register_task_and_plan_tools,
 )
 
 
@@ -46,9 +39,32 @@ def _sync_workflow_phase(ctx: ToolContext, target_phase: str | None) -> dict[str
     return ctx.on_phase_event(target_phase)
 
 
+def _list_changed_files(project_dir: str, ctx: ToolContext) -> list[str]:
+    res = ctx.runner.run(["git", "status", "--porcelain=v1"], cwd=project_dir, timeout_sec=8)
+    if not res.get("ok"):
+        return []
+    out: list[str] = []
+    for line in (res.get("stdout") or "").splitlines():
+        if len(line) > 3:
+            out.append(line[3:].strip().strip('"'))
+    return out
+
+
+def _evaluate_repo_product_ops(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
+    pol = load_policy(project_dir)
+    branch = _detect_git_branch(project_dir, ctx)
+    changed = _list_changed_files(project_dir, ctx)
+    return evaluate_product_ops_policy(pol, branch=branch, changed_files=changed)
+
+
 def _current_gate_status(project_dir: str, ctx: ToolContext) -> dict[str, Any]:
     fp = compute_workspace_fingerprint(project_dir, ctx.runner)
-    return QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(project_dir, fp["fingerprint"])
+    pog = _evaluate_repo_product_ops(project_dir, ctx)
+    return QualityGateStore(state_dir=ctx.config.audit_log_path.parent).check(
+        project_dir,
+        fp["fingerprint"],
+        require_visual_verification=bool(pog.get("require_visual_verification")),
+    )
 
 
 def _extract_meta_conversation_id(ctx: ToolContext) -> str:
@@ -361,514 +377,6 @@ def _handle_task_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     )
 
 
-def _handle_conversation_close(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    cid = _resolve_conversation_id(args.get("conversation_id"), ctx)
-    if not cid:
-        raise ValueError("Missing required parameter: conversation_id (and no _meta.conversationId present).")
-    target_status = str(args.get("status") or "completed").strip().lower()
-    if target_status not in {"completed", "archived"}:
-        raise ValueError("status must be 'completed' or 'archived'.")
-    summary = args.get("summary")
-    stop_processes = bool(args.get("stop_processes", True))
-    remove_worktree = bool(args.get("remove_worktree", False))
-    delete_branch = bool(args.get("delete_branch", False))
-    force_worktree = bool(args.get("force_worktree", False))
-    run_gc = bool(args.get("run_gc", True))
-    dry_run = bool(args.get("dry_run", False))
-
-    store = _store(ctx)
-    existing = store.get_conversation(conversation_id=cid)
-    if not existing.get("ok") or not existing.get("conversation"):
-        raise ValueError(f"Conversation '{cid}' not found.")
-
-    conv = existing["conversation"]
-    conv_project_dir = str(conv["project_dir"])
-    meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
-    linked_worktree = str(meta.get("worktree_path") or "").strip()
-    if not linked_worktree and f"{os.sep}.worktrees{os.sep}" in conv_project_dir:
-        linked_worktree = conv_project_dir
-    if linked_worktree and not os.path.exists(linked_worktree):
-        linked_worktree = ""
-
-    services_mgr = getattr(ctx, "services", None)
-    jobs_mgr = getattr(ctx, "jobs", None)
-    active_services = (
-        services_mgr.find_matching(
-            cwd_prefix=linked_worktree or None,
-            conversation_id=cid,
-            running_only=True,
-        )
-        if services_mgr is not None and hasattr(services_mgr, "find_matching")
-        else []
-    )
-    active_jobs = (
-        jobs_mgr.find_matching(
-            cwd_prefix=linked_worktree or None,
-            conversation_id=cid,
-            running_only=True,
-        )
-        if jobs_mgr is not None and hasattr(jobs_mgr, "find_matching")
-        else []
-    )
-
-    from .worktree import _handle_git_worktree_remove
-
-    worktree_result: dict[str, Any] | None = None
-    if dry_run:
-        if remove_worktree and linked_worktree:
-            worktree_result = _handle_git_worktree_remove(
-                {
-                    "project_dir": linked_worktree,
-                    "target": linked_worktree,
-                    "delete_branch": delete_branch,
-                    "force": force_worktree,
-                    "stop_processes": stop_processes,
-                    "dry_run": True,
-                },
-                ctx,
-            )
-        gc_preview = (
-            run_state_gc(
-                ctx.config.audit_log_path.parent,
-                active_job_ids=jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else (),
-                dry_run=True,
-            )
-            if run_gc
-            else None
-        )
-        active_workflows = store.close_for_conversation(
-            conversation_id=cid,
-            target_status=target_status,
-            dry_run=True,
-        )
-        return {
-            "ok": True,
-            "dry_run": True,
-            "conversation_id": cid,
-            "target_status": target_status,
-            "linked_worktree": linked_worktree or None,
-            "active_services": active_services,
-            "active_jobs": active_jobs,
-            "active_workflows": active_workflows,
-            "worktree_preview": worktree_result,
-            "gc_preview": gc_preview,
-        }
-
-    stopped_services: list[dict[str, Any]] = []
-    cancelled_jobs: list[dict[str, Any]] = []
-    if stop_processes:
-        if services_mgr is not None and hasattr(services_mgr, "stop_matching"):
-            stopped_services = services_mgr.stop_matching(cwd_prefix=linked_worktree or None, conversation_id=cid)
-        if jobs_mgr is not None and hasattr(jobs_mgr, "cancel_matching"):
-            cancelled_jobs = jobs_mgr.cancel_matching(cwd_prefix=linked_worktree or None, conversation_id=cid)
-
-    if remove_worktree and linked_worktree:
-        worktree_result = _handle_git_worktree_remove(
-            {
-                "project_dir": linked_worktree,
-                "target": linked_worktree,
-                "delete_branch": delete_branch,
-                "force": force_worktree,
-                "stop_processes": stop_processes,
-                "dry_run": False,
-            },
-            ctx,
-        )
-        if not worktree_result.get("ok"):
-            return {
-                "ok": False,
-                "blocked": bool(worktree_result.get("blocked", True)),
-                "conversation_id": cid,
-                "linked_worktree": linked_worktree,
-                "stopped_services": stopped_services,
-                "cancelled_jobs": cancelled_jobs,
-                "worktree_result": worktree_result,
-                "error": (
-                    f"Conversation '{cid}' was NOT closed because removing worktree '{linked_worktree}' was blocked: "
-                    f"{worktree_result.get('error', 'unknown error')}"
-                ),
-            }
-
-    updated = store.upsert_conversation(
-        project_dir=conv_project_dir,
-        conversation_id=cid,
-        summary=summary if summary is not None else None,
-        status=target_status,
-        metadata={"closed_cleanly": True, "worktree_removed": bool(worktree_result and worktree_result.get("ok"))}
-        if linked_worktree
-        else {"closed_cleanly": True},
-    )
-
-    closed_workflows = store.close_for_conversation(
-        conversation_id=cid,
-        target_status=target_status,
-        dry_run=False,
-    )
-
-    if target_status == "archived":
-        _forget_session_conversation(ctx, conv_project_dir)
-
-    gc_result = (
-        run_state_gc(
-            ctx.config.audit_log_path.parent,
-            active_job_ids=jobs_mgr.active_job_ids() if jobs_mgr is not None and hasattr(jobs_mgr, "active_job_ids") else (),
-            dry_run=False,
-        )
-        if run_gc
-        else None
-    )
-
-    return {
-        "ok": True,
-        "conversation": updated.get("conversation"),
-        "closed_workflows": closed_workflows,
-        "stopped_services": stopped_services,
-        "cancelled_jobs": cancelled_jobs,
-        "worktree_result": worktree_result,
-        "gc_result": gc_result,
-    }
-
-
-def _handle_plan_validate(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
-    raw_tasks = args.get("tasks")
-    if not isinstance(raw_tasks, list) or not raw_tasks:
-        raise ValueError("Missing required parameter: tasks (non-empty list of planned tasks).")
-    check_impact = bool(args.get("check_impact", True))
-
-    normalized: list[dict[str, Any]] = []
-    all_target_files: list[str] = []
-    seen_targets: set[str] = set()
-    has_verification_gate = False
-
-    for idx, raw in enumerate(raw_tasks[:30]):
-        if not isinstance(raw, dict):
-            raise ValueError(f"Task #{idx} must be an object.")
-        tid = str(raw.get("id") or f"task_{idx + 1}").strip()
-        raw_deps = raw.get("depends_on") if isinstance(raw.get("depends_on"), list) else []
-        raw_done_when = raw.get("done_when") if isinstance(raw.get("done_when"), list) else []
-        raw_targets = raw.get("target_files") if isinstance(raw.get("target_files"), list) else []
-        deps = [str(d).strip() for d in raw_deps if str(d).strip()]
-        gate_level = str(raw.get("gate_level") or "soft").strip().lower()
-        done_when = [str(c).strip().lower() for c in raw_done_when if str(c).strip()]
-        targets = [str(f).strip() for f in raw_targets if str(f).strip()]
-        if gate_level == "hard_gate" or done_when:
-            has_verification_gate = True
-        normalized.append(
-            {
-                "id": tid,
-                "title": str(raw.get("title") or tid),
-                "depends_on": deps,
-                "gate_level": gate_level,
-                "done_when": done_when,
-                "target_files": targets,
-                "status": "pending",
-            }
-        )
-        for tf in targets:
-            norm_tf = tf.replace("\\", "/")
-            while norm_tf.startswith("./"):
-                norm_tf = norm_tf[2:]
-            if norm_tf and norm_tf not in seen_targets:
-                seen_targets.add(norm_tf)
-                all_target_files.append(norm_tf)
-
-    dag_check = validate_dag_dependencies(normalized, id_key="id")
-    ready_task_ids = compute_ready_ids(normalized, id_key="id") if dag_check["ok"] else []
-
-    issues: list[dict[str, Any]] = []
-    for dup in dag_check["duplicate_ids"]:
-        issues.append({"severity": "error", "kind": "duplicate_id", "message": f"Duplicate task id: '{dup}'."})
-    for unk in dag_check["unknown_deps"]:
-        issues.append(
-            {
-                "severity": "error",
-                "kind": unk["reason"],
-                "message": f"Task '{unk['id']}' depends on invalid id '{unk['depends_on']}'.",
-            }
-        )
-    for cyc in dag_check["cycles"]:
-        issues.append(
-            {
-                "severity": "error",
-                "kind": "dependency_cycle",
-                "message": f"Circular dependency detected: {' -> '.join(cyc)}.",
-            }
-        )
-
-    for task in normalized:
-        if task["gate_level"] not in GATE_LEVELS:
-            issues.append(
-                {
-                    "severity": "error",
-                    "kind": "invalid_gate_level",
-                    "message": f"Task '{task['id']}' has invalid gate_level '{task['gate_level']}'.",
-                }
-            )
-        for chk in task["done_when"]:
-            if chk not in DONE_WHEN_CHECKS:
-                issues.append(
-                    {
-                        "severity": "error",
-                        "kind": "invalid_done_when",
-                        "message": f"Task '{task['id']}' has unknown done_when check '{chk}'.",
-                    }
-                )
-
-    existing_rel_files: list[str] = []
-    resolved_target_set: set[str] = set()
-    scoped_policy_rules: dict[str, list[str]] = {}
-    relevant_lessons: list[dict[str, Any]] = []
-    seen_lesson_ids: set[str] = set()
-    lesson_store = LessonStore(state_dir=ctx.config.audit_log_path.parent)
-
-    for rel in all_target_files:
-        try:
-            abs_path = ctx.guard.resolve_new_file(rel, base_dir=project_dir)
-            rel_norm = os.path.relpath(abs_path, project_dir).replace(os.sep, "/")
-            resolved_target_set.add(rel_norm)
-        except Exception as exc:
-            issues.append({"severity": "error", "kind": "invalid_path", "file": rel, "message": str(exc)})
-            continue
-
-        if os.path.isfile(abs_path):
-            existing_rel_files.append(rel_norm)
-            pol = load_policy(project_dir, rel_path=rel_norm)
-            rules = get_scoped_rules_for_file(rel_norm, pol)
-            if rules:
-                scoped_policy_rules[rel_norm] = rules
-            for lesson in lesson_store.match_for_file(project_dir, rel_norm, limit=2):
-                lid = str(lesson.get("lesson_id") or "")
-                if lid and lid not in seen_lesson_ids:
-                    seen_lesson_ids.add(lid)
-                    relevant_lessons.append(lesson)
-        else:
-            parent_dir = os.path.dirname(abs_path)
-            if os.path.isdir(parent_dir):
-                issues.append(
-                    {
-                        "severity": "info",
-                        "kind": "new_file",
-                        "file": rel_norm,
-                        "message": f"File '{rel_norm}' does not exist yet (will be created).",
-                    }
-                )
-            else:
-                issues.append(
-                    {
-                        "severity": "warning",
-                        "kind": "missing_parent_dir",
-                        "file": rel_norm,
-                        "message": f"Neither '{rel_norm}' nor its parent directory exists — verify path spelling.",
-                    }
-                )
-
-    missing_impact_files: list[dict[str, Any]] = []
-    if check_impact and existing_rel_files:
-        indexer = CodeIndexer(state_dir=ctx.config.audit_log_path.parent / "indexes")
-        seen_impact: set[str] = set()
-        for rel_norm in existing_rel_files[:10]:
-            try:
-                impact = indexer.get_symbol_impact(project_dir, rel_norm, limit=15)
-                for imp in impact.get("imported_by") or []:
-                    imp_file = str(imp.get("file") or "").replace("\\", "/")
-                    if imp_file and imp_file not in resolved_target_set and imp_file not in seen_impact:
-                        seen_impact.add(imp_file)
-                        missing_impact_files.append(
-                            {
-                                "file": imp_file,
-                                "imports_target": rel_norm,
-                                "line": imp.get("line"),
-                            }
-                        )
-            except Exception:
-                continue
-
-    suggested_gates: list[str] = []
-    if all_target_files and not has_verification_gate:
-        suggested_gates.append(
-            "Add at least one hard_gate verification task with done_when=['compliance_pass', 'tests_pass'] "
-            "before final completion."
-        )
-
-    has_errors = any(i["severity"] == "error" for i in issues)
-    approval_triggers = (
-        []
-        if has_errors
-        else _detect_technical_approval_triggers(sorted(resolved_target_set), missing_impact_files)
-    )
-    requires_user_decision = bool(approval_triggers) or bool(args.get("require_user_approval", False))
-    if not has_errors:
-        record_plan_validated(
-            ctx.config.audit_log_path.parent,
-            ctx.config,
-            project_dir,
-            all_target_files,
-            git_branch=_detect_git_branch(project_dir, ctx),
-            explicit_cid=_extract_meta_conversation_id(ctx),
-        )
-    if has_errors:
-        next_action = build_next_action(
-            action="revise_plan",
-            ask_user=False,
-            reason="Fix error-level DAG or path issues before starting execution.",
-        )
-    elif requires_user_decision:
-        trigger_kinds = ", ".join(t["kind"] for t in approval_triggers) or "explicit_request"
-        next_action = build_next_action(
-            action="request_approval",
-            ask_user=True,
-            recommended_tools=["spec_upsert", "critique_record"],
-            reason=(
-                f"Technical solution approval required ({trigger_kinds}). "
-                "Present the proposed approach, trade-offs, and risks, and ask the user to approve before editing code."
-            ),
-        )
-    else:
-        next_action = build_next_action(
-            action="start_execution",
-            ask_user=False,
-            recommended_tools=["workflow_start", "task_upsert"],
-            reason=(
-                f"Plan is grounded and valid. Ready starting task(s): {', '.join(ready_task_ids)}."
-                if ready_task_ids
-                else "Plan validated."
-            ),
-        )
-
-    phase_change = (
-        _sync_workflow_phase(ctx, "execute")
-        if not has_errors and not requires_user_decision
-        else None
-    )
-    payload = {
-        "ok": not has_errors,
-        "project_dir": project_dir,
-        "valid_dag": dag_check["ok"],
-        "task_count": len(normalized),
-        "ready_task_ids": ready_task_ids,
-        "requires_user_decision": requires_user_decision and not has_errors,
-        "approval_triggers": approval_triggers,
-        "issues": issues,
-        "missing_impact_files": missing_impact_files[:20],
-        "scoped_policy_rules": scoped_policy_rules,
-        "relevant_lessons": relevant_lessons[:10],
-        "suggested_gates": suggested_gates,
-        "next_action": next_action,
-    }
-    if phase_change:
-        payload["phase_transition"] = phase_change
-    return payload
-
-
-_DEPENDENCY_BASENAMES = frozenset({
-    "package.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "pyproject.toml",
-    "uv.lock",
-    "poetry.lock",
-    "pipfile",
-    "pipfile.lock",
-    "cargo.toml",
-    "cargo.lock",
-    "package.swift",
-    "go.mod",
-    "go.sum",
-    "gemfile",
-    "gemfile.lock",
-    "podfile",
-    "podfile.lock",
-    "composer.json",
-    "composer.lock",
-})
-
-_SEC_DEPLOY_TOKENS = frozenset({
-    "auth",
-    "security",
-    "rbac",
-    "iam",
-    "oauth",
-    "jwt",
-    "deploy",
-    "k8s",
-    "terraform",
-    "helm",
-})
-
-
-def _detect_technical_approval_triggers(
-    target_files: list[str],
-    missing_impact_files: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Deterministically detect plan changes that require user approval of the technical solution."""
-    schema_files: list[str] = []
-    dep_files: list[str] = []
-    sec_deploy_files: list[str] = []
-
-    for raw in target_files:
-        norm = raw.replace("\\", "/").lower()
-        base = os.path.basename(norm)
-        parts = set(norm.split("/"))
-        stem = os.path.splitext(base)[0]
-        stem_tokens = {tok for tok in stem.replace("-", "_").replace(".", "_").split("_") if tok}
-        if (
-            "migrations" in parts
-            or "alembic" in parts
-            or norm.endswith(".sql")
-            or norm.endswith("schema.prisma")
-            or "prisma/schema" in norm
-        ):
-            schema_files.append(raw)
-        if base in _DEPENDENCY_BASENAMES or (
-            base.startswith("requirements") and base.endswith((".txt", ".in"))
-        ):
-            dep_files.append(raw)
-        if (
-            base == "dockerfile"
-            or base.startswith("dockerfile.")
-            or (base.startswith("docker-compose") and base.endswith((".yml", ".yaml")))
-            or base in {"compose.yml", "compose.yaml", ".gitlab-ci.yml", "wrangler.toml", "wrangler.json"}
-            or norm.endswith((".tf", ".tfvars"))
-            or ".github/workflows/" in norm
-            or bool(parts & _SEC_DEPLOY_TOKENS)
-            or bool(stem_tokens & _SEC_DEPLOY_TOKENS)
-        ):
-            sec_deploy_files.append(raw)
-
-    triggers: list[dict[str, Any]] = []
-    if schema_files:
-        triggers.append({
-            "kind": "schema_or_migration",
-            "reason": "Plan modifies database schema or migration files; obtain user approval before editing.",
-            "files": schema_files[:10],
-        })
-    if dep_files:
-        triggers.append({
-            "kind": "dependency_change",
-            "reason": "Plan modifies dependency or runtime manifest files; obtain user approval before editing.",
-            "files": dep_files[:10],
-        })
-    if sec_deploy_files:
-        triggers.append({
-            "kind": "auth_security_or_deploy",
-            "reason": "Plan touches auth, security, CI/CD, or deployment configuration; obtain user approval before editing.",
-            "files": sec_deploy_files[:10],
-        })
-    if len(target_files) >= 6 or len(missing_impact_files) >= 5:
-        impact_list = [str(item.get("file") or "") for item in missing_impact_files[:10] if item.get("file")]
-        triggers.append({
-            "kind": "high_blast_radius",
-            "reason": (
-                f"Plan spans {len(target_files)} target file(s) with {len(missing_impact_files)} "
-                "unlisted importing file(s); ask the user to confirm the technical approach."
-            ),
-            "files": impact_list or target_files[:10],
-        })
-    return triggers
-
-
 def _handle_task_list(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     raw_dir = args.get("project_dir")
     project_dir = ctx.guard.resolve_dir(str(raw_dir)) if raw_dir else None
@@ -1045,6 +553,21 @@ def _ensure_conversation_id(
 
 def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    pog = _evaluate_repo_product_ops(project_dir, ctx)
+    if pog.get("require_spec_product_fields") and str(args.get("status") or "").strip().lower() == "approved":
+        missing_fields = [
+            f for f in ("customer_value", "owner_outcome") if not str(args.get(f) or "").strip()
+        ]
+        if missing_fields:
+            return {
+                "ok": False,
+                "blocked": True,
+                "missing_product_fields": missing_fields,
+                "error": (
+                    "Repo `.mcp-policy.json` product_ops_governance requires "
+                    f"{', '.join(missing_fields)} before approving a spec."
+                ),
+            }
     default_title = str(args.get("problem_statement") or "").strip()[:120]
     conversation_id, auto_created = _ensure_conversation_id(
         args.get("conversation_id"),
@@ -1070,11 +593,16 @@ def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     if auto_created and isinstance(res, dict):
         res["auto_created_conversation"] = True
         res.setdefault("conversation_id", conversation_id)
+    if pog.get("enabled") and isinstance(res, dict):
+        res["product_ops_policy"] = pog
     return res
 
 
 def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+    pog = _evaluate_repo_product_ops(project_dir, ctx)
+    policy_enforced = bool(pog.get("require_product_ops_rubric"))
+    effective_require = bool(args.get("require_product_ops_rubric", False)) or policy_enforced
     default_title = str(args.get("summary") or "").strip()[:120]
     conversation_id, auto_created = _ensure_conversation_id(
         args.get("conversation_id"),
@@ -1095,11 +623,14 @@ def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         ux_edge_cases=args.get("ux_edge_cases") if isinstance(args.get("ux_edge_cases"), list) else None,
         findings=args.get("findings") if isinstance(args.get("findings"), list) else None,
         decision=args.get("decision"),
-        require_product_ops_rubric=bool(args.get("require_product_ops_rubric", False)),
+        require_product_ops_rubric=effective_require,
     )
     if auto_created and isinstance(res, dict):
         res["auto_created_conversation"] = True
         res.setdefault("conversation_id", conversation_id)
+    if isinstance(res, dict) and pog.get("enabled"):
+        res["policy_enforced_rubric"] = policy_enforced
+        res["product_ops_policy"] = pog
     return res
 
 
@@ -1130,511 +661,26 @@ def _handle_acceptance_verify(args: dict[str, Any], ctx: ToolContext) -> dict[st
 
 
 def register(registry: Registry) -> None:
-    registry.register_tool(
-        name="workflow_start",
-        description=(
-            "Start a persistent multi-step agentic coding workflow (implement, bugfix, review, or custom) "
-            "in 'linear' or flexible 'dag' mode with built-in circuit breaker, Adaptive Replan, Deterministic Stop-Gates, "
-            "and next_action directives. Do not use for single one-line read queries."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Optional conversation ID to link this workflow to."},
-                "goal": {"type": "string", "description": "Concise task goal."},
-                "template": {
-                    "type": "string",
-                    "enum": sorted(WORKFLOW_TEMPLATES.keys()),
-                    "default": "implement",
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": list(WORKFLOW_MODES),
-                    "default": "linear",
-                    "description": "'linear' follows steps sequentially; 'dag' lets the agent reorder or skip soft steps while enforcing depends_on and hard_gate Stop-Gates.",
-                },
-                "enforce_gates": {
-                    "type": "boolean",
-                    "description": "When true, steps with done_when require fresh Quality Gate verification before marking done (defaults to true in dag mode, false in linear mode).",
-                },
-                "max_retries": {
-                    "type": "integer",
-                    "default": 3,
-                    "description": "Circuit breaker retry limit per step (1-6) before pausing to ask the user.",
-                },
-                "steps": {
-                    "type": "array",
-                    "description": "Optional custom steps overriding template.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "title": {"type": "string"},
-                            "instruction": {"type": "string"},
-                            "recommended_tools": {"type": "array", "items": {"type": "string"}},
-                            "depends_on": {"type": "array", "items": {"type": "string"}},
-                            "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "default": "soft"},
-                            "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}},
-                            "target_files": {"type": "array", "items": {"type": "string"}},
-                            "ask_user": {"type": "boolean", "default": False},
-                        },
-                    },
-                },
-            },
-            "required": ["project_dir", "goal"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_workflow_start,
-    )
-    registry.register_tool(
-        name="workflow_advance",
-        description=(
-            "Mark a workflow step as 'done', 'failed', 'skipped', or 'reset' and receive the next_action directive. "
-            "In DAG mode, pass any ready step_id to reorder work, or skip soft steps with skip_reason; "
-            "hard_gate steps and done_when Stop-Gates are enforced deterministically unless user_override=true."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "workflow_id": {"type": "string"},
-                "outcome": {"type": "string", "enum": ["done", "failed", "skipped", "reset"], "default": "done"},
-                "step_id": {"type": "string", "description": "Target step id (required to reorder in DAG mode; guard in linear mode)."},
-                "note": {"type": "string", "description": "Brief summary of what was completed."},
-                "skip_reason": {"type": "string", "description": "Audit reason when outcome='skipped' on a soft step."},
-                "error": {"type": "string", "description": "Error summary when outcome='failed'."},
-                "user_override": {"type": "boolean", "default": False, "description": "Explicit user-approved bypass for hard_gate or Stop-Gate."},
-            },
-            "required": ["workflow_id"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_workflow_advance,
-    )
-    registry.register_tool(
-        name="workflow_status",
-        description="Inspect active or paused agentic workflows so an AI session can resume right where it left off.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "workflow_id": {"type": "string"},
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Optional filter by linked conversation ID."},
-                "include_completed": {"type": "boolean", "default": False},
-                "limit": {"type": "integer", "default": 10},
-            },
-        },
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_workflow_status,
-    )
-    registry.register_tool(
-        name="conversation_upsert",
-        description=(
-            "Create or update a persistent AI conversation record (title, summary, status, git_branch, metadata) "
-            "scoped to an approved project_dir. Prefer passing the host app's real conversation_id (e.g. Gemini ID or Claude Code session_id); "
-            "automatically inherits _meta.conversationId/sessionId, clientInfo.name, and current git branch when omitted."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Host app's real conversation/session ID (falls back to _meta or auto-generated)."},
-                "title": {"type": "string", "description": "Required when creating a new conversation."},
-                "summary": {"type": "string", "description": "Current context/handoff summary for resuming later."},
-                "status": {"type": "string", "enum": list(CONVERSATION_STATUSES), "default": "active"},
-                "git_branch": {"type": "string", "description": "Optional git branch (auto-detected from HEAD if omitted)."},
-                "metadata": {"type": "object", "description": "Optional key/value metadata (pr_number, tags, client)."},
-                "force_new": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Set to true to force creating a brand-new conversation instead of reusing the current session/branch conversation.",
-                },
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_conversation_upsert,
-    )
-    registry.register_tool(
-        name="conversation_list",
-        description="List or search persistent AI conversations (filterable by project_dir, git branch, status, or query) with task count breakdowns.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "branch": {"type": "string", "description": "Optional exact git_branch filter for resuming work on a branch."},
-                "status": {"type": "string", "enum": ["all", *CONVERSATION_STATUSES]},
-                "query": {"type": "string", "description": "Optional substring filter on title, summary, or conversation_id."},
-                "limit": {"type": "integer", "default": 20},
-            },
-        },
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_conversation_list,
-    )
-    registry.register_tool(
-        name="conversation_get",
-        description="Fetch a conversation record together with all its ordered tasks and linked agentic workflows (supports cross_client=true with project_dir to attach to the Planner's active plan).",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "conversation_id": {"type": "string"},
-                "project_dir": {"type": "string", "description": "Optional approved project directory for cross-client active plan lookup."},
-                "cross_client": {"type": "boolean", "default": False, "description": "When true with project_dir, attach to the active plan on the current repo/branch regardless of client/PID."},
-            },
-        },
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_conversation_get,
-    )
-    registry.register_tool(
-        name="conversation_close",
-        description=(
-            "Cleanly close or archive a conversation with deterministic resource teardown: stops bound dev services "
-            "and background jobs, optionally removes its linked Git worktree (fail-closed if dirty/locked), cleans its "
-            "SQLite index, and runs state GC on expired checkpoints/job logs. Supports dry_run=true to preview."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "conversation_id": {"type": "string", "description": "Conversation ID (falls back to _meta.conversationId when omitted)."},
-                "status": {"type": "string", "enum": ["completed", "archived"], "default": "completed"},
-                "summary": {"type": "string", "description": "Optional final handoff summary."},
-                "stop_processes": {"type": "boolean", "default": True, "description": "Stop running services and cancel active jobs bound to this conversation or its worktree."},
-                "remove_worktree": {"type": "boolean", "default": False, "description": "Safely remove the conversation's linked managed Git worktree (fail-closed if dirty/locked)."},
-                "delete_branch": {"type": "boolean", "default": False, "description": "When remove_worktree=true, also delete the merged branch with safe `git branch -d`."},
-                "force_worktree": {"type": "boolean", "default": False, "description": "Force worktree removal even if dirty (default: false)."},
-                "run_gc": {"type": "boolean", "default": True, "description": "Run state GC for expired checkpoints, job logs, and orphan SQLite indexes."},
-                "dry_run": {"type": "boolean", "default": False, "description": "Preview all teardown actions without mutating anything."},
-            },
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_conversation_close,
-    )
-    registry.register_tool(
-        name="task_upsert",
-        description=(
-            "Create a new task or update an existing task inside a conversation (auto-creates the conversation if missing). "
-            "Supports DAG dependencies (depends_on), gate_level ('soft' vs 'hard_gate'), auditable skip_reason, "
-            "deterministic done_when Stop-Gates, target_files, priority, ordering, and append-only progress notes. "
-            "Do NOT use to acquire an executor lease or submit a handoff for review; use task_claim and task_handoff_submit instead."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Host app's real conversation/session ID (falls back to _meta.conversationId/sessionId)."},
-                "task_id": {"type": "string", "description": "Omit to create a new task; pass existing ID to update."},
-                "title": {"type": "string", "description": "Required when creating a new task."},
-                "description": {"type": "string"},
-                "status": {"type": "string", "enum": list(TASK_STATUSES)},
-                "priority": {"type": "string", "enum": list(TASK_PRIORITIES)},
-                "note": {"type": "string", "description": "Progress note appended to the task's timestamped history."},
-                "blocked_reason": {"type": "string"},
-                "order_index": {"type": "integer"},
-                "git_branch": {"type": "string", "description": "Optional git branch used when auto-creating the parent conversation."},
-                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Prerequisite task_ids that must finish before this task closes."},
-                "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "description": "'soft' (agent may skip with reason) or 'hard_gate' (blocks autonomous skip)."},
-                "skip_reason": {"type": "string", "description": "Audit reason recorded when status='skipped'."},
-                "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}, "description": "Deterministic Quality Gate predicates required before status='done'."},
-                "target_files": {"type": "array", "items": {"type": "string"}, "description": "Planned relative file paths this task will edit."},
-                "assigned_to": {"type": "string", "description": "Target executor/tool/model assigned to implement this task (e.g. 'cursor', 'claude-code', 'codex')."},
-                "handoff_notes": {"type": "string", "description": "Structured Planner -> Executor instructions or Executor -> Planner review notes."},
-                "user_override": {"type": "boolean", "default": False, "description": "Explicit user-approved override for hard_gate or Stop-Gate."},
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_task_upsert,
-    )
-    registry.register_tool(
-        name="task_list",
-        description="Query and filter tasks across a conversation or approved project by status, priority, or keyword. Returns ready_task_ids when scoped to a conversation.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "conversation_id": {"type": "string"},
-                "project_dir": {"type": "string"},
-                "cross_client": {"type": "boolean", "default": False, "description": "When true with project_dir, list tasks from the active plan on the current repo/branch across clients."},
-                "status": {"type": "string", "enum": ["all", *TASK_STATUSES]},
-                "priority": {"type": "string", "enum": ["all", *TASK_PRIORITIES]},
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 50},
-            },
-        },
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_task_list,
-    )
-    registry.register_tool(
-        name="plan_validate",
-        description=(
-            "Read-only Grounded Plan Pre-Flight: validate a proposed task DAG against real repo files, "
-            "symbol import blast radius (missing_impact_files), active .mcp-policy.json rules, and Anti-Rot Bug Memory "
-            "before applying edits. Use before starting multi-file changes; does not modify files or workflow state."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "check_impact": {"type": "boolean", "default": True, "description": "Run symbol/import blast-radius check for existing target_files."},
-                "require_user_approval": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Explicitly require user approval of the technical solution before editing.",
-                },
-                "tasks": {
-                    "type": "array",
-                    "description": "Proposed task list to validate against the repository.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "title": {"type": "string"},
-                            "depends_on": {"type": "array", "items": {"type": "string"}},
-                            "gate_level": {"type": "string", "enum": list(GATE_LEVELS), "default": "soft"},
-                            "done_when": {"type": "array", "items": {"type": "string", "enum": list(DONE_WHEN_CHECKS)}},
-                            "target_files": {"type": "array", "items": {"type": "string"}},
-                        },
-                        "required": ["id"],
-                    },
-                },
-            },
-            "required": ["project_dir", "tasks"],
-        },
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_plan_validate,
-    )
-    _register_governance_tools(registry)
-    _register_handoff_tools(registry)
-
-
-def _register_governance_tools(registry: Registry) -> None:
-    registry.register_tool(
-        name="spec_upsert",
-        description=(
-            "Create or update the Product & Requirements Spec + Acceptance Criteria for a conversation (Phase 1 governance). "
-            "Captures customer_value, owner_outcome, unhappy_paths, ops_constraints, and testable Acceptance Criteria. "
-            "Blocks status='approved' unless at least one testable Acceptance Criterion is defined."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Conversation ID (falls back to _meta.conversationId)."},
-                "problem_statement": {"type": "string"},
-                "customer_value": {
-                    "type": "string",
-                    "description": "Concrete end-user/customer value delivered (in user mental model, not internal engineering terms).",
-                },
-                "owner_outcome": {
-                    "type": "string",
-                    "description": "Business/product owner outcome or metric this change advances.",
-                },
-                "goals": {"type": "array", "items": {"type": "string"}},
-                "non_goals": {"type": "array", "items": {"type": "string"}},
-                "constraints": {"type": "array", "items": {"type": "string"}},
-                "unhappy_paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "End-user unhappy paths to handle cleanly (empty state, offline/slow network, denied permission, legacy data, retries).",
-                },
-                "ops_constraints": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Real-world Day-2 operational constraints (deploy/upgrade compatibility, rollback, timeouts, cost/quota, observability).",
-                },
-                "acceptance_criteria": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "title": {"type": "string"},
-                            "verification": {"type": "string"},
-                            "status": {"type": "string", "enum": list(AC_STATUSES), "default": "pending"},
-                            "evidence": {"type": "string"},
-                            "required": {"type": "boolean", "default": True},
-                        },
-                        "required": ["title"],
-                    },
-                },
-                "status": {"type": "string", "enum": list(SPEC_STATUSES)},
-                "approved_by": {"type": "string"},
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_spec_upsert,
-    )
-    registry.register_tool(
-        name="critique_record",
-        description=(
-            "Record an adversarial Product, Operations & Technical Critique before coding (Phase 2 governance). "
-            "Captures owner/customer alignment, Day-2 ops readiness, UX edge cases, simpler alternatives, and Pre-Mortem failure modes. "
-            "Fail-closed: refuses decision='approved' while any severity='blocker' finding remains status='open' "
-            "(and when require_product_ops_rubric=true, requires product_alignment_notes, pre_mortem, and ops_readiness_notes)."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string"},
-                "summary": {"type": "string"},
-                "architecture_notes": {"type": "string"},
-                "product_alignment_notes": {
-                    "type": "string",
-                    "description": "How this design serves the owner's product goal and customer mental model (and why it's not over-engineered).",
-                },
-                "ops_readiness_notes": {
-                    "type": "string",
-                    "description": "Day-2 operational reality: upgrade/migration safety, rollback path, resource/timeout limits, observability.",
-                },
-                "simpler_alternative_considered": {
-                    "type": "string",
-                    "description": "The simplest alternative (including no-code/config/reuse) considered and why it was accepted or rejected.",
-                },
-                "alternatives": {"type": "array", "items": {"type": "string"}},
-                "pre_mortem": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Pre-Mortem scenarios: assume this broke in production 2 weeks after shipping — top concrete ways it failed.",
-                },
-                "ux_edge_cases": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "End-user edge/unhappy-path states checked (empty state, error recovery, mobile/desktop, legacy data).",
-                },
-                "findings": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "category": {"type": "string"},
-                            "severity": {"type": "string", "enum": list(CRITIQUE_SEVERITIES)},
-                            "description": {"type": "string"},
-                            "mitigation": {"type": "string"},
-                            "status": {"type": "string", "enum": list(CRITIQUE_FINDING_STATUSES)},
-                        },
-                        "required": ["description"],
-                    },
-                },
-                "decision": {"type": "string", "enum": list(CRITIQUE_DECISIONS)},
-                "require_product_ops_rubric": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "When true, blocks decision='approved' unless product_alignment_notes, pre_mortem, and ops_readiness_notes are provided.",
-                },
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_critique_record,
-    )
-    registry.register_tool(
-        name="acceptance_verify",
-        description=(
-            "Verify Acceptance Criteria against concrete evidence and fresh Quality Gate stamps (Phase 4 sign-off). "
-            "Fail-closed if any required criterion is unverified, critique blockers remain open, or Quality Gate is stale."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string"},
-                "criteria_updates": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "status": {"type": "string", "enum": list(AC_STATUSES)},
-                            "evidence": {"type": "string"},
-                        },
-                        "required": ["id", "status"],
-                    },
-                },
-                "summary": {"type": "string"},
-                "signed_off_by": {"type": "string"},
-                "require_quality_gate": {"type": "boolean", "default": True},
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_acceptance_verify,
-    )
-
-
-def _register_handoff_tools(registry: Registry) -> None:
-    registry.register_tool(
-        name="task_claim",
-        description=(
-            "Atomically claim a ready task for an executor/model with a time-bounded lease and target_files overlap "
-            "conflict protection. Prevents two parallel executors from editing the same task or overlapping files. "
-            "Do NOT use to create new tasks; use task_upsert instead."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string", "description": "Plan conversation ID (auto-attaches cross-client to active repo/branch plan if omitted)."},
-                "task_id": {"type": "string"},
-                "executor": {
-                    "type": "string",
-                    "description": "Executor name/model claiming the task (e.g. 'cursor-sonnet', 'claude-code', 'codex').",
-                    "examples": ["claude-code", "cursor-sonnet", "codex"],
-                },
-                "lease_sec": {"type": "integer", "default": 1800, "description": "Claim lease TTL in seconds (60-14400)."},
-                "cross_client": {"type": "boolean", "default": True},
-                "force": {"type": "boolean", "default": False, "description": "Override an active lease or file overlap conflict."},
-            },
-            "required": ["project_dir", "task_id"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_task_claim,
-    )
-    registry.register_tool(
-        name="task_handoff_submit",
-        description=(
-            "Release an executor's active lease on a task and hand it back to the Planner (default status='in_review', "
-            "or 'blocked'/'pending') with structured handoff_notes for review before closing. "
-            "Do NOT use to mark a task fully done without Planner review; use task_upsert(status='done') after review."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string"},
-                "task_id": {"type": "string"},
-                "executor": {"type": "string"},
-                "next_status": {"type": "string", "enum": ["in_review", "pending", "blocked"], "default": "in_review"},
-                "note": {"type": "string", "description": "Short progress note appended to task history."},
-                "handoff_notes": {"type": "string", "description": "Detailed handoff summary (changed files, test results, open risks) for Planner review."},
-                "cross_client": {"type": "boolean", "default": True},
-                "force": {"type": "boolean", "default": False},
-            },
-            "required": ["project_dir", "task_id"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        handler=_handle_task_handoff_submit,
-    )
-    registry.register_tool(
-        name="plan_handoff_export",
-        description=(
-            "Export a self-contained Execution Brief (structured JSON + Markdown) for an entire plan or a specific task, "
-            "bundling Spec, Acceptance Criteria, Technical Critique, DAG tasks, scoped .mcp-policy.json rules, and Bug Memory "
-            "lessons. Optionally writes .agent/handoff/<name>.md for non-MCP tools (Claude Code CLI, Codex, Aider, Cursor)."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "project_dir": {"type": "string"},
-                "conversation_id": {"type": "string"},
-                "task_id": {"type": "string", "description": "Optional single task_id to scope the brief to one executor assignment."},
-                "cross_client": {"type": "boolean", "default": True},
-                "include_quality_gate": {"type": "boolean", "default": True},
-                "write_file": {"type": "boolean", "default": False, "description": "When true, safely writes .agent/handoff/<filename>.md inside project_dir."},
-                "filename": {"type": "string", "description": "Optional filename slug under .agent/handoff/ when write_file=true."},
-            },
-            "required": ["project_dir"],
-        },
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        handler=_handle_plan_handoff_export,
-    )
+    handlers = {
+        "workflow_start": _handle_workflow_start,
+        "workflow_advance": _handle_workflow_advance,
+        "workflow_status": _handle_workflow_status,
+        "conversation_upsert": _handle_conversation_upsert,
+        "conversation_list": _handle_conversation_list,
+        "conversation_get": _handle_conversation_get,
+        "conversation_close": _handle_conversation_close,
+        "task_upsert": _handle_task_upsert,
+        "task_list": _handle_task_list,
+        "plan_validate": _handle_plan_validate,
+        "spec_upsert": _handle_spec_upsert,
+        "critique_record": _handle_critique_record,
+        "acceptance_verify": _handle_acceptance_verify,
+        "task_claim": _handle_task_claim,
+        "task_handoff_submit": _handle_task_handoff_submit,
+        "plan_handoff_export": _handle_plan_handoff_export,
+    }
+    register_core_workflow_tools(registry, handlers)
+    register_conversation_tools(registry, handlers)
+    register_task_and_plan_tools(registry, handlers)
+    register_governance_tools(registry, handlers)
+    register_handoff_tools(registry, handlers)

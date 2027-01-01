@@ -38,11 +38,25 @@ def _handle_reload_server(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     reload_code = bool(args.get("reload_code", True))
     reload_config = bool(args.get("reload_config", True))
     notify_client = bool(args.get("notify_client", True))
-    return ctx.on_reload(
+    res = ctx.on_reload(
         reload_code=reload_code,
         reload_config=reload_config,
         notify_client=notify_client,
     )
+    if isinstance(res, dict) and ctx.config.agent_mode != "off":
+        from ..agent import detect_agent_drift
+
+        drift = detect_agent_drift(ctx.config)
+        res["launch_agent_sync"] = drift
+        if drift.get("drift_detected"):
+            res["launch_agent_drift"] = True
+            res["warning"] = (
+                "MCP server hot-reloaded, but LaunchAgent daemon drift was detected: "
+                + "; ".join(drift.get("reasons") or [])
+                + ". "
+                + str(drift.get("remediation") or "")
+            )
+    return res
 
 
 def _handle_server_diagnostics(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

@@ -6,6 +6,7 @@ Docker, Node.js) strictly on 127.0.0.1 with bearer-token auth and RootGuard enfo
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -69,6 +70,85 @@ MAX_REQUEST_BYTES = 1024 * 1024  # 1 MB
 # Bypass macOS _scproxy (CoreFoundation SystemConfiguration is not thread-safe in CPython).
 # Localhost 127.0.0.1 requests never need system proxy lookup.
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_AGENT_RUNTIME_FILES = ("__init__.py", "agent.py", "runner.py", "jobs.py", "config.py", "gc.py")
+
+
+def compute_agent_code_fingerprint(pkg_dir: Optional[Path] = None) -> str:
+    """Compute a deterministic SHA-256 prefix over the LaunchAgent runtime Python files."""
+    root = pkg_dir or Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in _AGENT_RUNTIME_FILES:
+        fpath = root / fname
+        h.update(fname.encode("utf-8"))
+        h.update(b"\x00")
+        try:
+            h.update(fpath.read_bytes())
+        except OSError:
+            h.update(b"<missing>")
+        h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+_BOOT_CODE_FINGERPRINT = compute_agent_code_fingerprint()
+
+
+def detect_agent_drift(
+    config: ServerConfig,
+    health: Optional[dict[str, Any]] = None,
+    *,
+    pkg_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Compare live LaunchAgent daemon state against on-disk code fingerprint, version, and allowed_roots."""
+    probe = health if isinstance(health, dict) else check_agent_health(config, timeout_sec=1.5)
+    reachable = bool(probe.get("reachable") and probe.get("ok"))
+    disk_fp = compute_agent_code_fingerprint(pkg_dir)
+    running_fp = str(probe.get("code_fingerprint") or "").strip() or None
+    running_ver = str(probe.get("version") or "").strip() or None
+    version_mismatch = bool(reachable and running_ver and running_ver != __version__)
+    code_fp_mismatch = bool(reachable and running_fp is not None and running_fp != disk_fp)
+    missing_fp = bool(reachable and running_fp is None)
+    agent_roots = probe.get("allowed_roots")
+    missing_roots = (
+        sorted(set(config.allowed_roots) - set(agent_roots))
+        if (reachable and isinstance(agent_roots, list))
+        else []
+    )
+    roots_mismatch = bool(
+        reachable and isinstance(agent_roots, list) and set(config.allowed_roots) != set(agent_roots)
+    )
+    reasons: list[str] = []
+    if version_mismatch:
+        reasons.append(f"LaunchAgent version ({running_ver}) != server version ({__version__})")
+    if code_fp_mismatch:
+        reasons.append(f"LaunchAgent runtime code fingerprint ({running_fp}) != on-disk ({disk_fp})")
+    elif missing_fp:
+        reasons.append("LaunchAgent predates code_fingerprint reporting (needs restart to enable drift sync)")
+    if roots_mismatch:
+        reasons.append(f"LaunchAgent allowed_roots differs from config (missing: {len(missing_roots)})")
+    drift_detected = bool(version_mismatch or code_fp_mismatch or missing_fp or roots_mismatch)
+    remediation = (
+        "Run `bash scripts/install_mac.sh` to restart com.codeleash.agent with the updated daemon code."
+        if (version_mismatch or code_fp_mismatch or missing_fp)
+        else (
+            "Call reload_server(reload_config=True) or restart LaunchAgent so allowed_roots match."
+            if roots_mismatch
+            else "LaunchAgent is in sync with on-disk runtime."
+        )
+    )
+    return {
+        "reachable": reachable,
+        "drift_detected": drift_detected,
+        "version_mismatch": version_mismatch,
+        "code_fingerprint_mismatch": code_fp_mismatch or missing_fp,
+        "roots_mismatch": roots_mismatch,
+        "missing_roots": missing_roots,
+        "running_version": running_ver,
+        "disk_version": __version__,
+        "running_fingerprint": running_fp,
+        "disk_fingerprint": disk_fp,
+        "reasons": reasons,
+        "remediation": remediation,
+    }
 
 
 def check_agent_health(config: ServerConfig, timeout_sec: float = 1.0) -> dict[str, Any]:
@@ -325,6 +405,7 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     "ok": True,
                     "agent": AGENT_NAME,
                     "version": __version__,
+                    "code_fingerprint": _BOOT_CODE_FINGERPRINT,
                     "pid": os.getpid(),
                     "developer_dir": dev_dir,
                     "allowed_roots": roots_snapshot,

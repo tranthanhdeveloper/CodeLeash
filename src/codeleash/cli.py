@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from . import PLIST_LABEL, SERVER_NAME, __version__
-from .agent import call_agent_job_start, check_agent_health, serve_agent
+from .agent import call_agent_job_start, check_agent_health, detect_agent_drift, serve_agent
 from .config import (
     DEFAULT_CONFIG_PATH,
     RootGuard,
@@ -439,16 +439,13 @@ def build_diagnostics_report(
     crash_log = state_dir / "crash.log"
 
     agent_health = check_agent_health(cfg, timeout_sec=1.5)
-    agent_ok = bool(agent_health.get("reachable") and agent_health.get("ok"))
-    agent_version = str(agent_health.get("version") or "")
-    version_mismatch = bool(agent_ok and agent_version and agent_version != __version__)
-    agent_roots = agent_health.get("allowed_roots")
-    missing_agent_roots = (
-        sorted(set(cfg.allowed_roots) - set(agent_roots))
-        if (agent_ok and isinstance(agent_roots, list))
-        else []
-    )
-    roots_mismatch = bool(agent_ok and isinstance(agent_roots, list) and set(cfg.allowed_roots) != set(agent_roots))
+    agent_drift = detect_agent_drift(cfg, agent_health)
+    agent_ok = bool(agent_drift["reachable"])
+    agent_version = str(agent_drift["running_version"] or "")
+    version_mismatch = bool(agent_drift["version_mismatch"])
+    code_fp_mismatch = bool(agent_drift["code_fingerprint_mismatch"])
+    missing_agent_roots = list(agent_drift["missing_roots"])
+    roots_mismatch = bool(agent_drift["roots_mismatch"])
 
     capped_tail = max(1, min(int(tail_lines), 100))
     server_all = _read_tail_lines(server_log, 400)
@@ -484,10 +481,14 @@ def build_diagnostics_report(
         verdict = "LaunchAgent daemon is unreachable."
         recommendation = f"Run ./scripts/install_mac.sh to restart {PLIST_LABEL}."
         exit_code = 1
-    elif version_mismatch:
+    elif version_mismatch or (code_fp_mismatch and agent_drift["running_fingerprint"] is not None):
         likely_source = "stale_daemon"
-        verdict = f"LaunchAgent is running v{agent_version} while CLI is v{__version__}."
-        recommendation = "Run ./scripts/install_mac.sh and open a new MCP chat so both daemon and stdio run the latest version."
+        verdict = (
+            f"LaunchAgent is running v{agent_version} while CLI is v{__version__}."
+            if version_mismatch
+            else f"LaunchAgent runtime code drift detected ({agent_drift['running_fingerprint'] or 'legacy'} != {agent_drift['disk_fingerprint']})."
+        )
+        recommendation = "Run ./scripts/install_mac.sh to restart com.codeleash.agent with the updated runtime code."
     elif counts["clean_eofs"] > 0 or counts["signals"] > 0 or counts["broken_pipes"] > 0:
         likely_source = "client_or_bridge_disconnect"
         verdict = (
@@ -515,6 +516,11 @@ def build_diagnostics_report(
             "reachable": agent_ok,
             "version": agent_version or None,
             "version_mismatch": version_mismatch,
+            "code_fingerprint_mismatch": code_fp_mismatch,
+            "drift_detected": bool(agent_drift["drift_detected"]),
+            "running_fingerprint": agent_drift["running_fingerprint"],
+            "disk_fingerprint": agent_drift["disk_fingerprint"],
+            "drift_reasons": agent_drift["reasons"],
             "roots_mismatch": roots_mismatch,
             "missing_roots": missing_agent_roots,
             "url": cfg.agent_url,
