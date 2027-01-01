@@ -630,3 +630,45 @@ def render_token_report_markdown(report: dict[str, Any]) -> str:
                     f"Cost/Session `{delta.get('cost_per_session_delta_pct', 0):+.2f}%`"
                 )
     return "\n".join(lines)
+
+
+def run_cli_token_compare(arm_a_path: Path, arm_b_path: Path) -> int:
+    """CLI helper for `--token-compare ARM_A_JSON ARM_B_JSON`."""
+    import sys
+
+    try:
+        raw_a = json.loads(arm_a_path.read_text(encoding="utf-8"))
+        raw_b = json.loads(arm_b_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Error reading A/B files: {exc}", file=sys.stderr)
+        return 2
+    runs_a = raw_a.get("runs", raw_a) if isinstance(raw_a, dict) else raw_a
+    runs_b = raw_b.get("runs", raw_b) if isinstance(raw_b, dict) else raw_b
+    cmp_res = compare_ab_runs(
+        runs_a if isinstance(runs_a, list) else [],
+        runs_b if isinstance(runs_b, list) else [],
+        arm_a_label=str(raw_a.get("label", arm_a_path.stem)) if isinstance(raw_a, dict) else arm_a_path.stem,
+        arm_b_label=str(raw_b.get("label", arm_b_path.stem)) if isinstance(raw_b, dict) else arm_b_path.stem,
+    )
+    print(json.dumps(cmp_res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def run_cli_token_report(
+    audit_log_path: Path,
+    *,
+    days: int = 14,
+    with_claude_logs: bool = False,
+    output_json: bool = False,
+) -> int:
+    """CLI helper for `--token-report`."""
+    tok_report = compute_token_savings_report(
+        audit_log_path,
+        window_days=max(1, min(int(days), 90)),
+        include_claude_logs=bool(with_claude_logs),
+    )
+    if output_json:
+        print(json.dumps(tok_report, indent=2, ensure_ascii=False))
+    else:
+        print(render_token_report_markdown(tok_report))
+    return 0

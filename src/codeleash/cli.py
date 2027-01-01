@@ -704,25 +704,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cli_lock_phase=True if args.lock_phase else None,
     )
     if args.token_compare:
-        from .token_meter import compare_ab_runs
+        from .token_meter import run_cli_token_compare
 
-        p_a, p_b = Path(args.token_compare[0]), Path(args.token_compare[1])
-        try:
-            raw_a = json.loads(p_a.read_text(encoding="utf-8"))
-            raw_b = json.loads(p_b.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"Error reading A/B files: {exc}", file=sys.stderr)
-            return 2
-        runs_a = raw_a.get("runs", raw_a) if isinstance(raw_a, dict) else raw_a
-        runs_b = raw_b.get("runs", raw_b) if isinstance(raw_b, dict) else raw_b
-        cmp_res = compare_ab_runs(
-            runs_a if isinstance(runs_a, list) else [],
-            runs_b if isinstance(runs_b, list) else [],
-            arm_a_label=str(raw_a.get("label", p_a.stem)) if isinstance(raw_a, dict) else p_a.stem,
-            arm_b_label=str(raw_b.get("label", p_b.stem)) if isinstance(raw_b, dict) else p_b.stem,
-        )
-        print(json.dumps(cmp_res, indent=2, ensure_ascii=False))
-        return 0
+        return run_cli_token_compare(Path(args.token_compare[0]), Path(args.token_compare[1]))
     if args.feedback_report:
         from .feedback import FeedbackStore
 
@@ -730,18 +714,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     if args.token_report:
-        from .token_meter import compute_token_savings_report, render_token_report_markdown
+        from .token_meter import run_cli_token_report
 
-        tok_report = compute_token_savings_report(
+        return run_cli_token_report(
             cfg.audit_log_path,
-            window_days=max(1, min(int(args.days), 90)),
-            include_claude_logs=bool(args.with_claude_logs),
+            days=args.days,
+            with_claude_logs=args.with_claude_logs,
+            output_json=args.output_json,
         )
-        if args.output_json:
-            print(json.dumps(tok_report, indent=2, ensure_ascii=False))
-        else:
-            print(render_token_report_markdown(tok_report))
-        return 0
     if args.init_token:
         get_or_create_agent_token(cfg.agent_token_path)
         print(f"Token ready at: {cfg.agent_token_path}")
