@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import ServerConfig, build_macos_path, redact_secrets
+from .config import ServerConfig, build_runtime_env, build_runtime_env_overrides, redact_secrets
 from .gc import path_matches_prefix, prune_jobs, should_run_lazy_gc
 from .runner import kill_process_group
 
@@ -311,8 +311,11 @@ class JobManager:
                 "initial_wait_sec": eff_wait,
                 "tail_lines": tail_lines,
             }
+            merged_extra_env = build_runtime_env_overrides()
             if extra_env:
-                job_payload["extra_env"] = extra_env
+                merged_extra_env.update(extra_env)
+            if merged_extra_env:
+                job_payload["extra_env"] = merged_extra_env
             if sandbox_project_dir:
                 job_payload["sandbox_project_dir"] = sandbox_project_dir
                 job_payload["sandbox_allow_network"] = bool(sandbox_allow_network)
@@ -346,19 +349,28 @@ class JobManager:
                 )
                 return agent_res
 
-            # Backward-compatible fallback if an older LaunchAgent (<v4.1.2) returns 404 on /jobs/start
-            if agent_res.get("http_status") != 404:
+            # Backward-compatible fallback if an older LaunchAgent (<v4.1.2) returns 404 on /jobs/start,
+            # rejects a newly allowlisted binary with 403, or hits transient FD exhaustion (EMFILE) before restart.
+            http_st = agent_res.get("http_status")
+            err_low = str(agent_res.get("error") or "").lower()
+            can_fallback_local = not sandbox_project_dir and self.config.agent_mode == "auto"
+            if can_fallback_local and (
+                (http_st == 403 and "not permitted by agent" in err_low)
+                or (http_st == 500 and "too many open files" in err_low)
+            ):
+                pass  # Fall through cleanly to local execution
+            elif http_st != 404:
                 return agent_res
-
-            return self._start_legacy_agent_run_job(
-                name=name,
-                cmd=cmd,
-                cwd=cwd,
-                eff_timeout=eff_timeout,
-                use_xcode_env=use_xcode_env,
-                eff_wait=eff_wait,
-                tail_lines=tail_lines,
-            )
+            else:
+                return self._start_legacy_agent_run_job(
+                    name=name,
+                    cmd=cmd,
+                    cwd=cwd,
+                    eff_timeout=eff_timeout,
+                    use_xcode_env=use_xcode_env,
+                    eff_wait=eff_wait,
+                    tail_lines=tail_lines,
+                )
 
         with self._lock:
             running = sum(1 for j in self._jobs.values() if j.status == "running")
@@ -371,12 +383,7 @@ class JobManager:
         job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
         log_path = self._jobs_dir / f"{job_id}.log"
 
-        env = os.environ.copy()
-        env["PATH"] = build_macos_path(self.config.extra_paths)
-        if use_xcode_env and self.config.developer_dir:
-            env["DEVELOPER_DIR"] = self.config.developer_dir
-        if extra_env:
-            env.update(extra_env)
+        env = build_runtime_env(self.config, use_xcode_env=use_xcode_env, extra_env=extra_env)
 
         exec_cmd = cmd
         is_sandboxed = False
@@ -541,10 +548,10 @@ class JobManager:
         wd = threading.Thread(target=_watchdog, daemon=True)
         wd.start()
 
+        stream = job.proc.stdout
         try:
             job.log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(job.log_path, "w", encoding="utf-8") as log_f:
-                stream = job.proc.stdout
                 if stream is not None:
                     for line in stream:
                         job.append_line(line)
@@ -552,6 +559,12 @@ class JobManager:
                         log_f.flush()
         except Exception:
             pass
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
         rc = job.proc.wait()
         keychain_hint: str | None = None
@@ -565,6 +578,7 @@ class JobManager:
                     "delegates `docker` builds through the Aqua session with full Keychain access."
                 )
         with job.lock:
+            job.proc = None
             if job.status == "running":
                 if timed_out:
                     job.status = "timed_out"

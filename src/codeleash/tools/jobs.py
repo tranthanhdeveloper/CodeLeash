@@ -24,7 +24,13 @@ from ..sandbox import (
     resolve_safe_subdir,
     resolve_sandbox_settings,
 )
-from ..stacks import merged_job_binaries, merged_local_wrappers, resolve_safe_local_wrapper, validate_stack_command_args
+from ..stacks import (
+    is_allowed_stack_subcommand,
+    merged_job_binaries,
+    merged_local_wrappers,
+    resolve_safe_local_wrapper,
+    validate_stack_command_args,
+)
 from ..telemetry import record_job_outcome
 from ..workflow import WorkflowStore, build_next_action
 
@@ -108,7 +114,7 @@ def _validate_job_command(
 
     allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_JOB_BINARIES[binary]
     if allowed_subs is not None:
-        if not cmd_args or cmd_args[0] not in allowed_subs:
+        if not cmd_args or not is_allowed_stack_subcommand(binary, cmd_args[0], allowed_subs):
             raise PermissionError(f"Subcommand for '{binary}' must be one of {allowed_subs}.")
     validate_stack_command_args(binary, cmd_args, allowed_subs)
     exec_binary = (
@@ -153,6 +159,25 @@ def _validate_job_command(
     return [exec_binary, *safe_args]
 
 
+def _job_start_error_response(res: dict[str, Any], *, event: str, cmd: list[str], cwd: str) -> dict[str, Any]:
+    """Return a structured error instead of KeyError when JobManager.start() returns a backend error without job_id."""
+    out: dict[str, Any] = {
+        "ok": False,
+        "event": event,
+        "command": cmd,
+        "cwd": cwd,
+        "error": res.get("error") or "Failed to start background job (no job_id returned).",
+        "execution_backend": res.get("execution_backend", "launch_agent"),
+        "hint": (
+            "The execution backend rejected or failed to start the job. Check server_diagnostics "
+            "or restart LaunchAgent (scripts/install_mac.sh) if a newly allowlisted binary was rejected."
+        ),
+    }
+    if res.get("http_status") is not None:
+        out["http_status"] = res.get("http_status")
+    return out
+
+
 def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
     run_cwd = resolve_safe_subdir(project_dir, args.get("subdir"), ctx.guard)
@@ -193,6 +218,20 @@ def _handle_job_start(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         sandbox_allow_network=sb_net,
         sandbox_extra_write_paths=sb_extra,
     )
+    if not res.get("job_id"):
+        ctx.runner.write_audit(
+            {
+                "event": "job_start",
+                "ok": False,
+                "job_id": None,
+                "cmd": cmd,
+                "cwd": run_cwd,
+                "project_dir": project_dir,
+                "http_status": res.get("http_status"),
+                "error": res.get("error"),
+            }
+        )
+        return _job_start_error_response(res, event="job_start", cmd=cmd, cwd=run_cwd)
     ctx.runner.write_audit(
         {
             "event": "job_start",
@@ -546,6 +585,20 @@ def _handle_verify_pipeline(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         initial_wait_sec=initial_wait_sec,
         tail_lines=tail_lines,
     )
+    if not res.get("job_id"):
+        ctx.runner.write_audit(
+            {
+                "event": "verify_pipeline",
+                "ok": False,
+                "pipeline": pipeline_name,
+                "job_id": None,
+                "stages": [s["name"] for s in validated_stages],
+                "cwd": project_dir,
+                "http_status": res.get("http_status"),
+                "error": res.get("error"),
+            }
+        )
+        return _job_start_error_response(res, event="verify_pipeline", cmd=cmd, cwd=project_dir)
     ctx.runner.write_audit(
         {
             "event": "verify_pipeline",

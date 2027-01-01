@@ -22,7 +22,13 @@ from ..policy import (
 )
 from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
-from ..stacks import merged_local_wrappers, merged_repo_check_binaries, resolve_safe_local_wrapper, validate_stack_command_args
+from ..stacks import (
+    is_allowed_stack_subcommand,
+    merged_local_wrappers,
+    merged_repo_check_binaries,
+    resolve_safe_local_wrapper,
+    validate_stack_command_args,
+)
 from ..workflow import build_next_action
 from .workspace import detect_project_stacks
 
@@ -278,7 +284,7 @@ def _validate_repo_check_cmd(binary: str, cmd_args: list[str], project_dir: str,
         raise ValueError("'args' in repo_checks must be an array of strings.")
     allowed_subs = local_wrappers[binary] if is_local_wrapper else ALLOWED_REPO_CHECK_BINARIES[binary]
     if allowed_subs is not None:
-        if not cmd_args or cmd_args[0] not in allowed_subs:
+        if not cmd_args or not is_allowed_stack_subcommand(binary, cmd_args[0], allowed_subs):
             raise PermissionError(f"Subcommand for '{binary}' in repo_checks must be one of {allowed_subs}.")
     validate_stack_command_args(binary, cmd_args, allowed_subs)
     exec_binary = (

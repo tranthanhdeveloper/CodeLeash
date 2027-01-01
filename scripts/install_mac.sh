@@ -122,6 +122,11 @@ cat > "${PLIST_PATH}" <<EOF
   <string>Interactive</string>
   <key>ThrottleInterval</key>
   <integer>5</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+  </dict>
   <key>StandardOutPath</key>
   <string>${STATE_DIR}/agent.stdout.log</string>
   <key>StandardErrorPath</key>
@@ -130,6 +135,8 @@ cat > "${PLIST_PATH}" <<EOF
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Docker.app/Contents/Resources/bin</string>
+    <key>SSL_CERT_FILE</key>
+    <string>/etc/ssl/cert.pem</string>
   </dict>
 </dict>
 </plist>
