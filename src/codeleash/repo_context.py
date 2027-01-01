@@ -47,6 +47,7 @@ AUTONOMY_POLICY: dict[str, Any] = {
 }
 
 VALID_MEMORY_CATEGORIES = frozenset({
+    "product",
     "deploy",
     "workflow",
     "architecture",
@@ -55,6 +56,10 @@ VALID_MEMORY_CATEGORIES = frozenset({
     "security",
     "general",
 })
+PRODUCT_CHARTER_CANDIDATES: tuple[str, ...] = (
+    ".codeleash/product-charter.md",
+    ".codeleash/charter.md",
+)
 VALID_MEMORY_PRIORITIES = frozenset({"critical", "high", "normal"})
 
 _REPO_MEMORY_SCHEMA = """
@@ -782,6 +787,41 @@ def match_scoped_rules(
     return matched
 
 
+def load_product_charter(project_dir: str, *, max_chars: int = 2400) -> dict[str, Any]:
+    """Load the repo's Product & Operations Charter (.codeleash/product-charter.md or .codeleash/charter.md)."""
+    norm_dir = _norm_project_dir(project_dir)
+    root = Path(norm_dir)
+    for rel in PRODUCT_CHARTER_CANDIDATES:
+        p = root / rel
+        if not p.is_file() or p.is_symlink():
+            continue
+        real_p = os.path.realpath(str(p))
+        if not (real_p == norm_dir or real_p.startswith(norm_dir + os.sep)):
+            continue
+        try:
+            text = redact_secrets(p.read_text(encoding="utf-8", errors="replace")).strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        truncated = len(text) > max_chars
+        content = text[:max_chars] + ("\n... [charter truncated]" if truncated else "")
+        return {
+            "found": True,
+            "path": rel,
+            "chars": len(text),
+            "truncated": truncated,
+            "content": content,
+        }
+    return {
+        "found": False,
+        "path": "",
+        "chars": 0,
+        "truncated": False,
+        "content": "",
+    }
+
+
 def compile_repo_context(
     project_dir: str,
     *,
@@ -813,7 +853,14 @@ def compile_repo_context(
     digest_sections: list[str] = []
     budget_left = max_digest_chars if not include_full else 20000
 
-    candidate_names = (".codeleash/context.md", "AGENTS.md", "CLAUDE.md", ".agent/rules/README.md")
+    candidate_names = (
+        ".codeleash/product-charter.md",
+        ".codeleash/charter.md",
+        ".codeleash/context.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".agent/rules/README.md",
+    )
     for idx, d in enumerate(dirs_to_check):
         for fname in candidate_names:
             if idx > 0 and fname.startswith("."):

@@ -392,9 +392,13 @@ CREATE TABLE IF NOT EXISTS lifecycle_specs (
     conversation_id TEXT PRIMARY KEY,
     project_dir TEXT NOT NULL,
     problem_statement TEXT NOT NULL DEFAULT '',
+    customer_value TEXT NOT NULL DEFAULT '',
+    owner_outcome TEXT NOT NULL DEFAULT '',
     goals_json TEXT NOT NULL DEFAULT '[]',
     non_goals_json TEXT NOT NULL DEFAULT '[]',
     constraints_json TEXT NOT NULL DEFAULT '[]',
+    unhappy_paths_json TEXT NOT NULL DEFAULT '[]',
+    ops_constraints_json TEXT NOT NULL DEFAULT '[]',
     acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'draft',
     approved_by TEXT NOT NULL DEFAULT '',
@@ -409,7 +413,12 @@ CREATE TABLE IF NOT EXISTS lifecycle_critiques (
     project_dir TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     architecture_notes TEXT NOT NULL DEFAULT '',
+    product_alignment_notes TEXT NOT NULL DEFAULT '',
+    ops_readiness_notes TEXT NOT NULL DEFAULT '',
+    simpler_alternative_considered TEXT NOT NULL DEFAULT '',
     alternatives_json TEXT NOT NULL DEFAULT '[]',
+    pre_mortem_json TEXT NOT NULL DEFAULT '[]',
+    ux_edge_cases_json TEXT NOT NULL DEFAULT '[]',
     findings_json TEXT NOT NULL DEFAULT '[]',
     decision TEXT NOT NULL DEFAULT 'pending',
     created_at REAL NOT NULL,
@@ -710,6 +719,30 @@ class WorkflowStore:
             conn.execute("ALTER TABLE conversation_tasks ADD COLUMN lease_expires_at REAL")
         if "handoff_notes" not in task_cols:
             conn.execute("ALTER TABLE conversation_tasks ADD COLUMN handoff_notes TEXT NOT NULL DEFAULT ''")
+
+        spec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(lifecycle_specs)").fetchall()}
+        if "customer_value" not in spec_cols:
+            conn.execute("ALTER TABLE lifecycle_specs ADD COLUMN customer_value TEXT NOT NULL DEFAULT ''")
+        if "owner_outcome" not in spec_cols:
+            conn.execute("ALTER TABLE lifecycle_specs ADD COLUMN owner_outcome TEXT NOT NULL DEFAULT ''")
+        if "unhappy_paths_json" not in spec_cols:
+            conn.execute("ALTER TABLE lifecycle_specs ADD COLUMN unhappy_paths_json TEXT NOT NULL DEFAULT '[]'")
+        if "ops_constraints_json" not in spec_cols:
+            conn.execute("ALTER TABLE lifecycle_specs ADD COLUMN ops_constraints_json TEXT NOT NULL DEFAULT '[]'")
+
+        crit_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(lifecycle_critiques)").fetchall()}
+        if "product_alignment_notes" not in crit_cols:
+            conn.execute("ALTER TABLE lifecycle_critiques ADD COLUMN product_alignment_notes TEXT NOT NULL DEFAULT ''")
+        if "ops_readiness_notes" not in crit_cols:
+            conn.execute("ALTER TABLE lifecycle_critiques ADD COLUMN ops_readiness_notes TEXT NOT NULL DEFAULT ''")
+        if "simpler_alternative_considered" not in crit_cols:
+            conn.execute(
+                "ALTER TABLE lifecycle_critiques ADD COLUMN simpler_alternative_considered TEXT NOT NULL DEFAULT ''"
+            )
+        if "pre_mortem_json" not in crit_cols:
+            conn.execute("ALTER TABLE lifecycle_critiques ADD COLUMN pre_mortem_json TEXT NOT NULL DEFAULT '[]'")
+        if "ux_edge_cases_json" not in crit_cols:
+            conn.execute("ALTER TABLE lifecycle_critiques ADD COLUMN ux_edge_cases_json TEXT NOT NULL DEFAULT '[]'")
 
         conn.execute(
             """
@@ -2253,6 +2286,7 @@ class WorkflowStore:
     def _format_spec(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
+        keys = set(row.keys())
         try:
             criteria = json.loads(row["acceptance_criteria_json"] or "[]")
         except (TypeError, ValueError):
@@ -2261,9 +2295,15 @@ class WorkflowStore:
             "conversation_id": row["conversation_id"],
             "project_dir": row["project_dir"],
             "problem_statement": row["problem_statement"],
+            "customer_value": row["customer_value"] if "customer_value" in keys else "",
+            "owner_outcome": row["owner_outcome"] if "owner_outcome" in keys else "",
             "goals": _parse_json_str_list(row["goals_json"]),
             "non_goals": _parse_json_str_list(row["non_goals_json"]),
             "constraints": _parse_json_str_list(row["constraints_json"]),
+            "unhappy_paths": _parse_json_str_list(row["unhappy_paths_json"]) if "unhappy_paths_json" in keys else [],
+            "ops_constraints": (
+                _parse_json_str_list(row["ops_constraints_json"]) if "ops_constraints_json" in keys else []
+            ),
             "acceptance_criteria": criteria if isinstance(criteria, list) else [],
             "status": row["status"],
             "approved_by": row["approved_by"],
@@ -2275,6 +2315,7 @@ class WorkflowStore:
     def _format_critique(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
+        keys = set(row.keys())
         try:
             findings = json.loads(row["findings_json"] or "[]")
         except (TypeError, ValueError):
@@ -2285,12 +2326,30 @@ class WorkflowStore:
             for f in findings_list
             if isinstance(f, dict) and f.get("severity") == "blocker" and f.get("status", "open") == "open"
         )
+        product_notes = row["product_alignment_notes"] if "product_alignment_notes" in keys else ""
+        ops_notes = row["ops_readiness_notes"] if "ops_readiness_notes" in keys else ""
+        simpler_alt = row["simpler_alternative_considered"] if "simpler_alternative_considered" in keys else ""
+        pre_mortem = _parse_json_str_list(row["pre_mortem_json"]) if "pre_mortem_json" in keys else []
+        ux_edges = _parse_json_str_list(row["ux_edge_cases_json"]) if "ux_edge_cases_json" in keys else []
+        completeness = {
+            "product_alignment": bool((product_notes or "").strip()),
+            "pre_mortem": bool(pre_mortem),
+            "ux_edge_cases": bool(ux_edges),
+            "ops_readiness": bool((ops_notes or "").strip()),
+            "simpler_alternative": bool((simpler_alt or "").strip()),
+        }
         return {
             "conversation_id": row["conversation_id"],
             "project_dir": row["project_dir"],
             "summary": row["summary"],
             "architecture_notes": row["architecture_notes"],
+            "product_alignment_notes": product_notes,
+            "ops_readiness_notes": ops_notes,
+            "simpler_alternative_considered": simpler_alt,
             "alternatives": _parse_json_str_list(row["alternatives_json"]),
+            "pre_mortem": pre_mortem,
+            "ux_edge_cases": ux_edges,
+            "product_ops_completeness": completeness,
             "findings": findings_list,
             "open_blockers": open_blockers,
             "decision": row["decision"],
@@ -2592,9 +2651,13 @@ class WorkflowStore:
         project_dir: str,
         conversation_id: str,
         problem_statement: str | None = None,
+        customer_value: str | None = None,
+        owner_outcome: str | None = None,
         goals: list[str] | None = None,
         non_goals: list[str] | None = None,
         constraints: list[str] | None = None,
+        unhappy_paths: list[str] | None = None,
+        ops_constraints: list[str] | None = None,
         acceptance_criteria: list[dict[str, Any]] | None = None,
         status: str | None = None,
         approved_by: str | None = None,
@@ -2615,9 +2678,13 @@ class WorkflowStore:
             prev = self._format_spec(existing) or {}
 
             eff_problem = redact_secrets(problem_statement.strip())[:2000] if problem_statement is not None else str(prev.get("problem_statement") or "")
+            eff_customer_value = redact_secrets(customer_value.strip())[:1000] if customer_value is not None else str(prev.get("customer_value") or "")
+            eff_owner_outcome = redact_secrets(owner_outcome.strip())[:1000] if owner_outcome is not None else str(prev.get("owner_outcome") or "")
             eff_goals = _sanitize_str_list(goals)[:25] if goals is not None else list(prev.get("goals") or [])
             eff_non_goals = _sanitize_str_list(non_goals)[:25] if non_goals is not None else list(prev.get("non_goals") or [])
             eff_constraints = _sanitize_str_list(constraints)[:25] if constraints is not None else list(prev.get("constraints") or [])
+            eff_unhappy = _sanitize_str_list(unhappy_paths, max_items=20, max_len=300) if unhappy_paths is not None else list(prev.get("unhappy_paths") or [])
+            eff_ops = _sanitize_str_list(ops_constraints, max_items=20, max_len=300) if ops_constraints is not None else list(prev.get("ops_constraints") or [])
 
             if acceptance_criteria is not None:
                 norm_ac: list[dict[str, Any]] = []
@@ -2659,17 +2726,22 @@ class WorkflowStore:
                 conn.execute(
                     """
                     INSERT INTO lifecycle_specs
-                    (conversation_id, project_dir, problem_statement, goals_json, non_goals_json, constraints_json,
+                    (conversation_id, project_dir, problem_statement, customer_value, owner_outcome,
+                     goals_json, non_goals_json, constraints_json, unhappy_paths_json, ops_constraints_json,
                      acceptance_criteria_json, status, approved_by, approved_at, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cid,
                         norm_dir,
                         eff_problem,
+                        eff_customer_value,
+                        eff_owner_outcome,
                         json.dumps(eff_goals),
                         json.dumps(eff_non_goals),
                         json.dumps(eff_constraints),
+                        json.dumps(eff_unhappy),
+                        json.dumps(eff_ops),
                         json.dumps(eff_ac),
                         eff_status,
                         eff_approved_by,
@@ -2682,15 +2754,21 @@ class WorkflowStore:
                 conn.execute(
                     """
                     UPDATE lifecycle_specs
-                    SET problem_statement = ?, goals_json = ?, non_goals_json = ?, constraints_json = ?,
+                    SET problem_statement = ?, customer_value = ?, owner_outcome = ?,
+                        goals_json = ?, non_goals_json = ?, constraints_json = ?,
+                        unhappy_paths_json = ?, ops_constraints_json = ?,
                         acceptance_criteria_json = ?, status = ?, approved_by = ?, approved_at = ?, updated_at = ?
                     WHERE conversation_id = ?
                     """,
                     (
                         eff_problem,
+                        eff_customer_value,
+                        eff_owner_outcome,
                         json.dumps(eff_goals),
                         json.dumps(eff_non_goals),
                         json.dumps(eff_constraints),
+                        json.dumps(eff_unhappy),
+                        json.dumps(eff_ops),
                         json.dumps(eff_ac),
                         eff_status,
                         eff_approved_by,
@@ -2727,9 +2805,15 @@ class WorkflowStore:
         conversation_id: str,
         summary: str | None = None,
         architecture_notes: str | None = None,
+        product_alignment_notes: str | None = None,
+        ops_readiness_notes: str | None = None,
+        simpler_alternative_considered: str | None = None,
         alternatives: list[str] | None = None,
+        pre_mortem: list[str] | None = None,
+        ux_edge_cases: list[str] | None = None,
         findings: list[dict[str, Any]] | None = None,
         decision: str | None = None,
+        require_product_ops_rubric: bool = False,
     ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         cid = (conversation_id or "").strip()[:128]
@@ -2748,7 +2832,12 @@ class WorkflowStore:
 
             eff_summary = redact_secrets(summary.strip())[:1500] if summary is not None else str(prev.get("summary") or "")
             eff_arch = redact_secrets(architecture_notes.strip())[:2500] if architecture_notes is not None else str(prev.get("architecture_notes") or "")
+            eff_prod = redact_secrets(product_alignment_notes.strip())[:2000] if product_alignment_notes is not None else str(prev.get("product_alignment_notes") or "")
+            eff_ops = redact_secrets(ops_readiness_notes.strip())[:2000] if ops_readiness_notes is not None else str(prev.get("ops_readiness_notes") or "")
+            eff_simpler = redact_secrets(simpler_alternative_considered.strip())[:1000] if simpler_alternative_considered is not None else str(prev.get("simpler_alternative_considered") or "")
             eff_alts = _sanitize_str_list(alternatives)[:15] if alternatives is not None else list(prev.get("alternatives") or [])
+            eff_premortem = _sanitize_str_list(pre_mortem, max_items=15, max_len=350) if pre_mortem is not None else list(prev.get("pre_mortem") or [])
+            eff_ux = _sanitize_str_list(ux_edge_cases, max_items=15, max_len=300) if ux_edge_cases is not None else list(prev.get("ux_edge_cases") or [])
 
             if findings is not None:
                 norm_findings: list[dict[str, Any]] = []
@@ -2794,19 +2883,50 @@ class WorkflowStore:
                     ),
                 }
 
+            missing_lenses: list[str] = []
+            if not eff_prod:
+                missing_lenses.append("product_alignment_notes")
+            if not eff_premortem:
+                missing_lenses.append("pre_mortem")
+            if not eff_ux:
+                missing_lenses.append("ux_edge_cases")
+            if not eff_ops:
+                missing_lenses.append("ops_readiness_notes")
+
+            if require_product_ops_rubric and eff_decision == "approved":
+                required_missing = [m for m in ("product_alignment_notes", "pre_mortem", "ops_readiness_notes") if m in missing_lenses]
+                if required_missing:
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "missing_rubric_fields": required_missing,
+                        "error": (
+                            "Cannot approve critique with require_product_ops_rubric=true while Product/Ops fields are empty: "
+                            f"{required_missing}. Document owner/customer alignment, Day-2 ops readiness, and at least one pre-mortem failure scenario."
+                        ),
+                    }
+
             if existing is None:
                 conn.execute(
                     """
                     INSERT INTO lifecycle_critiques
-                    (conversation_id, project_dir, summary, architecture_notes, alternatives_json, findings_json, decision, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (conversation_id, project_dir, summary, architecture_notes,
+                     product_alignment_notes, ops_readiness_notes, simpler_alternative_considered,
+                     alternatives_json, pre_mortem_json, ux_edge_cases_json, findings_json,
+                     decision, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cid,
                         norm_dir,
                         eff_summary,
                         eff_arch,
+                        eff_prod,
+                        eff_ops,
+                        eff_simpler,
                         json.dumps(eff_alts),
+                        json.dumps(eff_premortem),
+                        json.dumps(eff_ux),
                         json.dumps(eff_findings),
                         eff_decision,
                         now,
@@ -2817,13 +2937,21 @@ class WorkflowStore:
                 conn.execute(
                     """
                     UPDATE lifecycle_critiques
-                    SET summary = ?, architecture_notes = ?, alternatives_json = ?, findings_json = ?, decision = ?, updated_at = ?
+                    SET summary = ?, architecture_notes = ?,
+                        product_alignment_notes = ?, ops_readiness_notes = ?, simpler_alternative_considered = ?,
+                        alternatives_json = ?, pre_mortem_json = ?, ux_edge_cases_json = ?,
+                        findings_json = ?, decision = ?, updated_at = ?
                     WHERE conversation_id = ?
                     """,
                     (
                         eff_summary,
                         eff_arch,
+                        eff_prod,
+                        eff_ops,
+                        eff_simpler,
                         json.dumps(eff_alts),
+                        json.dumps(eff_premortem),
+                        json.dumps(eff_ux),
                         json.dumps(eff_findings),
                         eff_decision,
                         now,
@@ -2835,9 +2963,14 @@ class WorkflowStore:
             lc = self._lifecycle_summary_conn(conn, cid)
         finally:
             conn.close()
+        blindspot_warnings = [
+            f"Missing Product/Ops lens '{m}' — consider documenting it before coding to avoid product or Day-2 operational blindspots."
+            for m in missing_lenses
+        ]
         return {
             "ok": True,
             "critique": lc["critique"],
+            "blindspot_warnings": blindspot_warnings,
             "lifecycle": lc,
             "next_action": build_next_action(
                 action="implement" if lc["critique_passed"] else "resolve_critique",

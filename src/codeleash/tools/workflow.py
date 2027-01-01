@@ -1056,9 +1056,13 @@ def _handle_spec_upsert(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         project_dir=project_dir,
         conversation_id=conversation_id,
         problem_statement=args.get("problem_statement"),
+        customer_value=args.get("customer_value"),
+        owner_outcome=args.get("owner_outcome"),
         goals=args.get("goals") if isinstance(args.get("goals"), list) else None,
         non_goals=args.get("non_goals") if isinstance(args.get("non_goals"), list) else None,
         constraints=args.get("constraints") if isinstance(args.get("constraints"), list) else None,
+        unhappy_paths=args.get("unhappy_paths") if isinstance(args.get("unhappy_paths"), list) else None,
+        ops_constraints=args.get("ops_constraints") if isinstance(args.get("ops_constraints"), list) else None,
         acceptance_criteria=args.get("acceptance_criteria") if isinstance(args.get("acceptance_criteria"), list) else None,
         status=args.get("status"),
         approved_by=args.get("approved_by"),
@@ -1083,9 +1087,15 @@ def _handle_critique_record(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         conversation_id=conversation_id,
         summary=args.get("summary"),
         architecture_notes=args.get("architecture_notes"),
+        product_alignment_notes=args.get("product_alignment_notes"),
+        ops_readiness_notes=args.get("ops_readiness_notes"),
+        simpler_alternative_considered=args.get("simpler_alternative_considered"),
         alternatives=args.get("alternatives") if isinstance(args.get("alternatives"), list) else None,
+        pre_mortem=args.get("pre_mortem") if isinstance(args.get("pre_mortem"), list) else None,
+        ux_edge_cases=args.get("ux_edge_cases") if isinstance(args.get("ux_edge_cases"), list) else None,
         findings=args.get("findings") if isinstance(args.get("findings"), list) else None,
         decision=args.get("decision"),
+        require_product_ops_rubric=bool(args.get("require_product_ops_rubric", False)),
     )
     if auto_created and isinstance(res, dict):
         res["auto_created_conversation"] = True
@@ -1391,10 +1401,16 @@ def register(registry: Registry) -> None:
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_plan_validate,
     )
+    _register_governance_tools(registry)
+    _register_handoff_tools(registry)
+
+
+def _register_governance_tools(registry: Registry) -> None:
     registry.register_tool(
         name="spec_upsert",
         description=(
-            "Create or update the Requirements Spec & Acceptance Criteria for a conversation (Phase 1 governance). "
+            "Create or update the Product & Requirements Spec + Acceptance Criteria for a conversation (Phase 1 governance). "
+            "Captures customer_value, owner_outcome, unhappy_paths, ops_constraints, and testable Acceptance Criteria. "
             "Blocks status='approved' unless at least one testable Acceptance Criterion is defined."
         ),
         input_schema={
@@ -1403,9 +1419,27 @@ def register(registry: Registry) -> None:
                 "project_dir": {"type": "string"},
                 "conversation_id": {"type": "string", "description": "Conversation ID (falls back to _meta.conversationId)."},
                 "problem_statement": {"type": "string"},
+                "customer_value": {
+                    "type": "string",
+                    "description": "Concrete end-user/customer value delivered (in user mental model, not internal engineering terms).",
+                },
+                "owner_outcome": {
+                    "type": "string",
+                    "description": "Business/product owner outcome or metric this change advances.",
+                },
                 "goals": {"type": "array", "items": {"type": "string"}},
                 "non_goals": {"type": "array", "items": {"type": "string"}},
                 "constraints": {"type": "array", "items": {"type": "string"}},
+                "unhappy_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "End-user unhappy paths to handle cleanly (empty state, offline/slow network, denied permission, legacy data, retries).",
+                },
+                "ops_constraints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Real-world Day-2 operational constraints (deploy/upgrade compatibility, rollback, timeouts, cost/quota, observability).",
+                },
                 "acceptance_criteria": {
                     "type": "array",
                     "items": {
@@ -1432,8 +1466,10 @@ def register(registry: Registry) -> None:
     registry.register_tool(
         name="critique_record",
         description=(
-            "Record an adversarial Technical Critique & risk review before coding (Phase 2 governance). "
-            "Fail-closed: refuses decision='approved' while any severity='blocker' finding remains status='open'."
+            "Record an adversarial Product, Operations & Technical Critique before coding (Phase 2 governance). "
+            "Captures owner/customer alignment, Day-2 ops readiness, UX edge cases, simpler alternatives, and Pre-Mortem failure modes. "
+            "Fail-closed: refuses decision='approved' while any severity='blocker' finding remains status='open' "
+            "(and when require_product_ops_rubric=true, requires product_alignment_notes, pre_mortem, and ops_readiness_notes)."
         ),
         input_schema={
             "type": "object",
@@ -1442,7 +1478,29 @@ def register(registry: Registry) -> None:
                 "conversation_id": {"type": "string"},
                 "summary": {"type": "string"},
                 "architecture_notes": {"type": "string"},
+                "product_alignment_notes": {
+                    "type": "string",
+                    "description": "How this design serves the owner's product goal and customer mental model (and why it's not over-engineered).",
+                },
+                "ops_readiness_notes": {
+                    "type": "string",
+                    "description": "Day-2 operational reality: upgrade/migration safety, rollback path, resource/timeout limits, observability.",
+                },
+                "simpler_alternative_considered": {
+                    "type": "string",
+                    "description": "The simplest alternative (including no-code/config/reuse) considered and why it was accepted or rejected.",
+                },
                 "alternatives": {"type": "array", "items": {"type": "string"}},
+                "pre_mortem": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Pre-Mortem scenarios: assume this broke in production 2 weeks after shipping — top concrete ways it failed.",
+                },
+                "ux_edge_cases": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "End-user edge/unhappy-path states checked (empty state, error recovery, mobile/desktop, legacy data).",
+                },
                 "findings": {
                     "type": "array",
                     "items": {
@@ -1459,6 +1517,11 @@ def register(registry: Registry) -> None:
                     },
                 },
                 "decision": {"type": "string", "enum": list(CRITIQUE_DECISIONS)},
+                "require_product_ops_rubric": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, blocks decision='approved' unless product_alignment_notes, pre_mortem, and ops_readiness_notes are provided.",
+                },
             },
             "required": ["project_dir"],
         },
@@ -1497,7 +1560,6 @@ def register(registry: Registry) -> None:
         annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_acceptance_verify,
     )
-    _register_handoff_tools(registry)
 
 
 def _register_handoff_tools(registry: Registry) -> None:
