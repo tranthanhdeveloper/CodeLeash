@@ -86,6 +86,21 @@ def _handle_telemetry_report(args: dict[str, Any], ctx: ToolContext) -> dict[str
     return {"ok": True, **report}
 
 
+def _handle_token_savings_report(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+    from ..token_meter import compute_token_savings_report
+
+    window_days = max(1, min(int(args.get("window_days", 14)), 90))
+    raw_dir = str(args.get("project_dir") or "").strip()
+    resolved = ctx.guard.resolve_dir(raw_dir) if raw_dir else None
+    include_claude = bool(args.get("include_claude_logs", False))
+    return compute_token_savings_report(
+        ctx.config.audit_log_path,
+        window_days=window_days,
+        project_dir=resolved,
+        include_claude_logs=include_claude,
+    )
+
+
 def _handle_server_logs(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     source = str(args.get("source") or "audit").strip().lower()
     if source not in {"audit", "server", "dashboard"}:
@@ -195,6 +210,28 @@ def register(registry: Registry) -> None:
         },
         annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         handler=_handle_telemetry_report,
+    )
+    registry.register_tool(
+        name="token_savings_report",
+        description=(
+            "Read-only Token Savings & ROI report: deterministic byte-measured savings (outline, scoped_read, "
+            "log compression, diff filtering, --profile auto schema overhead), separately tracked avoided rework, "
+            "and optional comparison against local Claude Code JSONL session logs."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "window_days": {"type": "integer", "default": 14, "description": "Rolling window in days (1-90)."},
+                "project_dir": {"type": "string", "description": "Optional project_dir filter."},
+                "include_claude_logs": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also scan ~/.claude/projects/*/*.jsonl to compare real Claude Code token usage.",
+                },
+            },
+        },
+        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        handler=_handle_token_savings_report,
     )
     registry.register_tool(
         name="server_logs",

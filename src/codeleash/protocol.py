@@ -104,6 +104,31 @@ class MCPServer:
         self._disabled_toolsets: set[str] = set()
         self._active_phase: str = normalize_phase(config.workflow_phase)
         self._lock_phase: bool = bool(config.lock_phase)
+        self._schema_bytes_cache: dict[tuple[Any, ...], tuple[int, int]] = {}
+
+    def _schema_byte_sizes(self, registry: Registry) -> tuple[int, int]:
+        """Return cached (active_schema_bytes, full_schema_bytes) for token metering."""
+        with self._reload_lock:
+            key = (
+                id(registry),
+                self._active_profile,
+                self._active_phase,
+                tuple(sorted(self._extra_toolsets)),
+                tuple(sorted(self._disabled_toolsets)),
+            )
+            cached = self._schema_bytes_cache.get(key)
+            if cached is not None:
+                return cached
+        full_bytes = len(json.dumps(registry.list_tools(), ensure_ascii=False).encode("utf-8"))
+        active_names = self._active_tool_names(registry)
+        active_bytes = len(
+            json.dumps(registry.list_tools(allowed_names=active_names), ensure_ascii=False).encode("utf-8")
+        )
+        with self._reload_lock:
+            if len(self._schema_bytes_cache) > 16:
+                self._schema_bytes_cache.clear()
+            self._schema_bytes_cache[key] = (active_bytes, full_bytes)
+        return active_bytes, full_bytes
 
     def _active_tool_names(self, registry: Registry) -> set[str]:
         with self._reload_lock:
@@ -676,8 +701,10 @@ class MCPServer:
                 raw_blocks = payload.get("_mcp_content")
                 if isinstance(raw_blocks, list):
                     extra_blocks = [b for b in raw_blocks if isinstance(b, dict)]
+            response_text = json.dumps(clean_payload, indent=2, ensure_ascii=False)
+            response_bytes = len(response_text.encode("utf-8"))
             content_blocks: list[dict[str, Any]] = [
-                {"type": "text", "text": json.dumps(clean_payload, indent=2, ensure_ascii=False)}
+                {"type": "text", "text": response_text}
             ]
             content_blocks.extend(extra_blocks)
             self.send_result(
@@ -730,6 +757,21 @@ class MCPServer:
                     for flag in ("allow_violations", "skip_quality_gate", "force"):
                         if arguments.get(flag) is True:
                             audit_entry[flag] = True
+                try:
+                    from .token_meter import measure_tool_call_savings
+
+                    active_sb, full_sb = self._schema_byte_sizes(registry)
+                    meter = measure_tool_call_savings(
+                        name,
+                        arguments if isinstance(arguments, dict) else {},
+                        locals().get("clean_payload"),
+                        int(locals().get("response_bytes") or 0),
+                        active_schema_bytes=active_sb,
+                        full_schema_bytes=full_sb,
+                    )
+                    audit_entry.update(meter)
+                except Exception:
+                    pass
                 self.runner.write_audit(audit_entry)
             except Exception:
                 pass
