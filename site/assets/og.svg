@@ -35,13 +35,13 @@
   <text x="88" y="328" fill="#34D399" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="64" font-weight="800" letter-spacing="-0.03em">CodeLeash enforces.</text>
 
   <!-- Subtitle -->
-  <text x="88" y="392" fill="#94A3B8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="400">Fail-closed macOS MCP server for Gemini, Claude, Codex &amp; Cursor.</text>
-  <text x="88" y="428" fill="#64748B" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="400">Pure Python 3.9+ stdlib · Mandatory Subagent Review · Atomic 30-File Patching · Mission Control UI</text>
+  <text x="88" y="392" fill="#94A3B8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="400">Fail-closed MCP execution harness for Gemini, Claude, Codex &amp; Cursor.</text>
+  <text x="88" y="428" fill="#64748B" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="400">Pure Python 3.9+ stdlib · Subagent Review · Atomic Patching · Token ROI &amp; Duplicate Prevention</text>
 
   <!-- Metrics Strip -->
   <g transform="translate(88 476)">
     <rect width="232" height="70" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
-    <text x="20" y="32" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">108 Tools</text>
+    <text x="20" y="32" fill="#F8FAFC" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">118 Tools</text>
     <text x="20" y="54" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14">13 Resources · 5 Prompts</text>
 
     <rect x="252" width="232" height="70" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
@@ -49,7 +49,7 @@
     <text x="272" y="54" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14">Pure Python 3.9+ stdlib</text>
 
     <rect x="504" width="232" height="70" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
-    <text x="524" y="32" fill="#818CF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">191 Tests</text>
+    <text x="524" y="32" fill="#818CF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">253 Tests</text>
     <text x="524" y="54" fill="#94A3B8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14">Fail-closed verified</text>
 
     <rect x="756" width="268" height="70" rx="14" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>

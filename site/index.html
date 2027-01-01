@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CodeLeash — Fail-Closed macOS MCP Server for AI Agents</title>
-  <meta name="description" content="100% local, zero-dependency Python macOS MCP server (MIT, 108 tools) with independent subagent review, atomic patching, and repo guards for Gemini, Claude &amp; Cursor." />
+  <meta name="description" content="100% local, zero-dependency Python MCP execution harness (MIT, 118 tools, 253 tests) with independent subagent review, atomic patching, passive token ROI meter, and duplicate code prevention." />
   <meta name="author" content="Trần Văn Thành" />
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
   <meta name="theme-color" content="#07090f" />
@@ -17,7 +17,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="CodeLeash" />
   <meta property="og:title" content="CodeLeash — Fail-Closed macOS MCP Server for AI Agents" />
-  <meta property="og:description" content="100% local, zero-dependency macOS MCP server (MIT, 108 tools) that turns Gemini, Claude, Codex, and Cursor into disciplined fail-closed engineering workflows." />
+  <meta property="og:description" content="100% local, zero-dependency MCP execution harness (MIT, 118 tools, 253 tests) with independent subagent review, atomic patching, passive token ROI meter, and duplicate code prevention." />
   <meta property="og:url" content="https://codeleash.tranvanthanh.com/" />
   <meta property="og:image" content="/assets/og.svg" />
   <meta property="og:image:type" content="image/svg+xml" />
@@ -28,7 +28,7 @@
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="CodeLeash — Fail-Closed macOS MCP Server for AI Agents" />
-  <meta name="twitter:description" content="Pure Python 3.9+ stdlib, 0 dependencies, 108 MCP tools, mandatory independent subagent code review, atomic 30-file batch patching, and Mission Control UI." />
+  <meta name="twitter:description" content="Pure Python 3.9+ stdlib, 0 deps, 118 MCP tools, 253 tests, independent subagent review, atomic 30-file patching, passive Token ROI &amp; Duplicate Code Prevention, and Mission Control UI." />
   <meta name="twitter:image" content="/assets/og.svg" />
 
   <!-- Typography (non-blocking display=swap) -->
@@ -49,7 +49,7 @@
         "downloadUrl": "https://github.com/tranthanhdeveloper/CodeLeash/releases/latest",
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "Model Context Protocol (MCP) Server",
-        "operatingSystem": "macOS",
+        "operatingSystem": "macOS, Linux, WSL2",
         "softwareVersion": "4.4.0",
         "programmingLanguage": "Python 3.9+ (Standard Library Only)",
         "license": "https://opensource.org/licenses/MIT",
@@ -59,16 +59,18 @@
           "price": "0",
           "priceCurrency": "USD"
         },
-        "description": "100% local, zero-dependency open-source MIT macOS MCP server (pure Python 3.9+ stdlib, 108 tools, 13 resources, 5 prompts, 191 passing tests) enforcing fail-closed engineering gates, mandatory independent subagent code review, transactional 30-file patching, 4-layer repo context, and native Xcode/Docker/Git pipelines for AI coding agents.",
+        "description": "100% local, zero-dependency open-source MIT MCP execution harness & CI compliance gate (pure Python 3.9+ stdlib, 118 tools, 13 resources, 5 prompts, 253 passing tests) enforcing fail-closed engineering gates, mandatory independent subagent code review, transactional 30-file patching, 4-layer repo context, passive Token ROI & Duplicate Code Prevention telemetry, and A/B token benchmarks.",
         "featureList": [
-          "108 MCP Tools, 13 Live MCP Resources, and 5 Built-in MCP Prompts over JSON-RPC 2.0 stdio",
+          "118 MCP Tools (--profile auto lean loading), 13 Live MCP Resources, and 5 Built-in MCP Prompts over JSON-RPC 2.0 stdio",
           "Zero external dependencies — pure Python 3.9+ standard library",
+          "Passive Token Savings Meter (token_savings_report, --token-report, --with-claude-logs) & Controlled A/B Token Benchmark Harness",
+          "Quantitative Duplicate Code Prevention tracking (duplicate warnings, blocks & proactive find_reusable lookups) in CLI and Dashboard",
           "4-Layer Per-Repo Context Engine with deterministic fail-closed operational guards",
           "Mandatory Independent Subagent Code Review Gate blocking git_push and github_pr_create",
           "Transactional apply_batch_patch across up to 30 files with automatic rollback on compliance violations",
           "Anti-Rot Bug Memory anchored to files and symbols with 60-day staleness pruning",
-          "Unsandboxed macOS LaunchAgent daemon for Xcode, iOS Simulator, Docker, Git, and GitHub CLI",
-          "Mission Control local Web UI dashboard with live SVG Workflow and Task DAGs"
+          "Unsandboxed macOS LaunchAgent daemon for Xcode, iOS Simulator, Docker, Git, and GitHub CLI, plus Linux/WSL2 & headless CI",
+          "Mission Control local Web UI dashboard with live SVG Workflow/Task DAGs and 14-day Token ROI & Duplicates Caught telemetry"
         ],
         "author": {
           "@type": "Person",
@@ -182,6 +184,14 @@
               "@type": "Answer",
               "text": "No. The Smart Tiered Lifecycle Gate introduces zero ceremony for trivial 1–2 file fixes while automatically activating Spec, Adversarial Critique, Acceptance Verification, and Compliance Gates on larger multi-file or architectural changes."
             }
+          },
+          {
+            "@type": "Question",
+            "name": "How does CodeLeash measure Token ROI and Duplicate Code Prevention?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Every MCP tool call passively records byte and token savings (schema savings via --profile auto, compact outlines, filtered diffs, and parsed failures) plus duplicate code prevention events (code-reuse-duplicate warnings, blocks, and proactive find_reusable lookups) directly in audit.jsonl with zero SQLite migrations. View 14-day ROI via token_savings_report, codeleash --token-report, the Mission Control Token ROI & Savings card, or run controlled A/B comparisons with scripts/ab_token_benchmark.py."
+            }
           }
         ]
       },
@@ -282,7 +292,7 @@
           </div>
           <h1 id="hero-title">Prompts beg.<br /><span class="gradient-text">CodeLeash enforces.</span></h1>
           <p class="hero-lead">
-            A <strong>100% local, zero-dependency MCP execution harness &amp; CI compliance gate</strong> that turns AI coding agents into disciplined, fail-closed engineering workflows—with <code>--profile auto</code> lean tool loading, mandatory independent subagent code review, transactional 30-file patching, 2-retry human escalation, and a live Mission Control dashboard.
+            A <strong>100% local, zero-dependency MCP execution harness &amp; CI compliance gate</strong> that turns AI coding agents into disciplined, fail-closed engineering workflows—with <code>--profile auto</code> lean tool loading, mandatory independent subagent code review, transactional 30-file patching, passive <strong>Token ROI &amp; Duplicate Code Prevention</strong> telemetry, and a live Mission Control dashboard.
           </p>
           <div class="hero-ctas">
             <a class="btn btn-primary" href="https://github.com/tranthanhdeveloper/CodeLeash/releases/latest" target="_blank" rel="noopener noreferrer">Download v4.4.0 ↗</a>
@@ -351,7 +361,7 @@
     <section class="stats-band" aria-label="Verified CodeLeash v4.4.0 metrics">
       <div class="container stats-grid">
         <div class="stat-card">
-          <div class="stat-value">117</div>
+          <div class="stat-value">118</div>
           <div class="stat-label">MCP Tools (<code>--profile auto</code>) · 13 Resources · 5 Prompts</div>
         </div>
         <div class="stat-card">
@@ -359,7 +369,7 @@
           <div class="stat-label">Pure Python 3.9+ Standard Library</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value indigo">246</div>
+          <div class="stat-value indigo">253</div>
           <div class="stat-label">Passing Automated Tests</div>
         </div>
         <div class="stat-card">
@@ -427,7 +437,12 @@
               <tr>
                 <td>Opaque agent progress</td>
                 <td><span class="badge-fail">Guessing</span>No visibility into active tasks, gate failures, or background logs.</td>
-                <td><span class="badge-pass">Observable</span>Mission Control Web UI (<code>127.0.0.1:47822</code>) renders live SVG Workflow/Task DAGs, 14-day gate telemetry, and O(1) log tails.</td>
+                <td><span class="badge-pass">Observable</span>Mission Control Web UI (<code>127.0.0.1:47822</code>) renders live SVG Workflow/Task DAGs, 14-day Token ROI &amp; Duplicates Caught telemetry, and O(1) log tails.</td>
+              </tr>
+              <tr>
+                <td>Silent token burn &amp; duplicate code</td>
+                <td><span class="badge-fail">Blind</span>No measurement of MCP token waste or how often agents reinvent existing helpers.</td>
+                <td><span class="badge-pass">Measured</span>Passive Token Savings Meter (<code>token_savings_report</code>, <code>--token-report</code>), Duplicate Code Prevention tracking (warns, blocks &amp; <code>find_reusable</code>), and A/B benchmark harness.</td>
               </tr>
               <tr>
                 <td>Heavy runtime overhead</td>
@@ -477,7 +492,7 @@
             <!-- Column 2: CodeLeash Core + 4 Gates -->
             <rect x="284" y="20" width="440" height="300" rx="18" fill="#0B1324" stroke="#4F46E5" stroke-width="1.8"/>
             <text x="306" y="52" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">02 · CODELEASH CORE (PYTHON 3.9+ STDLIB · 0 DEPS)</text>
-            <text x="306" y="76" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="17" font-weight="700">108 Tools · 13 Resources · 5 Prompts · SQLite WAL</text>
+            <text x="306" y="76" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="17" font-weight="700">118 Tools · 13 Resources · 5 Prompts · SQLite WAL</text>
 
             <!-- 4 Gate Boxes -->
             <rect x="306" y="96" width="192" height="92" rx="12" fill="#080C15" stroke="#1E293B"/>
@@ -517,7 +532,7 @@
             <rect x="784" y="200" width="280" height="106" rx="16" fill="#0F172A" stroke="#38BDF8" stroke-width="1.5"/>
             <text x="804" y="228" fill="#38BDF8" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">04 · MISSION CONTROL UI</text>
             <text x="804" y="252" fill="#F8FAFC" font-family="Inter, sans-serif" font-size="15" font-weight="700">127.0.0.1:47822 (CSRF Protected)</text>
-            <text x="804" y="278" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">Live SVG DAGs · 14d Gate Telemetry</text>
+            <text x="804" y="278" fill="#94A3B8" font-family="Inter, sans-serif" font-size="12">Live SVG DAGs · Token ROI &amp; Dupes</text>
           </svg>
         </div>
       </div>
@@ -580,13 +595,24 @@
             </ul>
           </article>
 
+          <article class="cap-card wide">
+            <span class="cap-tag">Quantitative ROI &amp; Benchmarks</span>
+            <h3>Passive Token Savings Meter, Duplicate Code Prevention &amp; A/B Benchmark Harness</h3>
+            <p>Prove real engineering ROI with zero external telemetry services and zero SQLite schema migrations—recorded passively in <code>audit.jsonl</code> on every tool call:</p>
+            <ul class="cap-list">
+              <li><strong>Passive Token Savings Meter:</strong> Tracks schema byte/token savings from <code>--profile auto</code>, compact outlines, filtered diffs, and parsed failures via <code>token_savings_report</code>, <code>--token-report</code>, and <code>--with-claude-logs</code>.</li>
+              <li><strong>Duplicate Code Prevention Metrics:</strong> Quantifies every <code>code-reuse-duplicate</code> warning and compliance block alongside proactive <code>find_reusable</code> lookups—broken down per repository (<code>by_repo</code>) and surfaced in the Dashboard's <strong>Duplicates Caught</strong> box.</li>
+              <li><strong>Controlled A/B Benchmark Harness:</strong> Run reproducible baseline vs. CodeLeash token benchmarks across Claude Code and Antigravity via <code>scripts/ab_token_benchmark.py</code> (including <code>--mock</code>, <code>--prepare-antigravity-bundle</code>, and <code>--compare</code>).</li>
+            </ul>
+          </article>
+
           <article class="cap-card wide mc-card">
             <div class="mc-header">
               <div>
                 <span class="cap-tag">Observability</span>
                 <h3>Mission Control Web Dashboard (<code>codeleash --dashboard</code>)</h3>
                 <p>
-                  Detached, CSRF-protected local dashboard on <code>127.0.0.1:47822</code> rendering live SVG Workflow &amp; Task DAGs, the 4-Phase Lifecycle Stepper, per-repo operational guards, 14-day Gate Telemetry, and O(1) background job log tails.
+                  Detached, CSRF-protected local dashboard on <code>127.0.0.1:47822</code> rendering live SVG Workflow &amp; Task DAGs, the 4-Phase Lifecycle Stepper, per-repo operational guards, 14-day <strong>Token ROI &amp; Duplicates Caught</strong> telemetry, and O(1) background job log tails.
                 </p>
               </div>
               <div class="mc-pill-row">
@@ -653,7 +679,7 @@
 
                 <!-- Node 2b: Tests -->
                 <rect x="210" y="216" width="142" height="52" rx="9" fill="#080C15" stroke="#34D399" stroke-width="1.4"/>
-                <text x="221" y="234" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="10">PASS · 191/191</text>
+                <text x="221" y="234" fill="#34D399" font-family="JetBrains Mono, monospace" font-size="10">PASS · 253/253</text>
                 <text x="221" y="251" fill="#F1F5F9" font-family="Inter, sans-serif" font-size="12" font-weight="600">run_verify / pytest</text>
                 <text x="221" y="262" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">LaunchAgent job</text>
 
@@ -687,8 +713,8 @@
                 <text x="718" y="126" fill="#34D399" font-family="Inter, sans-serif" font-size="18" font-weight="800">98.4%</text>
 
                 <rect x="862" y="86" width="142" height="52" rx="8" fill="#080C15" stroke="#1E293B"/>
-                <text x="872" y="104" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">BLOCKED RISKS</text>
-                <text x="872" y="126" fill="#FBBF24" font-family="Inter, sans-serif" font-size="18" font-weight="800">12 caught</text>
+                <text x="872" y="104" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">DUPES CAUGHT</text>
+                <text x="872" y="126" fill="#FBBF24" font-family="Inter, sans-serif" font-size="18" font-weight="800">12 blocked</text>
 
                 <!-- 14-day Bar Chart -->
                 <text x="708" y="160" fill="#94A3B8" font-family="JetBrains Mono, monospace" font-size="9.5">DAILY VERIFIED TOOL RUNS (14D)</text>
@@ -717,36 +743,36 @@
       </div>
     </section>
 
-    <!-- Interactive 108-Tool Catalog -->
+    <!-- Interactive 118-Tool Catalog -->
     <section id="tools" class="section" aria-labelledby="tools-title">
       <div class="container">
         <div class="section-header">
           <p class="section-kicker">Complete MCP Surface</p>
-          <h2 id="tools-title">108 MCP Tools, 13 Live Resources &amp; 5 Built-in Prompts</h2>
+          <h2 id="tools-title">118 MCP Tools, 13 Live Resources &amp; 5 Built-in Prompts</h2>
           <p class="section-desc">
-            Filter by workflow domain or search any tool name. Every tool is statically indexed for developers and AI search engines.
+            Filter by workflow domain or search any tool name. Every tool is statically indexed for developers and AI search engines—with <code>--profile auto</code> loading only the stack toolsets your repo needs.
           </p>
         </div>
 
         <!-- Visual Tool Surface Breakdown Bar -->
-        <div class="tool-dist-card" aria-label="108 MCP Tools breakdown by domain">
+        <div class="tool-dist-card" aria-label="118 MCP Tools breakdown by domain">
           <div class="tool-dist-head">
-            <span class="tool-dist-title">108 MCP Tools Distribution by Engineering Domain</span>
+            <span class="tool-dist-title">118 MCP Tools Distribution by Engineering Domain</span>
             <span class="tool-dist-meta">Pure Python 3.9+ Stdlib · 11 Groups</span>
           </div>
-          <div class="tool-dist-bar" role="img" aria-label="Editing & Git/GitHub 28%, Xcode/Docker/Node 24%, Governance & Context 21%, Workflows & Runtime 18%, Inspection & Search 9%">
-            <span class="dist-seg seg-indigo" style="width: 28%" title="Editing &amp; Git/GitHub: 30 tools"></span>
-            <span class="dist-seg seg-emerald" style="width: 24%" title="Xcode, Docker &amp; Node: 26 tools"></span>
-            <span class="dist-seg seg-sky" style="width: 21%" title="Governance, Context &amp; Review: 23 tools"></span>
-            <span class="dist-seg seg-amber" style="width: 18%" title="Workflows, Jobs &amp; Runtime: 19 tools"></span>
-            <span class="dist-seg seg-rose" style="width: 9%" title="Code Search &amp; Impact: 10 tools"></span>
+          <div class="tool-dist-bar" role="img" aria-label="Workflows, Handoff & Runtime 31%, Editing & Git/GitHub 25%, Xcode/Docker/Node 20%, Governance & Review 13%, Inspection & Search 11%">
+            <span class="dist-seg seg-amber" style="width: 31%" title="Workflows, Handoff, Telemetry &amp; Runtime: 37 tools"></span>
+            <span class="dist-seg seg-indigo" style="width: 25%" title="Editing &amp; Git/GitHub: 30 tools"></span>
+            <span class="dist-seg seg-emerald" style="width: 20%" title="Xcode, Docker &amp; Node: 23 tools"></span>
+            <span class="dist-seg seg-sky" style="width: 13%" title="Governance, Context &amp; Review: 15 tools"></span>
+            <span class="dist-seg seg-rose" style="width: 11%" title="Inspection &amp; Code Intelligence: 13 tools"></span>
           </div>
           <div class="tool-dist-legend">
+            <span><i class="dot seg-amber"></i>Workflows &amp; Runtime <strong>37</strong></span>
             <span><i class="dot seg-indigo"></i>Editing &amp; Git/GitHub <strong>30</strong></span>
-            <span><i class="dot seg-emerald"></i>Xcode / Docker / Node <strong>26</strong></span>
-            <span><i class="dot seg-sky"></i>Governance &amp; Review <strong>23</strong></span>
-            <span><i class="dot seg-amber"></i>Workflows &amp; Runtime <strong>19</strong></span>
-            <span><i class="dot seg-rose"></i>Inspection &amp; Search <strong>10</strong></span>
+            <span><i class="dot seg-emerald"></i>Xcode / Docker / Node <strong>23</strong></span>
+            <span><i class="dot seg-sky"></i>Governance &amp; Review <strong>15</strong></span>
+            <span><i class="dot seg-rose"></i>Inspection &amp; Search <strong>13</strong></span>
           </div>
         </div>
 
@@ -801,7 +827,7 @@
           <article class="tool-group" data-tool-group data-category="code">
             <div class="tool-group-head">
               <h3>Surgical Editor &amp; Safe Git Operations</h3>
-              <span class="tool-count">15 tools</span>
+              <span class="tool-count">17 tools</span>
             </div>
             <p>Atomic single and 30-file batch patches, checkpoints, rollback, and fail-closed Git operations.</p>
             <div class="tool-chips">
@@ -820,13 +846,15 @@
               <span class="tool-chip">git_restore</span>
               <span class="tool-chip">git_rm</span>
               <span class="tool-chip">git_mv</span>
+              <span class="tool-chip">git_remote</span>
+              <span class="tool-chip">git_init</span>
             </div>
           </article>
 
           <article class="tool-group" data-tool-group data-category="code">
             <div class="tool-group-head">
               <h3>GitHub Pull Requests, Issues &amp; CI</h3>
-              <span class="tool-count">12 tools</span>
+              <span class="tool-count">13 tools</span>
             </div>
             <p>Token-efficient PR diffs, CI failure parsing, issue tracking, and fail-closed PR merges via authenticated <code>gh</code>.</p>
             <div class="tool-chips">
@@ -838,6 +866,7 @@
               <span class="tool-chip">github_pr_create</span>
               <span class="tool-chip">github_pr_comment</span>
               <span class="tool-chip">github_pr_merge</span>
+              <span class="tool-chip">github_pr_close</span>
               <span class="tool-chip">github_ci_status</span>
               <span class="tool-chip">github_issue_list</span>
               <span class="tool-chip">github_issue_view</span>
@@ -848,9 +877,9 @@
           <article class="tool-group" data-tool-group data-category="code">
             <div class="tool-group-head">
               <h3>Workspace Reading &amp; Code Intelligence</h3>
-              <span class="tool-count">12 tools</span>
+              <span class="tool-count">13 tools</span>
             </div>
-            <p>Root-guarded file reads, native image blocks, ripgrep search, structural outlines, symbol blast-radius, and fast verification.</p>
+            <p>Root-guarded file reads, native image blocks, ripgrep search, structural outlines, symbol blast-radius, dynamic toolset switching, and fast verification.</p>
             <div class="tool-chips">
               <span class="tool-chip">list_allowed_roots</span>
               <span class="tool-chip">project_overview</span>
@@ -862,6 +891,7 @@
               <span class="tool-chip">get_file_outline</span>
               <span class="tool-chip">get_symbol_impact</span>
               <span class="tool-chip">find_reusable</span>
+              <span class="tool-chip">manage_toolsets</span>
               <span class="tool-chip">run_verify</span>
               <span class="tool-chip">server_diagnostics</span>
             </div>
@@ -869,10 +899,10 @@
 
           <article class="tool-group" data-tool-group data-category="runtime">
             <div class="tool-group-head">
-              <h3>Lifecycle, Workflows, Worktrees &amp; Tasks</h3>
-              <span class="tool-count">17 tools</span>
+              <h3>Lifecycle, Workflows, Handoff &amp; Worktrees</h3>
+              <span class="tool-count">20 tools</span>
             </div>
-            <p>4-phase governance, grounded DAG validation, isolated parallel Git worktrees, persistent conversations, and task tracking.</p>
+            <p>4-phase governance, grounded DAG validation, multi-tool Planner-to-Executor handoff leases, isolated parallel Git worktrees, persistent conversations, and task tracking.</p>
             <div class="tool-chips">
               <span class="tool-chip">plan_validate</span>
               <span class="tool-chip">spec_upsert</span>
@@ -887,6 +917,9 @@
               <span class="tool-chip">conversation_close</span>
               <span class="tool-chip">task_upsert</span>
               <span class="tool-chip">task_list</span>
+              <span class="tool-chip">task_claim</span>
+              <span class="tool-chip">task_handoff_submit</span>
+              <span class="tool-chip">plan_handoff_export</span>
               <span class="tool-chip">git_worktree_create</span>
               <span class="tool-chip">git_worktree_list</span>
               <span class="tool-chip">git_worktree_remove</span>
@@ -949,10 +982,10 @@
 
           <article class="tool-group" data-tool-group data-category="runtime">
             <div class="tool-group-head">
-              <h3>Async Jobs, Dev Services, Hot Reload &amp; GC</h3>
-              <span class="tool-count">14 tools</span>
+              <h3>Async Jobs, Telemetry, Token ROI &amp; Runtime</h3>
+              <span class="tool-count">17 tools</span>
             </div>
-            <p>Long-running background builds, declarative verification pipelines, managed dev servers, tool feedback, and hot server reload.</p>
+            <p>Long-running background builds, declarative verification pipelines, managed dev servers, gate telemetry, passive token ROI &amp; duplicate prevention reports, server logs, and hot reload.</p>
             <div class="tool-chips">
               <span class="tool-chip">job_start</span>
               <span class="tool-chip">job_status</span>
@@ -965,6 +998,9 @@
               <span class="tool-chip">service_logs</span>
               <span class="tool-chip">reload_server</span>
               <span class="tool-chip">workspace_gc</span>
+              <span class="tool-chip">telemetry_report</span>
+              <span class="tool-chip">token_savings_report</span>
+              <span class="tool-chip">server_logs</span>
               <span class="tool-chip">submit_tool_feedback</span>
               <span class="tool-chip">review_tool_feedback</span>
               <span class="tool-chip">update_feedback_status</span>
@@ -1022,6 +1058,7 @@ cd CodeLeash &amp;&amp; ./scripts/install.sh</code></pre>
               <pre id="code-dash"><code>~/.local/bin/codeleash --add-root /path/to/MyProject
 ~/.local/bin/codeleash --setup claude-code   # or cursor | codex | gemini | vscode | all
 ~/.local/bin/codeleash --ci-check .          # Headless Linux/macOS CI gate
+~/.local/bin/codeleash --token-report        # 14d Token ROI &amp; Duplicate Prevention
 ~/.local/bin/codeleash --dashboard           # 127.0.0.1:47822</code></pre>
             </div>
           </div>
@@ -1168,6 +1205,11 @@ cd CodeLeash &amp;&amp; ./scripts/install.sh</code></pre>
           <details class="faq-item">
             <summary>Does CodeLeash slow down simple 1-file fixes?</summary>
             <p>No. The Smart Tiered Lifecycle Gate introduces zero ceremony for trivial 1–2 file fixes while automatically activating Spec, Adversarial Critique, Acceptance Verification, and Compliance Gates on larger multi-file or architectural changes.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>How does CodeLeash measure Token ROI and Duplicate Code Prevention?</summary>
+            <p>Every MCP tool call passively records byte and token savings (schema savings via <code>--profile auto</code>, compact outlines, filtered diffs, and parsed failures) plus duplicate code prevention events (<code>code-reuse-duplicate</code> warnings, blocks, and proactive <code>find_reusable</code> lookups) directly in <code>audit.jsonl</code> with zero SQLite migrations. View 14-day ROI via <code>token_savings_report</code>, <code>codeleash --token-report</code>, the Mission Control <strong>Token ROI &amp; Savings</strong> card, or run controlled A/B comparisons with <code>scripts/ab_token_benchmark.py</code>.</p>
           </details>
         </div>
       </div>

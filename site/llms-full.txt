@@ -10,9 +10,9 @@ License: MIT (Open Source, $0 extra cost, 100% local on macOS, Linux, WSL2, and 
 CodeLeash is a 100% local, zero-dependency Model Context Protocol (MCP) execution harness and headless CI compliance gate written exclusively in pure Python 3.9+ standard library. Instead of relying on advisory system prompts or markdown rules that AI agents forget after context compaction, CodeLeash enforces deterministic, fail-closed engineering gates at the tool boundary across Gemini Desktop/CLI, Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, and VS Code Copilot.
 
 ## Verified v4.4.0 Metrics
-- MCP Surface: 117 MCP Tools (`--profile auto` lean loading), 13 Live MCP Resources, 5 Built-in MCP Prompts (JSON-RPC 2.0 stdio)
+- MCP Surface: 118 MCP Tools (`--profile auto` lean loading), 13 Live MCP Resources, 5 Built-in MCP Prompts (JSON-RPC 2.0 stdio)
 - External Dependencies: 0 (pure Python 3.9+ stdlib)
-- Automated Test Suite: 246 passing tests
+- Automated Test Suite: 253 passing tests
 - Verified Harness Latency: 6.98 ms 6-step workflow cycle, 29.29 ms post-edit auto-format hook, 2.19 ms 2-retry escalation budget, 6.90 ms 500-event trace audit, 0.03 ms policy freshness audit, 45.48 ms Quality Gate fingerprint, 152.62 ms hot reload
 - Transactional Patching: Up to 30 files atomically with instant compliance rollback
 - Platforms: macOS (LaunchAgent on 127.0.0.1:47821), Linux, WSL2, and headless GitHub Actions CI (`codeleash --ci-check .`)
@@ -34,19 +34,22 @@ CodeLeash is a 100% local, zero-dependency Model Context Protocol (MCP) executio
    - Runs xcodebuild, iOS Simulator (native MCP image blocks), swift test, docker compose, git, gh, and node scripts natively without desktop client sandbox timeouts.
    - Persistent background async jobs survive client restarts with clean os.killpg process-group teardown.
 5. Mission Control Web Dashboard (codeleash --dashboard):
-   - Detached local web UI showing live SVG Workflow & Task DAGs, 4-Phase Lifecycle Stepper, Per-Repo Operational Guards, 14-day Gate Telemetry & Tuning, and O(1) log tailing.
+   - Detached local web UI showing live SVG Workflow & Task DAGs, 4-Phase Lifecycle Stepper, Per-Repo Operational Guards, 14-day Token ROI & Duplicates Caught telemetry, Gate Telemetry & Tuning, and O(1) log tailing.
+6. Passive Token Savings Meter, Duplicate Code Prevention & A/B Benchmark Harness:
+   - Passively tracks schema/payload byte & token savings plus duplicate code prevention events (code-reuse-duplicate warnings, compliance blocks, and proactive find_reusable lookups) in audit.jsonl with zero SQLite migrations.
+   - Accessible via token_savings_report MCP tool, CLI flags (--token-report, --with-claude-logs, --token-compare, --json), Mission Control Dashboard Token ROI & Savings card, and controlled A/B benchmarking via scripts/ab_token_benchmark.py (Claude Code & Antigravity).
 
-## Tool Catalog (108 Tools)
+## Tool Catalog (118 Tools)
 - Context, Runbooks & Subagent Review (9): repo_context_get, repo_memory_upsert, repo_memory_list, repo_memory_delete, promote_memory_to_guard, repo_runbook_list, repo_runbook_get, subagent_review_prepare, subagent_review_record
 - Compliance, Policy & Bug Memory (6): check_compliance, init_policy, list_policies, record_bug_lesson, search_bug_lessons, promote_lesson_to_policy
-- Surgical Editor & Safe Git (15): apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect, git_show, git_branch, git_checkout, git_commit, git_push, git_fetch, git_pull, git_stash, git_restore, git_rm, git_mv
-- GitHub Workflow (12): github_auth_status, github_repo_info, github_pr_list, github_pr_view, github_pr_diff, github_pr_create, github_pr_comment, github_pr_merge, github_ci_status, github_issue_list, github_issue_view, github_issue_create
-- Workspace Reading & Code Intelligence (12): list_allowed_roots, project_overview, detect_project, find_files, grep_code, read_file, read_image, get_file_outline, get_symbol_impact, find_reusable, run_verify, server_diagnostics
-- Lifecycle, Workflows, Worktrees & Tasks (17): plan_validate, spec_upsert, critique_record, acceptance_verify, workflow_start, workflow_status, workflow_advance, conversation_upsert, conversation_get, conversation_list, conversation_close, task_upsert, task_list, git_worktree_create, git_worktree_list, git_worktree_remove, git_worktree_prune
+- Surgical Editor & Safe Git (17): apply_patch, apply_batch_patch, rollback_checkpoint, git_inspect, git_show, git_branch, git_checkout, git_commit, git_push, git_fetch, git_pull, git_stash, git_restore, git_rm, git_mv, git_remote, git_init
+- GitHub Workflow (13): github_auth_status, github_repo_info, github_pr_list, github_pr_view, github_pr_diff, github_pr_create, github_pr_comment, github_pr_merge, github_pr_close, github_ci_status, github_issue_list, github_issue_view, github_issue_create
+- Workspace Reading & Code Intelligence (13): list_allowed_roots, project_overview, detect_project, find_files, grep_code, read_file, read_image, get_file_outline, get_symbol_impact, find_reusable, manage_toolsets, run_verify, server_diagnostics
+- Lifecycle, Workflows, Handoff, Worktrees & Tasks (20): plan_validate, spec_upsert, critique_record, acceptance_verify, workflow_start, workflow_status, workflow_advance, conversation_upsert, conversation_get, conversation_list, conversation_close, task_upsert, task_list, task_claim, task_handoff_submit, plan_handoff_export, git_worktree_create, git_worktree_list, git_worktree_remove, git_worktree_prune
 - Xcode, iOS Simulator & Swift (6): xcode_list_schemes, xcode_list_simulators, xcode_build, xcode_test, xcode_simulator_control, swift_test
 - Docker & Compose (11): docker_status, docker_ps, docker_inspect, docker_logs, docker_build, docker_exec, docker_compose_ps, docker_compose_up, docker_compose_down, docker_compose_restart, docker_compose_logs
 - Node.js (6): node_info, node_list_scripts, node_install, node_lint_typecheck, node_test, node_run_script
-- Async Jobs, Services, Hot Reload & GC (14): job_start, job_status, job_list, job_cancel, verify_pipeline, service_start, service_stop, service_list, service_logs, reload_server, workspace_gc, submit_tool_feedback, review_tool_feedback, update_feedback_status
+- Async Jobs, Telemetry, Token ROI, Hot Reload & GC (17): job_start, job_status, job_list, job_cancel, verify_pipeline, service_start, service_stop, service_list, service_logs, reload_server, workspace_gc, telemetry_report, token_savings_report, server_logs, submit_tool_feedback, review_tool_feedback, update_feedback_status
 
 ## Fail-Closed Security Model
 - Strict RootGuard using os.path.realpath() blocking symlink and ../ traversal.
@@ -60,4 +63,5 @@ git clone --depth 1 https://github.com/tranthanhdeveloper/CodeLeash.git
 cd CodeLeash && ./scripts/install.sh
 ~/.local/bin/codeleash --setup claude-code
 ~/.local/bin/codeleash --ci-check .
+~/.local/bin/codeleash --token-report
 ~/.local/bin/codeleash --dashboard
