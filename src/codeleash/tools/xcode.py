@@ -13,6 +13,7 @@ from typing import Any
 
 from ..config import assert_safe_value
 from ..gc import prune_temp_files, should_run_lazy_gc, temp_screenshots_dir
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 
 UDID_RE = re.compile(r"^(booted|[A-Fa-f0-9-]{8,64})$")
@@ -322,15 +323,16 @@ def _handle_simulator_control(args: dict[str, Any], ctx: ToolContext) -> dict[st
     elif action == "screenshot":
         save_in_project = bool(args.get("save_in_project", False))
         raw_out_name = str(args.get("output_filename") or "").strip()
+        resolved_project_dir: str | None = None
         if save_in_project:
-            project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
+            resolved_project_dir = ctx.guard.resolve_dir(args.get("project_dir", ""))
             out_name = assert_safe_value(raw_out_name or "sim_screenshot.png", "output_filename")
-            out_path = ctx.guard.resolve_new_file(out_name, base_dir=project_dir)
-            run_cwd = project_dir
+            out_path = ctx.guard.resolve_new_file(out_name, base_dir=resolved_project_dir)
+            run_cwd = resolved_project_dir
             storage = "project"
         else:
             if args.get("project_dir"):
-                ctx.guard.resolve_dir(str(args["project_dir"]))
+                resolved_project_dir = ctx.guard.resolve_dir(str(args["project_dir"]))
             state_dir = ctx.config.audit_log_path.parent
             shots_dir = temp_screenshots_dir(state_dir)
             if shots_dir.is_symlink():
@@ -351,6 +353,21 @@ def _handle_simulator_control(args: dict[str, Any], ctx: ToolContext) -> dict[st
         res = ctx.runner.run(cmd, cwd=run_cwd, timeout_sec=30, use_xcode_env=True, req_id=ctx.req_id)
         res["screenshot_path"] = out_path
         res["storage"] = storage
+        visual_stamped = False
+        if res.get("ok") and resolved_project_dir:
+            try:
+                fp = compute_workspace_fingerprint(resolved_project_dir, ctx.runner)
+                QualityGateStore(state_dir=ctx.config.audit_log_path.parent).record(
+                    project_dir=resolved_project_dir,
+                    kind="visual_verified",
+                    fingerprint=fp["fingerprint"],
+                    passed=True,
+                    detail=f"xcode_simulator_control screenshot ({udid})",
+                )
+                visual_stamped = True
+            except Exception:
+                visual_stamped = False
+        res["visual_verified_stamped"] = visual_stamped
         return res
     else:  # list_apps
         cmd = ["xcrun", "simctl", "listapps", udid]

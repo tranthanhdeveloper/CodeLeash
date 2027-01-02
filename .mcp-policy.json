@@ -73,5 +73,12 @@
     ],
     "protected_paths": [],
     "required_preconditions": []
+  },
+  "product_ops_governance": {
+    "enabled": true,
+    "require_rubric_on_branches": ["feat/*", "feature/*"],
+    "require_rubric_on_paths": [],
+    "require_spec_product_fields": false,
+    "require_visual_verification_on_paths": ["site/**", "src/codeleash/dashboard_ui.py"]
   }
 }

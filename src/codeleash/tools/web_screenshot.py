@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from ..config import MAX_READ_FILE_BYTES, build_macos_path
 from ..gc import prune_temp_files, should_run_lazy_gc, temp_screenshots_dir
+from ..quality_gate import QualityGateStore, compute_workspace_fingerprint
 from ..registry import Registry, ToolContext
 from .workspace import _maybe_resize_image_with_sips, _verify_image_magic_and_dimensions
 
@@ -479,12 +480,27 @@ def _handle_web_screenshot(args: dict[str, Any], ctx: ToolContext) -> dict[str, 
         max_dimension=max_dimension,
         return_image=return_image,
     )
+    visual_stamped = False
+    if project_dir:
+        try:
+            fp = compute_workspace_fingerprint(project_dir, ctx.runner)
+            QualityGateStore(state_dir=state_dir).record(
+                project_dir=project_dir,
+                kind="visual_verified",
+                fingerprint=fp["fingerprint"],
+                passed=True,
+                detail=f"web_screenshot {url} ({width}x{height}, {color_scheme})",
+            )
+            visual_stamped = True
+        except Exception:
+            visual_stamped = False
     return {
         "ok": True,
         "url": url,
         "viewport": {"preset": preset, "width": width, "height": height},
         "full_page": full_page,
         "color_scheme": color_scheme,
+        "visual_verified_stamped": visual_stamped,
         **capture_res,
         **img_payload,
     }
