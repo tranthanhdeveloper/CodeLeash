@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
-from codeleash.config import RootGuard, ServerConfig, assert_safe_value, redact_secrets
+from codeleash.agent import create_agent_server
+from codeleash.config import RootGuard, ServerConfig, assert_safe_value, redact_secrets, sanitize_extra_env
+from codeleash.jobs import JobManager
 from codeleash.registry import ToolContext
 from codeleash.runner import CommandRunner
 from codeleash.services import ServiceManager
@@ -101,6 +106,127 @@ class TestRootGuard(unittest.TestCase):
         self.assertNotIn("a" * 24, redacted)
         self.assertNotIn("b" * 16, redacted)
         self.assertIn("[REDACTED]", redacted)
+
+    def test_validate_args_blocks_attached_flag_path_escape(self) -> None:
+        cwd = os.path.realpath(self.allowed)
+        with self.assertRaises(PermissionError):
+            self.guard.validate_args(["-I/etc/ssh", "-o../../escape.out"], cwd=cwd)
+        for bad_arg in (
+            "-I/etc/ssh",
+            "-L/Users/other",
+            "-o../outside.txt",
+            "-o../../escape.out",
+            "--include=/etc/passwd",
+            "--include/etc/passwd",
+            "-f~/secret",
+            "-Isrc/../../escape.h",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(PermissionError, msg=f"Expected PermissionError for {bad_arg}"):
+                self.guard.validate_args([bad_arg], cwd=cwd)
+
+        valid_args = ["-O2", "-Isrc/include", "--url=https://example.com", "-o/dev/null", "--output=/dev/null"]
+        self.assertEqual(self.guard.validate_args(valid_args, cwd=cwd), valid_args)
+
+    def test_agent_and_runner_reject_dangerous_extra_env(self) -> None:
+        cwd = os.path.realpath(self.allowed)
+        outside = os.path.realpath(self.outside)
+
+        # Direct runner, jobs, services, and helper enforcement
+        local_cfg = ServerConfig(
+            allowed_roots=[cwd],
+            agent_mode="off",
+            audit_log_path=self.base / "state" / "audit.jsonl",
+        )
+        local_runner = CommandRunner(local_cfg, allow_agent_delegate=False)
+        local_jobs = JobManager(local_cfg)
+        local_services = ServiceManager(local_cfg)
+        try:
+            for bad_env in (
+                {"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib"},
+                {"DYLD_LIBRARY_PATH": "/tmp"},
+                {"LD_PRELOAD": "/tmp/evil.so"},
+                {"GIT_SSH_COMMAND": "sh -c 'id'"},
+                {"NODE_OPTIONS": "--require /tmp/x.js"},
+                {"PYTHONSTARTUP": "/tmp/pwn.py"},
+                {"BASH_ENV": "/tmp/pwn.sh"},
+                {"PROMPT_COMMAND": "id"},
+            ):
+                with self.assertRaises(PermissionError):
+                    sanitize_extra_env(bad_env)
+                with self.assertRaises(PermissionError):
+                    local_runner.run(["python3", "-V"], cwd=cwd, extra_env=bad_env)
+                with self.assertRaises(PermissionError):
+                    local_jobs.start(name="bad", cmd=["python3", "-V"], cwd=cwd, extra_env=bad_env)
+                with self.assertRaises(PermissionError):
+                    local_services.start(name="bad", cmd=["python3", "-V"], cwd=cwd, extra_env=bad_env)
+        finally:
+            local_services.stop_all()
+
+        # Live LaunchAgent HTTP server (/run and /jobs/start) must return 403
+        token = "test-agent-secret-token"
+        agent_cfg = ServerConfig(
+            allowed_roots=[cwd],
+            agent_host="127.0.0.1",
+            agent_port=0,
+            audit_log_path=self.base / "agent_state" / "audit.jsonl",
+        )
+        server = create_agent_server(agent_cfg, token=token)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def _post(path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        path,
+                        body=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return resp.status, data
+                finally:
+                    conn.close()
+
+            for endpoint in ("/run", "/jobs/start"):
+                for bad_env in (
+                    {"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib"},
+                    {"GIT_SSH_COMMAND": "sh -c 'echo pwn'"},
+                    {"PYTHONPATH": outside},
+                    {"PYTHONPATH": f"{cwd}{os.pathsep}{outside}"},
+                ):
+                    status, body = _post(
+                        endpoint,
+                        {"cmd": ["python3", "-V"], "cwd": cwd, "extra_env": bad_env},
+                    )
+                    self.assertEqual(status, 403, f"{endpoint} with {bad_env} returned {status}: {body}")
+                    self.assertFalse(body.get("ok"))
+
+            # Malformed extra_env returns 400
+            status_400, body_400 = _post(
+                "/run",
+                {"cmd": ["python3", "-V"], "cwd": cwd, "extra_env": {"BAD": 123}},
+            )
+            self.assertEqual(status_400, 400)
+            self.assertFalse(body_400.get("ok"))
+
+            # Safe extra_env with PYTHONPATH inside allowed_roots succeeds
+            status_ok, body_ok = _post(
+                "/run",
+                {"cmd": ["python3", "-V"], "cwd": cwd, "extra_env": {"PYTHONPATH": cwd, "SAFE_FLAG": "1"}},
+            )
+            self.assertEqual(status_ok, 200, f"Expected 200, got {status_ok}: {body_ok}")
+            self.assertTrue(body_ok.get("ok"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

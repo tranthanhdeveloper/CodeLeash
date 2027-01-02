@@ -677,6 +677,131 @@ Never run wrangler r2 directly.
                 )
             )
 
+    def test_blocked_commands_enforced_on_job_start_and_verify_pipeline(self) -> None:
+        repo = self.tmp_path / "repo_blocked_cmds"
+        repo.mkdir()
+        (repo / ".mcp-policy.json").write_text(
+            json.dumps({
+                "operational_guards": {
+                    "blocked_commands": [
+                        {
+                            "id": "no-pytest-durations",
+                            "pattern": r"pytest\s+--durations",
+                            "message": "pytest --durations is blocked in this repo.",
+                            "instead_do": "Run pytest -q instead.",
+                        },
+                        {
+                            "id": "no-force-push",
+                            "pattern": r"git\s+push\s+--force",
+                            "message": "Force push is forbidden.",
+                        },
+                    ]
+                },
+                "pipelines": {
+                    "bad_policy_pipe": {
+                        "stages": [
+                            {"name": "unit", "binary": "pytest", "args": ["--durations=0"]},
+                        ],
+                    },
+                    "bad_finally_pipe": {
+                        "stages": [
+                            {"name": "ok", "binary": "python3", "args": ["-V"]},
+                        ],
+                        "finally": [
+                            {"name": "cleanup", "binary": "pytest", "args": ["--durations=5"]},
+                        ],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        state_dir = self.tmp_path / "state_blocked_cmds"
+        ctx = _make_ctx(repo, state_dir, meta={"conversationId": "conv-blocked"})
+        store = RepoMemoryStore(state_dir / "repo_memory")
+
+        # 1. job_start with binary + args must be blocked
+        job_blocked = evaluate_operational_guards(
+            tool_name="job_start",
+            args={"project_dir": str(repo), "binary": "pytest", "args": ["--durations=0"]},
+            project_dir=str(repo),
+            ctx=ctx,
+            store=store,
+            session_key="meta:conv-blocked",
+        )
+        self.assertIsNotNone(job_blocked)
+        assert job_blocked is not None
+        self.assertFalse(job_blocked["ok"])
+        self.assertEqual(job_blocked["error_code"], "OPERATIONAL_GUARD_BLOCKED")
+        self.assertEqual(job_blocked["guard_id"], "no-pytest-durations")
+
+        # 2. verify_pipeline with ad-hoc stages must be blocked
+        pipe_adhoc_blocked = evaluate_operational_guards(
+            tool_name="verify_pipeline",
+            args={
+                "project_dir": str(repo),
+                "stages": [{"binary": "pytest", "args": ["--durations=0"]}],
+            },
+            project_dir=str(repo),
+            ctx=ctx,
+            store=store,
+            session_key="meta:conv-blocked",
+        )
+        self.assertIsNotNone(pipe_adhoc_blocked)
+        assert pipe_adhoc_blocked is not None
+        self.assertFalse(pipe_adhoc_blocked["ok"])
+        self.assertEqual(pipe_adhoc_blocked["error_code"], "OPERATIONAL_GUARD_BLOCKED")
+        self.assertEqual(pipe_adhoc_blocked["guard_id"], "no-pytest-durations")
+
+        # 3. verify_pipeline referencing a policy-defined pipeline (stages or finally) must be blocked
+        for pipe_name in ("bad_policy_pipe", "bad_finally_pipe"):
+            pipe_named_blocked = evaluate_operational_guards(
+                tool_name="verify_pipeline",
+                args={"project_dir": str(repo), "pipeline": pipe_name},
+                project_dir=str(repo),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-blocked",
+            )
+            self.assertIsNotNone(pipe_named_blocked, f"Expected pipeline '{pipe_name}' to be blocked")
+            assert pipe_named_blocked is not None
+            self.assertEqual(pipe_named_blocked["error_code"], "OPERATIONAL_GUARD_BLOCKED")
+
+        # 4. service_start with command array must be blocked
+        svc_blocked = evaluate_operational_guards(
+            tool_name="service_start",
+            args={"project_dir": str(repo), "command": ["git", "push", "--force"]},
+            project_dir=str(repo),
+            ctx=ctx,
+            store=store,
+            session_key="meta:conv-blocked",
+        )
+        self.assertIsNotNone(svc_blocked)
+        assert svc_blocked is not None
+        self.assertEqual(svc_blocked["error_code"], "OPERATIONAL_GUARD_BLOCKED")
+        self.assertEqual(svc_blocked["guard_id"], "no-force-push")
+
+        # 5. Safe job_start / verify_pipeline (including list_only=True) remain allowed
+        self.assertIsNone(
+            evaluate_operational_guards(
+                tool_name="job_start",
+                args={"project_dir": str(repo), "binary": "pytest", "args": ["-q"]},
+                project_dir=str(repo),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-blocked",
+            )
+        )
+        self.assertIsNone(
+            evaluate_operational_guards(
+                tool_name="verify_pipeline",
+                args={"project_dir": str(repo), "pipeline": "bad_policy_pipe", "list_only": True},
+                project_dir=str(repo),
+                ctx=ctx,
+                store=store,
+                session_key="meta:conv-blocked",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
