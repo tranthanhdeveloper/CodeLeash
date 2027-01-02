@@ -73,6 +73,19 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _AGENT_RUNTIME_FILES = ("__init__.py", "agent.py", "runner.py", "jobs.py", "config.py", "gc.py")
 
 
+def preflight_agent_syntax(pkg_dir: Optional[Path] = None) -> tuple[bool, Optional[str]]:
+    """Verify all LaunchAgent runtime Python files compile cleanly (read-only, zero disk writes)."""
+    root = pkg_dir or Path(__file__).resolve().parent
+    for fname in _AGENT_RUNTIME_FILES:
+        fpath = root / fname
+        try:
+            src = fpath.read_text(encoding="utf-8")
+            compile(src, str(fpath), "exec")
+        except (OSError, SyntaxError, ValueError) as exc:
+            return False, f"{fname}: {exc}"
+    return True, None
+
+
 def compute_agent_code_fingerprint(pkg_dir: Optional[Path] = None) -> str:
     """Compute a deterministic SHA-256 prefix over the LaunchAgent runtime Python files."""
     root = pkg_dir or Path(__file__).resolve().parent
@@ -108,6 +121,7 @@ def detect_agent_drift(
     code_fp_mismatch = bool(reachable and running_fp is not None and running_fp != disk_fp)
     missing_fp = bool(reachable and running_fp is None)
     agent_roots = probe.get("allowed_roots")
+    supports_auto_restart = bool(reachable and probe.get("supports_auto_restart") is True)
     missing_roots = (
         sorted(set(config.allowed_roots) - set(agent_roots))
         if (reachable and isinstance(agent_roots, list))
@@ -146,6 +160,7 @@ def detect_agent_drift(
         "disk_version": __version__,
         "running_fingerprint": running_fp,
         "disk_fingerprint": disk_fp,
+        "supports_auto_restart": supports_auto_restart,
         "reasons": reasons,
         "remediation": remediation,
     }
@@ -259,6 +274,41 @@ def call_agent_job_cancel(config: ServerConfig, job_id: str) -> dict[str, Any]:
     return _call_agent_json(config, "POST", "/jobs/cancel", {"job_id": job_id}, timeout_sec=10)
 
 
+def call_agent_restart(config: ServerConfig, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Request a graceful self-restart on the local LaunchAgent daemon."""
+    token = read_agent_token(config.agent_token_path)
+    if not token:
+        return {"ok": False, "error": "Agent token not found."}
+    url = f"{config.agent_url}/admin/restart"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed.setdefault("ok", False)
+                parsed.setdefault("http_status", exc.code)
+                return parsed
+        except Exception:
+            pass
+        return {"ok": False, "http_status": exc.code, "error": raw or f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def call_agent_job_list(config: ServerConfig) -> list[dict[str, Any]]:
     """List async background jobs managed by the LaunchAgent daemon."""
     try:
@@ -277,6 +327,9 @@ class _AgentState:
         self._config_lock = threading.RLock()
         self._config_mtime_ns = self._stat_config_mtime_ns(config.config_path)
         self.guard = RootGuard(config)
+        self._restart_lock = threading.Lock()
+        self._active_runs = 0
+        self.restart_requested = threading.Event()
         # Agent always runs commands directly on macOS, never recursively delegating.
         self.runner = CommandRunner(config, allow_agent_delegate=False)
         self.jobs = JobManager(config, allow_agent_delegate=False, default_backend="launch_agent")
@@ -340,7 +393,13 @@ class _AgentState:
         return guard.resolve_dir(real_cwd)
 
 
-def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) -> ThreadingHTTPServer:
+def create_agent_server(
+    config: ServerConfig,
+    *,
+    token: Optional[str] = None,
+    on_restart: Optional[Any] = None,
+    pkg_dir: Optional[Path] = None,
+) -> ThreadingHTTPServer:
     resolved_token = token or get_or_create_agent_token(config.agent_token_path)
     state = _AgentState(config, resolved_token)
 
@@ -410,6 +469,7 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     "developer_dir": dev_dir,
                     "allowed_roots": roots_snapshot,
                     "supports_async_jobs": True,
+                    "supports_auto_restart": True,
                 })
                 return
             if self.path == "/jobs/list":
@@ -453,6 +513,48 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 })
                 return
 
+            if self.path == "/admin/restart":
+                with state._restart_lock:
+                    if state.restart_requested.is_set():
+                        self._send_json(409, {
+                            "ok": False,
+                            "error": "LaunchAgent restart is already in progress.",
+                        })
+                        return
+                    active_jobs = list(state.jobs.active_job_ids())
+                    if active_jobs:
+                        self._send_json(409, {
+                            "ok": False,
+                            "error": f"Cannot restart while {len(active_jobs)} background job(s) are running.",
+                            "active_jobs": active_jobs,
+                        })
+                        return
+                    if state._active_runs > 0:
+                        self._send_json(409, {
+                            "ok": False,
+                            "error": f"Cannot restart while {state._active_runs} active command(s) are running.",
+                        })
+                        return
+                    ok_syntax, syntax_err = preflight_agent_syntax(pkg_dir)
+                    if not ok_syntax:
+                        self._send_json(422, {
+                            "ok": False,
+                            "error": f"Pre-flight syntax check failed: {syntax_err}",
+                        })
+                        return
+                    state.restart_requested.set()
+                self._send_json(200, {
+                    "ok": True,
+                    "restarting": True,
+                    "pid": os.getpid(),
+                    "disk_fingerprint": compute_agent_code_fingerprint(pkg_dir),
+                })
+                cb = on_restart if callable(on_restart) else server.shutdown
+                timer = threading.Timer(0.15, cb)
+                timer.daemon = True
+                timer.start()
+                return
+
             if self.path == "/jobs/start":
                 validated = self._validate_cmd_and_cwd(body)
                 if validated is None:
@@ -475,6 +577,11 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                         return
                 raw_sb_extra = body.get("sandbox_extra_write_paths")
                 sb_extra = [str(p) for p in raw_sb_extra if isinstance(p, str)] if isinstance(raw_sb_extra, list) else None
+                with state._restart_lock:
+                    if state.restart_requested.is_set():
+                        self._send_json(503, {"ok": False, "error": "LaunchAgent is restarting; retry shortly."})
+                        return
+                    state._active_runs += 1
                 try:
                     res = state.jobs.start(
                         name=str(body.get("name") or cmd[0]),
@@ -493,6 +600,9 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
+                finally:
+                    with state._restart_lock:
+                        state._active_runs = max(0, state._active_runs - 1)
                 return
 
             if self.path == "/jobs/status":
@@ -555,20 +665,29 @@ def create_agent_server(config: ServerConfig, *, token: Optional[str] = None) ->
                 sb_extra_run = [str(p) for p in raw_sb_extra_run if isinstance(p, str)] if isinstance(raw_sb_extra_run, list) else None
 
                 timeout_sec = int(body.get("timeout_sec", DEFAULT_TIMEOUT_SEC))
-                res = state.runner.run(
-                    cmd,
-                    cwd=safe_cwd,
-                    timeout_sec=timeout_sec,
-                    use_xcode_env=bool(body.get("use_xcode_env", False)),
-                    extra_env=extra_env,
-                    req_id=body.get("req_id"),
-                    serialize_dir=bool(body.get("serialize_dir", False)),
-                    sandbox_project_dir=sb_dir_run,
-                    sandbox_allow_network=body.get("sandbox_allow_network") is True,
-                    sandbox_extra_write_paths=sb_extra_run,
-                )
-                res["execution_backend"] = "launch_agent"
-                self._send_json(200, res)
+                with state._restart_lock:
+                    if state.restart_requested.is_set():
+                        self._send_json(503, {"ok": False, "error": "LaunchAgent is restarting; retry shortly."})
+                        return
+                    state._active_runs += 1
+                try:
+                    res = state.runner.run(
+                        cmd,
+                        cwd=safe_cwd,
+                        timeout_sec=timeout_sec,
+                        use_xcode_env=bool(body.get("use_xcode_env", False)),
+                        extra_env=extra_env,
+                        req_id=body.get("req_id"),
+                        serialize_dir=bool(body.get("serialize_dir", False)),
+                        sandbox_project_dir=sb_dir_run,
+                        sandbox_allow_network=body.get("sandbox_allow_network") is True,
+                        sandbox_extra_write_paths=sb_extra_run,
+                    )
+                    res["execution_backend"] = "launch_agent"
+                    self._send_json(200, res)
+                finally:
+                    with state._restart_lock:
+                        state._active_runs = max(0, state._active_runs - 1)
                 return
 
             self._send_json(404, {"ok": False, "error": "Not found"})
@@ -594,6 +713,25 @@ def _raise_nofile_limit(target: int = 4096) -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
     except Exception:
         pass
+
+
+def _build_restart_argv() -> list[str]:
+    """Preserve `-m <package>` invocation on os.execv so package-relative imports keep working."""
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    spec_name = getattr(spec, "name", None)
+    if isinstance(spec_name, str) and spec_name:
+        mod_name = spec_name[:-9] if spec_name.endswith(".__main__") else spec_name
+        return [sys.executable, "-m", mod_name, *sys.argv[1:]]
+    return [sys.executable, *sys.argv]
+
+
+def _flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
 
 
 def serve_agent(config: ServerConfig) -> int:
@@ -623,4 +761,9 @@ def serve_agent(config: ServerConfig) -> int:
         state.runner.cancel_all()
         state.jobs.cancel_all()
         server.server_close()
+    if state.restart_requested.is_set():
+        argv = _build_restart_argv()
+        log_stderr(f"[{AGENT_NAME}] Graceful self-restart requested; execv={argv}")
+        _flush_stdio()
+        os.execv(sys.executable, argv)
     return 0
