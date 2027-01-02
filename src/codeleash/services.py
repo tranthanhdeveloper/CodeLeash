@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import ServerConfig, build_macos_path, redact_secrets
+from .config import RootGuard, ServerConfig, build_macos_path, redact_secrets, sanitize_extra_env
 from .gc import path_matches_prefix
 from .runner import kill_process_group
 
@@ -100,7 +100,8 @@ class ServiceManager:
         env = os.environ.copy()
         env["PATH"] = build_macos_path(self.config.extra_paths)
         if extra_env:
-            env.update(extra_env)
+            guard = RootGuard(self.config) if self.config.allowed_roots else None
+            env.update(sanitize_extra_env(extra_env, guard=guard, cwd=cwd))
 
         proc = subprocess.Popen(
             cmd,

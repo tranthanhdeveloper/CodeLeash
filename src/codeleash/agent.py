@@ -27,6 +27,7 @@ from .config import (
     get_or_create_agent_token,
     load_config,
     read_agent_token,
+    sanitize_extra_env,
 )
 from .jobs import DEFAULT_POLL_WAIT_SEC, JobManager, MAX_INITIAL_WAIT_SEC, MAX_JOB_TIMEOUT_SEC, MAX_POLL_WAIT_SEC
 from .runner import CommandRunner, log_stderr
@@ -560,12 +561,11 @@ def create_agent_server(
                 if validated is None:
                     return
                 cmd, safe_cwd = validated
-                extra_env = body.get("extra_env")
-                if extra_env is not None and not (
-                    isinstance(extra_env, dict)
-                    and all(isinstance(k, str) and isinstance(v, str) for k, v in extra_env.items())
-                ):
-                    self._send_json(400, {"ok": False, "error": "'extra_env' must be a string dict."})
+                env_status, extra_env, env_err = _parse_and_sanitize_agent_extra_env(
+                    body.get("extra_env"), state.guard, safe_cwd
+                )
+                if env_status != 200:
+                    self._send_json(env_status, {"ok": False, "error": env_err})
                     return
                 sb_dir: str | None = None
                 raw_sb_dir = body.get("sandbox_project_dir")
@@ -645,12 +645,11 @@ def create_agent_server(
                     return
                 cmd, safe_cwd = validated
 
-                extra_env = body.get("extra_env")
-                if extra_env is not None and not (
-                    isinstance(extra_env, dict)
-                    and all(isinstance(k, str) and isinstance(v, str) for k, v in extra_env.items())
-                ):
-                    self._send_json(400, {"ok": False, "error": "'extra_env' must be a string dict."})
+                env_status, extra_env, env_err = _parse_and_sanitize_agent_extra_env(
+                    body.get("extra_env"), state.guard, safe_cwd
+                )
+                if env_status != 200:
+                    self._send_json(env_status, {"ok": False, "error": env_err})
                     return
 
                 sb_dir_run: str | None = None
@@ -700,6 +699,28 @@ def create_agent_server(
     server = _HardenedThreadingHTTPServer((config.agent_host, config.agent_port), Handler)
     server.agent_state = state  # type: ignore[attr-defined]
     return server
+
+
+def _parse_and_sanitize_agent_extra_env(
+    raw_extra_env: Any,
+    guard: RootGuard,
+    safe_cwd: str,
+) -> tuple[int, Optional[dict[str, str]], str]:
+    """Validate and sanitize LaunchAgent request extra_env, returning (http_status, clean_env, error)."""
+    if raw_extra_env is None:
+        return 200, None, ""
+    if not (
+        isinstance(raw_extra_env, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in raw_extra_env.items())
+    ):
+        return 400, None, "'extra_env' must be a string dict."
+    try:
+        clean = sanitize_extra_env(raw_extra_env, guard=guard, cwd=safe_cwd)
+    except PermissionError as exc:
+        return 403, None, str(exc)
+    except ValueError as exc:
+        return 400, None, str(exc)
+    return 200, (clean or None), ""
 
 
 def _raise_nofile_limit(target: int = 4096) -> None:

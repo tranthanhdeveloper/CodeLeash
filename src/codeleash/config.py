@@ -344,6 +344,70 @@ def build_runtime_env_overrides() -> dict[str, str]:
     return overrides
 
 
+BLOCKED_EXTRA_ENV_KEYS: frozenset[str] = frozenset({
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "NODE_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "PROMPT_COMMAND",
+})
+BLOCKED_EXTRA_ENV_PREFIXES: tuple[str, ...] = ("DYLD_",)
+
+
+def sanitize_extra_env(
+    extra_env: Optional[dict[str, str]],
+    *,
+    guard: Optional[RootGuard] = None,
+    cwd: Optional[str] = None,
+) -> dict[str, str]:
+    """Validate and return a safe copy of extra_env, blocking loader/command hijack variables."""
+    if not extra_env:
+        return {}
+    if not isinstance(extra_env, dict):
+        raise ValueError("'extra_env' must be a dict of string key/value pairs.")
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in extra_env.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            raise ValueError("'extra_env' keys and values must be strings.")
+        if "\x00" in raw_k or "\x00" in raw_v:
+            raise ValueError("Null byte not allowed in 'extra_env'.")
+        upper_k = raw_k.strip().upper()
+        if not upper_k:
+            raise ValueError("Empty environment variable name is not allowed.")
+        if upper_k in BLOCKED_EXTRA_ENV_KEYS or upper_k.startswith(BLOCKED_EXTRA_ENV_PREFIXES):
+            raise PermissionError(
+                f"Environment variable '{raw_k}' is blocked by security policy "
+                "(cannot override dynamic loader or covert command execution)."
+            )
+        if upper_k == "PYTHONPATH" and guard is not None:
+            raw_parts = raw_v.split(os.pathsep) if raw_v else []
+            for part in raw_parts:
+                entry = part.strip()
+                if not entry:
+                    if not cwd:
+                        raise PermissionError(
+                            "Empty PYTHONPATH segment cannot be validated without cwd."
+                        )
+                    guard.ensure_within_roots(os.path.realpath(cwd))
+                    continue
+                expanded = os.path.expanduser(entry)
+                if not os.path.isabs(expanded):
+                    if not cwd:
+                        raise PermissionError(
+                            f"Relative PYTHONPATH entry '{entry}' cannot be validated without cwd."
+                        )
+                    expanded = os.path.join(cwd, expanded)
+                guard.ensure_within_roots(os.path.realpath(expanded))
+        clean[raw_k] = raw_v
+    return clean
+
+
 def build_runtime_env(
     config: ServerConfig,
     *,
@@ -358,7 +422,7 @@ def build_runtime_env(
     if use_xcode_env and config.developer_dir:
         env["DEVELOPER_DIR"] = config.developer_dir
     if extra_env:
-        env.update(extra_env)
+        env.update(sanitize_extra_env(extra_env))
     return env
 
 
@@ -717,6 +781,36 @@ class RootGuard:
         candidate = os.path.realpath(expanded)
         return self.ensure_within_roots(candidate)
 
+    @staticmethod
+    def _extract_arg_path_candidates(raw: str) -> list[str]:
+        """Extract potential path payloads from plain args and attached short/long CLI flags."""
+        if not raw.startswith("-"):
+            return [raw]
+        candidates: list[str] = []
+        if "=" in raw:
+            val = raw.split("=", 1)[1]
+            if (
+                os.pathsep in val
+                and not val.startswith(("http://", "https://"))
+                and not val.lower().startswith("file://")
+            ):
+                for seg in val.split(os.pathsep):
+                    if seg and seg not in candidates:
+                        candidates.append(seg)
+            else:
+                candidates.append(val)
+        elif raw.startswith("--"):
+            m = re.search(r"(/|~|\.\.(?:/|$))", raw[2:])
+            if m:
+                candidates.append(raw[2 + m.start() :])
+        elif len(raw) >= 3 and raw[1].isalpha():
+            candidates.append(raw[2:])
+        if ".." in raw:
+            m_dot = re.search(r"(\.\.(?:/.*)?)$", raw)
+            if m_dot and m_dot.group(1) not in candidates:
+                candidates.append(m_dot.group(1))
+        return candidates
+
     def validate_args(self, args: list[str], cwd: str) -> list[str]:
         """Ensure command arguments don't contain path escapes outside approved roots."""
         clean: list[str] = []
@@ -725,19 +819,25 @@ class RootGuard:
                 raise ValueError("All command arguments must be strings.")
             if "\x00" in raw:
                 raise ValueError("Null byte not allowed in arguments.")
-            candidate_token = raw.split("=", 1)[1] if raw.startswith("-") and "=" in raw else raw
-            if (
-                candidate_token.startswith("~")
-                or candidate_token.startswith("/")
-                or ".." in Path(candidate_token).parts
-            ):
-                if not candidate_token.startswith(("http://", "https://", "/dev/null")):
+            for candidate in self._extract_arg_path_candidates(raw):
+                if not candidate:
+                    continue
+                if candidate == "/dev/null" or candidate.startswith(("http://", "https://")):
+                    continue
+                if candidate.lower().startswith("file://"):
+                    file_path = candidate[7:]
+                    if file_path.startswith("localhost/"):
+                        file_path = file_path[len("localhost") :]
+                    self.ensure_within_roots(os.path.realpath(file_path))
+                    continue
+                if (
+                    candidate.startswith("~")
+                    or candidate.startswith("/")
+                    or ".." in Path(candidate).parts
+                ):
+                    expanded = os.path.expanduser(candidate)
                     resolved = os.path.realpath(
-                        os.path.expanduser(
-                            candidate_token
-                            if os.path.isabs(os.path.expanduser(candidate_token))
-                            else os.path.join(cwd, candidate_token)
-                        )
+                        expanded if os.path.isabs(expanded) else os.path.join(cwd, expanded)
                     )
                     self.ensure_within_roots(resolved)
             clean.append(raw)

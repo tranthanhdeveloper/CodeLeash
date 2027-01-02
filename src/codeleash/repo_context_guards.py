@@ -12,18 +12,84 @@ from .repo_context_compiler import compile_repo_context, discover_runbooks, matc
 from .workflow import WorkflowStore
 
 
-def _extract_command_text(tool_name: str, args: dict[str, Any]) -> str:
+def _format_cmd_parts(binary: Any, command: Any, raw_args: Any) -> str:
+    """Join binary/command + args into an inspectable command string."""
+    parts: list[str] = []
+    bin_str = str(binary or "").strip()
+    if bin_str:
+        parts.append(bin_str)
+    elif isinstance(command, list):
+        parts.extend(str(c) for c in command if c is not None)
+    elif command is not None and str(command).strip():
+        parts.append(str(command).strip())
+    if isinstance(raw_args, list):
+        parts.extend(str(a) for a in raw_args if a is not None)
+    return " ".join(p for p in parts if p).strip()
+
+
+def _extract_pipeline_commands(args: dict[str, Any], policy: dict[str, Any] | None) -> str:
+    """Extract newline-delimited commands from ad-hoc or policy-defined verify_pipeline stages."""
+    if bool(args.get("list_only", False)):
+        return ""
+    raw_stages = args.get("stages")
+    raw_finally = args.get("finally_stages")
+    stage_specs: list[Any] = []
+    finally_specs: list[Any] = []
+
+    if isinstance(raw_stages, list) and raw_stages:
+        stage_specs = raw_stages
+        if isinstance(raw_finally, list):
+            finally_specs = raw_finally
+    elif isinstance(policy, dict) and isinstance(policy.get("pipelines"), dict):
+        pipelines = policy["pipelines"]
+        if pipelines:
+            pipeline_name = str(args.get("pipeline") or "").strip()
+            chosen_name = pipeline_name or ("default" if "default" in pipelines else next(iter(pipelines.keys())))
+            pdef = pipelines.get(chosen_name)
+            if isinstance(pdef, dict):
+                if isinstance(pdef.get("stages"), list):
+                    stage_specs = pdef["stages"]
+                if isinstance(pdef.get("finally"), list):
+                    finally_specs = list(pdef["finally"])
+                if isinstance(raw_finally, list):
+                    finally_specs.extend(raw_finally)
+
+    lines: list[str] = []
+    for spec in [*stage_specs, *finally_specs]:
+        if not isinstance(spec, dict):
+            continue
+        cmd_line = _format_cmd_parts(
+            spec.get("binary"),
+            spec.get("command") if spec.get("command") is not None else spec.get("cmd"),
+            spec.get("args"),
+        )
+        if cmd_line:
+            lines.append(cmd_line)
+    return "\n".join(lines)
+
+
+def _extract_command_text(
+    tool_name: str,
+    args: dict[str, Any],
+    policy: dict[str, Any] | None = None,
+) -> str:
     """Reconstruct an inspectable command string from tool arguments for deterministic command guards."""
     if tool_name == "run_verify":
-        binary = str(args.get("binary") or "").strip()
-        raw_args = args.get("args") or []
-        parts = [binary] + [str(a) for a in raw_args if a is not None]
-        return " ".join(p for p in parts if p).strip()
-    if tool_name in ("job_start", "docker_exec"):
-        cmd = args.get("command")
-        if isinstance(cmd, list):
-            return " ".join(str(c) for c in cmd)
-        return str(cmd or "").strip()
+        return _format_cmd_parts(args.get("binary"), None, args.get("args"))
+    if tool_name == "job_start":
+        return _format_cmd_parts(args.get("binary"), args.get("command"), args.get("args"))
+    if tool_name == "service_start":
+        if args.get("node_script"):
+            pm = str(args.get("package_manager") or "npm").strip()
+            script = str(args.get("node_script") or "").strip()
+            extra = args.get("args") or []
+            parts = [pm, "run", script] + [str(a) for a in extra if a is not None]
+            return " ".join(p for p in parts if p).strip()
+        return _format_cmd_parts(args.get("binary"), args.get("command"), args.get("args"))
+    if tool_name == "verify_pipeline":
+        return _extract_pipeline_commands(args, policy)
+    if tool_name == "docker_exec":
+        return _format_cmd_parts(None, args.get("command"), None)
     if tool_name == "node_run_script":
         script = str(args.get("script") or "").strip()
         extra = args.get("args") or []
@@ -127,7 +193,7 @@ def _check_blocked_commands(
         is_regex = bool(rule.get("is_regex", True))
         if is_regex:
             try:
-                matched = re.search(pattern, cmd_text, re.IGNORECASE) is not None
+                matched = re.search(pattern, cmd_text, re.IGNORECASE | re.MULTILINE) is not None
             except re.error:
                 matched = pattern.lower() in cmd_text.lower()
         else:
@@ -210,7 +276,7 @@ def _check_required_preconditions(
             if not cmd_text:
                 continue
             try:
-                if re.search(cmd_pat, cmd_text, re.IGNORECASE) is None:
+                if re.search(cmd_pat, cmd_text, re.IGNORECASE | re.MULTILINE) is None:
                     continue
             except re.error:
                 if cmd_pat.lower() not in cmd_text.lower():
@@ -301,7 +367,7 @@ def evaluate_operational_guards(
     primary_rel = target_paths[0] if target_paths else None
     policy = load_policy(norm_dir, primary_rel)
     op_guards = policy.get("operational_guards") or {}
-    cmd_text = _extract_command_text(tool_name, args)
+    cmd_text = _extract_command_text(tool_name, args, policy=policy)
     runbooks = {rb["name"]: rb for rb in discover_runbooks(norm_dir)}
 
     for rb_name, rb in runbooks.items():

@@ -15,9 +15,11 @@ from typing import Any, Callable, Optional
 from . import SERVER_NAME
 from .config import (
     DEFAULT_TIMEOUT_SEC,
+    RootGuard,
     ServerConfig,
     build_runtime_env,
     build_runtime_env_overrides,
+    sanitize_extra_env,
     truncate_output,
 )
 
@@ -158,6 +160,8 @@ class CommandRunner:
         sandbox_allow_network: bool = False,
         sandbox_extra_write_paths: Optional[list[str]] = None,
     ) -> dict[str, Any]:
+        guard = RootGuard(self.config) if self.config.allowed_roots else None
+        safe_extra_env = sanitize_extra_env(extra_env, guard=guard, cwd=cwd) or None
         # Delegate to LaunchAgent when available (including Seatbelt sandbox runs, since macOS forbids nested sandbox_apply inside an App-Sandboxed host).
         if self._should_use_agent():
             from .agent import call_agent_run
@@ -179,8 +183,8 @@ class CommandRunner:
 
             try:
                 merged_extra_env = build_runtime_env_overrides()
-                if extra_env:
-                    merged_extra_env.update(extra_env)
+                if safe_extra_env:
+                    merged_extra_env.update(safe_extra_env)
                 payload: dict[str, Any] = {
                     "cmd": cmd,
                     "cwd": cwd,
@@ -222,7 +226,7 @@ class CommandRunner:
                     cwd,
                     timeout_sec=timeout_sec,
                     use_xcode_env=use_xcode_env,
-                    extra_env=extra_env,
+                    extra_env=safe_extra_env,
                     req_id=req_id,
                     on_progress=on_progress,
                     progress_label=progress_label,
@@ -235,7 +239,7 @@ class CommandRunner:
             cwd,
             timeout_sec=timeout_sec,
             use_xcode_env=use_xcode_env,
-            extra_env=extra_env,
+            extra_env=safe_extra_env,
             req_id=req_id,
             on_progress=on_progress,
             progress_label=progress_label,

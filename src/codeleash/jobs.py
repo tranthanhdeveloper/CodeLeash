@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import ServerConfig, build_runtime_env, build_runtime_env_overrides, redact_secrets
+from .config import RootGuard, ServerConfig, build_runtime_env, build_runtime_env_overrides, redact_secrets, sanitize_extra_env
 from .gc import path_matches_prefix, prune_jobs, should_run_lazy_gc
 from .runner import kill_process_group
 
@@ -299,6 +299,8 @@ class JobManager:
             except Exception:
                 pass
 
+        guard = RootGuard(self.config) if self.config.allowed_roots else None
+        safe_extra_env = sanitize_extra_env(extra_env, guard=guard, cwd=cwd) or None
         if self._should_use_agent(cmd, cwd=cwd, force_sandbox=bool(sandbox_project_dir)):
             from .agent import call_agent_job_start
 
@@ -312,8 +314,8 @@ class JobManager:
                 "tail_lines": tail_lines,
             }
             merged_extra_env = build_runtime_env_overrides()
-            if extra_env:
-                merged_extra_env.update(extra_env)
+            if safe_extra_env:
+                merged_extra_env.update(safe_extra_env)
             if merged_extra_env:
                 job_payload["extra_env"] = merged_extra_env
             if sandbox_project_dir:
@@ -383,7 +385,7 @@ class JobManager:
         job_id = f"job_{int(time.time())}_{secrets.token_hex(3)}"
         log_path = self._jobs_dir / f"{job_id}.log"
 
-        env = build_runtime_env(self.config, use_xcode_env=use_xcode_env, extra_env=extra_env)
+        env = build_runtime_env(self.config, use_xcode_env=use_xcode_env, extra_env=safe_extra_env)
 
         exec_cmd = cmd
         is_sandboxed = False
