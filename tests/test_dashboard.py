@@ -295,6 +295,87 @@ class TestDashboard(unittest.TestCase):
                 self.assertIsNone(vi_re.search(str(dec.get("label", ""))), msg=str(dec))
                 self.assertIsNone(vi_re.search(str(dec.get("reason", ""))), msg=str(dec))
 
+    def test_dashboard_repo_overview_detects_mcp_policy_and_sandbox(self) -> None:
+        (self.repo / ".mcp-policy.json").write_text(
+            json.dumps(
+                {
+                    "sandbox": {"enabled": True, "allow_network": False},
+                    "required_pipelines": [
+                        {"id": "py-unit", "globs": ["src/**"], "pipelines": ["unit_tests"]},
+                        {"id": "py-lint", "globs": ["tests/**"], "pipelines": ["lint_check", "unit_tests"]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        snap = build_dashboard_snapshot(self.cfg, include_agent_health=False)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(len(snap["repo_contexts"]), 1)
+        rc = snap["repo_contexts"][0]
+        self.assertTrue(rc["policy_exists"])
+        self.assertEqual(rc["sandbox_mode"], "on")
+        self.assertEqual(rc["required_pipelines_count"], 2)
+
+    def test_dashboard_blocks_dns_rebinding_host_and_foreign_origin(self) -> None:
+        import http.client
+
+        self.cfg.agent_mode = "off"
+        srv = DashboardServer(self.cfg, port=0)
+        _url, port = srv.start_background()
+        try:
+            for path in ("/", "/api/snapshot"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path, headers={"Host": f"attacker.com:{port}"})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    self.assertEqual(resp.status, 403, msg=f"Expected 403 for Host rebinding on {path}")
+                    self.assertNotIn(srv.csrf_token, body)
+                finally:
+                    conn.close()
+
+            # Valid CSRF token but foreign Origin must be rejected with 403
+            conn_post = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn_post.request(
+                    "POST",
+                    "/api/gc/run",
+                    body=b'{"dry_run": true}',
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": "http://attacker.com",
+                        "Content-Type": "application/json",
+                        "X-CodeLeash-CSRF": srv.csrf_token,
+                    },
+                )
+                resp_post = conn_post.getresponse()
+                resp_post.read()
+                self.assertEqual(resp_post.status, 403)
+            finally:
+                conn_post.close()
+
+            # Valid loopback Host + Origin with valid CSRF must succeed
+            conn_ok = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn_ok.request(
+                    "POST",
+                    "/api/gc/run",
+                    body=b'{"dry_run": true}',
+                    headers={
+                        "Host": f"localhost:{port}",
+                        "Origin": f"http://localhost:{port}",
+                        "Content-Type": "application/json",
+                        "X-CodeLeash-CSRF": srv.csrf_token,
+                    },
+                )
+                resp_ok = conn_ok.getresponse()
+                resp_ok.read()
+                self.assertEqual(resp_ok.status, 200)
+            finally:
+                conn_ok.close()
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

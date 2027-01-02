@@ -384,8 +384,13 @@ class TestLifecycleAndGC(unittest.TestCase):
         )
 
         def fake_run(cmd: list[str], **kwargs) -> dict:
-            out_path = cmd[-1]
-            Path(out_path).write_bytes(tiny_png)
+            if len(cmd) >= 6 and cmd[:3] == ["xcrun", "simctl", "io"] and cmd[4] == "screenshot":
+                Path(cmd[5]).write_bytes(tiny_png)
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            if cmd and cmd[0] == "git":
+                if "rev-parse" in cmd:
+                    return {"ok": True, "exit_code": 0, "stdout": "0123456789abcdef\n", "stderr": ""}
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
             return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
 
         sim_tool = self.registry.get_tool("xcode_simulator_control")
@@ -435,6 +440,46 @@ class TestLifecycleAndGC(unittest.TestCase):
             self.assertEqual(proj_res["storage"], "project")
             self.assertTrue(path_matches_prefix(proj_res["screenshot_path"], str(self.repo)))
             self.assertTrue((self.repo / "in_repo.png").is_file())
+
+    def test_simulator_screenshot_does_not_create_stray_git_arg_files(self) -> None:
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        )
+
+        def fake_run(cmd: list[str], **kwargs) -> dict:
+            if len(cmd) >= 6 and cmd[:3] == ["xcrun", "simctl", "io"] and cmd[4] == "screenshot":
+                Path(cmd[5]).write_bytes(tiny_png)
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            if cmd and cmd[0] == "git":
+                if "rev-parse" in cmd:
+                    return {"ok": True, "exit_code": 0, "stdout": "abcdef0123456789\n", "stderr": ""}
+                return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""}
+
+        sim_tool = self.registry.get_tool("xcode_simulator_control")
+        self.assertIsNotNone(sim_tool)
+        cwd_path = Path(os.getcwd())
+        had_head_in_cwd = (cwd_path / "HEAD").exists()
+        had_uall_in_cwd = (cwd_path / "-uall").exists()
+
+        with patch.object(self.runner, "run", side_effect=fake_run):
+            res = sim_tool.handler(
+                {
+                    "action": "screenshot",
+                    "project_dir": str(self.repo),
+                    "save_in_project": True,
+                    "output_filename": "clean_shot.png",
+                },
+                self._ctx(),
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue((self.repo / "clean_shot.png").is_file())
+        self.assertFalse((self.repo / "HEAD").exists())
+        self.assertFalse((self.repo / "-uall").exists())
+        if not had_head_in_cwd:
+            self.assertFalse((cwd_path / "HEAD").exists())
+        if not had_uall_in_cwd:
+            self.assertFalse((cwd_path / "-uall").exists())
 
     def test_git_worktree_prune_stale_detection_and_opt_in_removal(self) -> None:
         def _backdate_worktree(wt_path: str, days: int = 10) -> None:
