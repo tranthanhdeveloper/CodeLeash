@@ -386,7 +386,16 @@ def sanitize_extra_env(
                 "(cannot override dynamic loader or covert command execution)."
             )
         if upper_k == "PYTHONPATH" and guard is not None:
-            for entry in (part.strip() for part in raw_v.split(os.pathsep) if part.strip()):
+            raw_parts = raw_v.split(os.pathsep) if raw_v else []
+            for part in raw_parts:
+                entry = part.strip()
+                if not entry:
+                    if not cwd:
+                        raise PermissionError(
+                            "Empty PYTHONPATH segment cannot be validated without cwd."
+                        )
+                    guard.ensure_within_roots(os.path.realpath(cwd))
+                    continue
                 expanded = os.path.expanduser(entry)
                 if not os.path.isabs(expanded):
                     if not cwd:
@@ -779,7 +788,17 @@ class RootGuard:
             return [raw]
         candidates: list[str] = []
         if "=" in raw:
-            candidates.append(raw.split("=", 1)[1])
+            val = raw.split("=", 1)[1]
+            if (
+                os.pathsep in val
+                and not val.startswith(("http://", "https://"))
+                and not val.lower().startswith("file://")
+            ):
+                for seg in val.split(os.pathsep):
+                    if seg and seg not in candidates:
+                        candidates.append(seg)
+            else:
+                candidates.append(val)
         elif raw.startswith("--"):
             m = re.search(r"(/|~|\.\.(?:/|$))", raw[2:])
             if m:

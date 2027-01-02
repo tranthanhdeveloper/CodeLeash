@@ -121,11 +121,20 @@ class TestRootGuard(unittest.TestCase):
             "-f~/secret",
             "-Isrc/../../escape.h",
             "file:///etc/passwd",
+            f"--path={cwd}{os.pathsep}/etc",
+            f"--path=src{os.pathsep}../outside/notes.txt",
         ):
             with self.assertRaises(PermissionError, msg=f"Expected PermissionError for {bad_arg}"):
                 self.guard.validate_args([bad_arg], cwd=cwd)
 
-        valid_args = ["-O2", "-Isrc/include", "--url=https://example.com", "-o/dev/null", "--output=/dev/null"]
+        valid_args = [
+            "-O2",
+            "-Isrc/include",
+            "--url=https://example.com:8080/path",
+            "-o/dev/null",
+            "--output=/dev/null",
+            f"--path={cwd}{os.pathsep}src",
+        ]
         self.assertEqual(self.guard.validate_args(valid_args, cwd=cwd), valid_args)
 
     def test_agent_and_runner_reject_dangerous_extra_env(self) -> None:
@@ -160,6 +169,16 @@ class TestRootGuard(unittest.TestCase):
                     local_jobs.start(name="bad", cmd=["python3", "-V"], cwd=cwd, extra_env=bad_env)
                 with self.assertRaises(PermissionError):
                     local_services.start(name="bad", cmd=["python3", "-V"], cwd=cwd, extra_env=bad_env)
+
+            # Empty PYTHONPATH segment (e.g. ':/approved') must validate cwd against allowed_roots
+            with self.assertRaises(PermissionError):
+                sanitize_extra_env({"PYTHONPATH": f"{os.pathsep}{cwd}"}, guard=self.guard, cwd=None)
+            with self.assertRaises(PermissionError):
+                sanitize_extra_env({"PYTHONPATH": f"{os.pathsep}{cwd}"}, guard=self.guard, cwd=outside)
+            self.assertEqual(
+                sanitize_extra_env({"PYTHONPATH": f"{os.pathsep}{cwd}"}, guard=self.guard, cwd=cwd),
+                {"PYTHONPATH": f"{os.pathsep}{cwd}"},
+            )
         finally:
             local_services.stop_all()
 
