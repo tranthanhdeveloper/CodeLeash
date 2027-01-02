@@ -38,22 +38,50 @@ def _handle_reload_server(args: dict[str, Any], ctx: ToolContext) -> dict[str, A
     reload_code = bool(args.get("reload_code", True))
     reload_config = bool(args.get("reload_config", True))
     notify_client = bool(args.get("notify_client", True))
+    restart_agent_on_drift = bool(args.get("restart_agent_on_drift", True))
     res = ctx.on_reload(
         reload_code=reload_code,
         reload_config=reload_config,
         notify_client=notify_client,
     )
     if isinstance(res, dict) and ctx.config.agent_mode != "off":
-        from ..agent import detect_agent_drift
+        import time
+
+        from ..agent import call_agent_restart, detect_agent_drift
 
         drift = detect_agent_drift(ctx.config)
         res["launch_agent_sync"] = drift
+        can_auto_restart = bool(
+            restart_agent_on_drift
+            and drift.get("reachable")
+            and (drift.get("version_mismatch") or drift.get("code_fingerprint_mismatch"))
+            and drift.get("supports_auto_restart") is True
+        )
+        if can_auto_restart:
+            restart_res = call_agent_restart(ctx.config)
+            res["launch_agent_restart"] = restart_res
+            if restart_res.get("ok"):
+                deadline = time.monotonic() + 5.0
+                refreshed = drift
+                while time.monotonic() < deadline:
+                    time.sleep(0.25)
+                    refreshed = detect_agent_drift(ctx.config)
+                    if refreshed.get("reachable") and not refreshed.get("drift_detected"):
+                        break
+                res["launch_agent_sync"] = refreshed
+                res["launch_agent_restarted"] = True
+                drift = refreshed
         if drift.get("drift_detected"):
             res["launch_agent_drift"] = True
+            restart_note = ""
+            if isinstance(res.get("launch_agent_restart"), dict) and not res["launch_agent_restart"].get("ok"):
+                restart_note = f" Auto-restart skipped: {res['launch_agent_restart'].get('error') or 'unknown error'}."
             res["warning"] = (
                 "MCP server hot-reloaded, but LaunchAgent daemon drift was detected: "
                 + "; ".join(drift.get("reasons") or [])
-                + ". "
+                + "."
+                + restart_note
+                + " "
                 + str(drift.get("remediation") or "")
             )
     return res
@@ -102,6 +130,11 @@ def register(registry: Registry) -> None:
                     "type": "boolean",
                     "default": True,
                     "description": "Emit MCP list_changed notifications after reload.",
+                },
+                "restart_agent_on_drift": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Gracefully self-restart LaunchAgent daemon when code/version drift is detected and no jobs are running.",
                 },
             },
         },
