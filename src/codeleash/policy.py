@@ -80,6 +80,13 @@ def default_policy() -> dict[str, Any]:
             "protected_paths": [],
             "required_preconditions": [],
         },
+        "product_ops_governance": {
+            "enabled": False,
+            "require_rubric_on_branches": [],
+            "require_rubric_on_paths": [],
+            "require_spec_product_fields": False,
+            "require_visual_verification_on_paths": [],
+        },
     }
 
 
@@ -178,6 +185,42 @@ def _merge_policies(parent: dict[str, Any], child: dict[str, Any], child_source:
                 child_og.get("required_preconditions") or [],
             ),
         }
+    if "product_ops_governance" in child and isinstance(child["product_ops_governance"], dict):
+        parent_pog = parent.get("product_ops_governance") or {}
+        child_pog = child["product_ops_governance"]
+        merged["product_ops_governance"] = {
+            "enabled": bool(child_pog.get("enabled", parent_pog.get("enabled", False))),
+            "require_rubric_on_branches": list(
+                dict.fromkeys(
+                    [
+                        *(parent_pog.get("require_rubric_on_branches") or []),
+                        *(child_pog.get("require_rubric_on_branches") or []),
+                    ]
+                )
+            ),
+            "require_rubric_on_paths": list(
+                dict.fromkeys(
+                    [
+                        *(parent_pog.get("require_rubric_on_paths") or []),
+                        *(child_pog.get("require_rubric_on_paths") or []),
+                    ]
+                )
+            ),
+            "require_spec_product_fields": bool(
+                child_pog.get(
+                    "require_spec_product_fields",
+                    parent_pog.get("require_spec_product_fields", False),
+                )
+            ),
+            "require_visual_verification_on_paths": list(
+                dict.fromkeys(
+                    [
+                        *(parent_pog.get("require_visual_verification_on_paths") or []),
+                        *(child_pog.get("require_visual_verification_on_paths") or []),
+                    ]
+                )
+            ),
+        }
     return merged
 
 
@@ -250,6 +293,52 @@ def resolve_required_pipelines(
                 seen.add(pname)
                 required.append(pname)
     return required
+
+
+def evaluate_product_ops_policy(
+    policy: dict[str, Any],
+    *,
+    branch: str = "",
+    changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate `.mcp-policy.json` `product_ops_governance` triggers for branch and changed files."""
+    cfg = policy.get("product_ops_governance")
+    if not isinstance(cfg, dict) or not bool(cfg.get("enabled", False)):
+        return {
+            "enabled": False,
+            "require_product_ops_rubric": False,
+            "require_spec_product_fields": False,
+            "require_visual_verification": False,
+            "matched_branch_rules": [],
+            "matched_rubric_paths": [],
+            "matched_visual_paths": [],
+        }
+
+    norm_branch = str(branch or "").strip()
+    norm_files = [str(f).replace("\\", "/").lstrip("./") for f in (changed_files or []) if str(f).strip()]
+    branch_globs = [str(g).strip() for g in (cfg.get("require_rubric_on_branches") or []) if str(g).strip()]
+    rubric_path_globs = [str(g).strip() for g in (cfg.get("require_rubric_on_paths") or []) if str(g).strip()]
+    visual_path_globs = [
+        str(g).strip() for g in (cfg.get("require_visual_verification_on_paths") or []) if str(g).strip()
+    ]
+
+    matched_branches = [g for g in branch_globs if norm_branch and fnmatch.fnmatch(norm_branch, g)]
+    matched_rubric_paths = [
+        f for f in norm_files if any(_glob_matches_rel_path(f, g) for g in rubric_path_globs)
+    ]
+    matched_visual_paths = [
+        f for f in norm_files if any(_glob_matches_rel_path(f, g) for g in visual_path_globs)
+    ]
+
+    return {
+        "enabled": True,
+        "require_product_ops_rubric": bool(matched_branches or matched_rubric_paths),
+        "require_spec_product_fields": bool(cfg.get("require_spec_product_fields", False)),
+        "require_visual_verification": bool(matched_visual_paths),
+        "matched_branch_rules": matched_branches,
+        "matched_rubric_paths": matched_rubric_paths[:20],
+        "matched_visual_paths": matched_visual_paths[:20],
+    }
 
 
 def _read_policy_file(path: Path) -> tuple[dict[str, Any] | None, str | None]:

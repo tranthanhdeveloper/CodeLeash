@@ -42,10 +42,16 @@ _ORDERED_CORE_MODULES = (
     "codeleash.lessons",
     "codeleash.feedback",
     "codeleash.token_meter",
+    "codeleash.workflow_schema",
+    "codeleash.workflow_conversations",
+    "codeleash.workflow_tasks",
+    "codeleash.workflow_governance",
     "codeleash.workflow",
     "codeleash.handoff",
     "codeleash.indexer",
     "codeleash.policy",
+    "codeleash.repo_context_compiler",
+    "codeleash.repo_context_guards",
     "codeleash.repo_context",
     "codeleash.prompts",
     "codeleash.resources",
@@ -83,12 +89,16 @@ def _discover_tool_submodules(pkg_dir: Path) -> list[str]:
     tools_dir = pkg_dir / "tools"
     if not tools_dir.is_dir():
         return []
-    names: list[str] = []
+    private_helpers: list[str] = []
+    public_tools: list[str] = []
     for path in sorted(tools_dir.glob("*.py")):
-        if path.name == "__init__.py" or path.name.startswith("_"):
+        if path.name == "__init__.py":
             continue
-        names.append(f"codeleash.tools.{path.stem}")
-    return names
+        if path.name.startswith("_"):
+            private_helpers.append(f"codeleash.tools.{path.stem}")
+        else:
+            public_tools.append(f"codeleash.tools.{path.stem}")
+    return private_helpers + public_tools
 
 
 def reload_code_modules(pkg_dir: Path | None = None) -> tuple[list[str], Registry]:

@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](pyproject.toml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/tranthanhdeveloper)
 
-[Why CodeLeash?](#why-codeleash-prompts-beg-codeleash-enforces) · [Benchmarks](#verified-benchmarks-v440) · [Quick Start](#60-second-quick-start-macos-linux-wsl2) · [Run in CI](#run-in-linux-ci-github-actions) · [Sponsors](#sponsors)
+[Why CodeLeash?](#why-codeleash-prompts-beg-codeleash-enforces) · [Product-Driven Architecture](docs/PRODUCT_DRIVEN_ARCHITECTURE.md) · [Benchmarks](#verified-benchmarks-v440) · [Quick Start](#60-second-quick-start-macos-linux-wsl2) · [Run in CI](#run-in-linux-ci-github-actions) · [Sponsors](#sponsors)
 
 </div>
 
@@ -34,6 +34,7 @@ CodeLeash is **100% open-source and free to use**. If CodeLeash saves your team 
 
 | Pain Point | Prompt-Only Rules (`CLAUDE.md` / `.cursorrules`) | **CodeLeash (Deterministic Enforcement)** |
 | :--- | :--- | :--- |
+| **Prompt-completion tunnel vision** | AI codes the literal prompt and misses customer UX & Day-2 ops | **Product & Ops Governance ([Architecture Doc](docs/PRODUCT_DRIVEN_ARCHITECTURE.md))**: auto-injects `.codeleash/product-charter.md`, enforces Pre-Mortem `critique_record`, and runs 3-lens Product/UX + Day-2 Ops + Security reviews |
 | **Lost repo & deploy context** | AI forgets deploy rules after compaction or long chats | **4-Layer Per-Repo Context Engine** auto-bootstraps digest, glob-scoped rules, on-demand runbooks & SQLite repo memory — and **blocks** banned commands/paths fail-closed |
 | **Rubber-stamped self-reviews** | Same agent writes code and says *"LGTM"* | **Mandatory Subagent Code Review Gate (ON by default)** blocks `git_push` & `github_pr_create`, rejects self-review, and auto-invalidates on any file edit |
 | **Architecture & code drift** | AI bypasses guidelines on large multi-file edits | **Atomic Compliance Gate** checks syntax, banned APIs, boundaries, size limits & duplicates — auto-rolls back the entire batch on error |

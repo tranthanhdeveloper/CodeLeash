@@ -86,6 +86,25 @@ def _prompt_review_mcp_feedback(args: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"role": "user", "content": {"type": "text", "text": text}}]
 
 
+def _prompt_product_design_review(args: dict[str, Any]) -> list[dict[str, Any]]:
+    project_dir = args.get("project_dir", "<project_dir>")
+    goal = args.get("goal", "Describe the product/customer outcome you want to achieve")
+    text = (
+        f"You are acting as a Product-Driven, Customer-Driven, Day-2 Operations Architect for `{project_dir}`.\n"
+        f"Owner Goal / Proposal: {goal}\n\n"
+        "DO NOT write code yet. First complete this structured Product & Ops Design Review:\n"
+        "1. Call `repo_context_get(project_dir=...)` to read the repo's Product & Operations Charter (`.codeleash/product-charter.md`) and operational memories.\n"
+        "2. Challenge the proposal from 3 independent perspectives:\n"
+        "   - **Product Owner & Customer UX**: What real customer pain does this solve? Is there a simpler or zero-code alternative? What happens on empty states, offline/slow networks, denied permissions, or legacy data?\n"
+        "   - **Day-2 Operations & SRE Pre-Mortem**: Assume this shipped and caused a production incident 2 weeks later — list the top 3 realistic failure modes (migrations, daemon/non-TTY env, timeouts, resource leaks, quota/cost spikes, rollback).\n"
+        "   - **Architecture & Blast Radius**: Inspect existing reusable helpers (`find_reusable`) and blast radius (`get_symbol_impact`).\n"
+        "3. Record the structured spec via `spec_upsert(customer_value=..., owner_outcome=..., unhappy_paths=..., ops_constraints=...)` "
+        "and adversarial Pre-Mortem via `critique_record(product_alignment_notes=..., ops_readiness_notes=..., simpler_alternative_considered=..., pre_mortem=..., ux_edge_cases=..., require_product_ops_rubric=True)`.\n"
+        "4. Present 2-3 concrete options with user/ops trade-offs and wait for the owner's decision before editing code."
+    )
+    return [{"role": "user", "content": {"type": "text", "text": text}}]
+
+
 def register_all_prompts(registry: Registry) -> None:
     registry.register_prompt(
         name="implement_with_compliance",
@@ -128,4 +147,13 @@ def register_all_prompts(registry: Registry) -> None:
             {"name": "project_dir", "description": "Optional absolute path to an approved project folder", "required": False},
         ],
         handler=_prompt_codeleash_workflow,
+    )
+    registry.register_prompt(
+        name="product_design_review",
+        description="Product-driven, customer-driven & Day-2 ops Pre-Mortem design review BEFORE writing any code.",
+        arguments=[
+            {"name": "project_dir", "description": "Absolute path to an approved project folder", "required": True},
+            {"name": "goal", "description": "Product or customer outcome to evaluate", "required": True},
+        ],
+        handler=_prompt_product_design_review,
     )

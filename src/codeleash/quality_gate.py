@@ -195,6 +195,7 @@ class QualityGateStore:
         current_fingerprint: str,
         *,
         required_pipelines: list[str] | None = None,
+        require_visual_verification: bool = False,
     ) -> dict[str, Any]:
         norm_dir = os.path.realpath(project_dir)
         conn = self._connect()
@@ -226,6 +227,7 @@ class QualityGateStore:
         compliance_ok = bool(by_kind.get("compliance", {}).get("matches_current_tree"))
         verify_ok = bool(by_kind.get("verify", {}).get("matches_current_tree"))
         subagent_review_ok = bool(by_kind.get("subagent_review", {}).get("matches_current_tree"))
+        visual_ok = bool(by_kind.get("visual_verified", {}).get("matches_current_tree"))
         req_pipes = [str(p).strip() for p in (required_pipelines or []) if str(p).strip()]
         verified_set = set(verified_pipelines)
         missing_pipelines = [p for p in req_pipes if p not in verified_set]
@@ -234,15 +236,24 @@ class QualityGateStore:
             missing.append("check_compliance")
         if not verify_ok:
             missing.append("run_verify_or_job")
+        if require_visual_verification and not visual_ok:
+            missing.append("visual_verification")
         for mp in missing_pipelines:
             missing.append(f"verify_pipeline:{mp}")
 
         return {
-            "ready_to_push": compliance_ok and verify_ok and not missing_pipelines,
+            "ready_to_push": (
+                compliance_ok
+                and verify_ok
+                and not missing_pipelines
+                and (not require_visual_verification or visual_ok)
+            ),
             "fingerprint": current_fingerprint,
             "compliance_verified": compliance_ok,
             "tests_verified": verify_ok,
             "subagent_review_verified": subagent_review_ok,
+            "visual_verified": visual_ok,
+            "visual_verification_required": bool(require_visual_verification),
             "required_pipelines": req_pipes,
             "verified_pipelines": sorted(verified_set),
             "missing_pipelines": missing_pipelines,
