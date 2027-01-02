@@ -25,14 +25,17 @@ from .agent import call_agent_job_cancel, check_agent_health
 from .config import ServerConfig, redact_secrets
 from .dashboard_ui import DASHBOARD_HTML
 from .gc import run_state_gc
-from .policy import load_policy
+from .policy import POLICY_FILENAME, load_policy
 from .quality_gate import QualityGateStore
 from .repo_context import RepoMemoryStore, discover_runbooks, discover_scoped_rules
+from .sandbox import resolve_sandbox_settings
 from .telemetry import compute_gate_telemetry_summary
 from .workflow import WorkflowStore
 
 DEFAULT_DASHBOARD_PORT = 47822
 _SAFE_JOB_ID_RE = re.compile(r"^job_[A-Za-z0-9_-]{4,64}$")
+_LOOPBACK_IPV6_HOST_RE = re.compile(r"^\[::1\](?::(\d{1,5}))?$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SLOW_CACHE_LOCK = threading.Lock()
 _SLOW_CACHE: dict[str, tuple[float, Any]] = {}
@@ -209,6 +212,78 @@ def _read_recent_audit(audit_log_path: Path, limit: int = 30) -> list[dict[str, 
     return out
 
 
+def _is_loopback_host(raw_host: str | None) -> bool:
+    """Validate HTTP Host header strictly against loopback hosts (anti-DNS-Rebinding)."""
+    if not isinstance(raw_host, str):
+        return False
+    host = raw_host.strip().lower()
+    if not host or any(ch.isspace() or ch in "/@" for ch in host):
+        return False
+    if host.startswith("["):
+        match = _LOOPBACK_IPV6_HOST_RE.match(host)
+        if not match:
+            return False
+        port_s = match.group(1)
+        return port_s is None or (1 <= int(port_s) <= 65535)
+    parts = host.split(":")
+    if len(parts) > 2:
+        return False
+    hostname = parts[0]
+    if hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    if len(parts) == 2:
+        if not parts[1].isdigit():
+            return False
+        port_val = int(parts[1])
+        if not (1 <= port_val <= 65535):
+            return False
+    return True
+
+
+def _is_loopback_origin(raw_origin: str | None) -> bool:
+    """Validate HTTP Origin header strictly against loopback http/https origins."""
+    if not isinstance(raw_origin, str):
+        return False
+    origin = raw_origin.strip()
+    if not origin or origin.lower() == "null":
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    if parsed.path not in {"", "/"}:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in _LOOPBACK_HOSTS
+
+
+def _count_unique_required_pipelines(req_pipes: Any) -> int:
+    """Count unique pipeline names declared across policy required_pipelines rules."""
+    if isinstance(req_pipes, dict):
+        return len(req_pipes)
+    if not isinstance(req_pipes, list):
+        return 0
+    unique_names: set[str] = set()
+    for rule in req_pipes:
+        if isinstance(rule, dict):
+            raw = rule.get("pipelines")
+            if isinstance(raw, str) and raw.strip():
+                unique_names.add(raw.strip())
+            elif isinstance(raw, list):
+                for item in raw:
+                    pname = str(item or "").strip()
+                    if pname:
+                        unique_names.add(pname)
+            else:
+                single = str(rule.get("pipeline") or rule.get("id") or "").strip()
+                if single:
+                    unique_names.add(single)
+        elif isinstance(rule, str) and rule.strip():
+            unique_names.add(rule.strip())
+    return len(unique_names)
+
+
 def _collect_repo_context_overview(cfg: ServerConfig, state_dir: Path) -> list[dict[str, Any]]:
     """Summarize Per-Repo Context Engine, Operational Guards, and Gate modes for each approved root."""
     mem_store = RepoMemoryStore(state_dir / "repo_memory")
@@ -229,27 +304,22 @@ def _collect_repo_context_overview(cfg: ServerConfig, state_dir: Path) -> list[d
             protected_paths = raw_protected if isinstance(raw_protected, list) else []
             preconditions = raw_preconds if isinstance(raw_preconds, list) else []
             guards_count = len(blocked_cmds) + len(protected_paths) + len(preconditions)
-            req_pipes = policy.get("required_pipelines") or []
-            if isinstance(req_pipes, dict):
-                pipelines_count = len(req_pipes)
-            elif isinstance(req_pipes, list):
-                pipelines_count = len(req_pipes)
-            else:
-                pipelines_count = 0
+            pipelines_count = _count_unique_required_pipelines(policy.get("required_pipelines"))
             autonomy = policy.get("autonomy_policy") or {}
             lg_repo = cfg.lifecycle_gate_for(root)
             sr_repo = cfg.subagent_review_gate_for(root)
+            sandbox_enabled, _sb_allow_net, _sb_extra = resolve_sandbox_settings(root, cfg, policy)
             out.append(
                 {
                     "repo": root,
                     "name": Path(root).name,
-                    "policy_exists": os.path.isfile(os.path.join(root, ".codeleash", "policy.json")),
+                    "policy_exists": os.path.isfile(os.path.join(root, POLICY_FILENAME)),
                     "lifecycle_gate": lg_repo,
                     "lifecycle_gate_override": lg_repo != cfg.lifecycle_gate_for(None),
                     "subagent_review_gate": sr_repo,
                     "review_gate_override": sr_repo != cfg.subagent_review_gate_for(None),
                     "autonomy_mode": str(autonomy.get("mode") or "default"),
-                    "sandbox_mode": str(op_guards.get("sandbox_mode") or "off"),
+                    "sandbox_mode": "on" if sandbox_enabled else "off",
                     "required_pipelines_count": pipelines_count,
                     "memories_count": len(memories),
                     "runbooks_count": len(runbooks),
@@ -497,6 +567,12 @@ class DashboardServer:
                     return {}
 
             def do_GET(self) -> None:  # noqa: N802
+                if not _is_loopback_host(self.headers.get("Host")):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Forbidden host header (loopback only)."},
+                    )
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path
                 if path == "/api/health":
@@ -536,6 +612,19 @@ class DashboardServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
+                if not _is_loopback_host(self.headers.get("Host")):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Forbidden host header (loopback only)."},
+                    )
+                    return
+                raw_origin = self.headers.get("Origin")
+                if raw_origin is not None and not _is_loopback_origin(raw_origin):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Forbidden origin header (loopback only)."},
+                    )
+                    return
                 if not self._verify_csrf():
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid or missing CSRF token."})
                     return
